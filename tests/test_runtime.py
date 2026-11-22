@@ -912,6 +912,18 @@ def test_process_gc_cap_evicts_oldest_exited(tmp_path):
     assert "ev-1" not in ids and "ev-2" in ids and "ev-3" in ids
     for pid in ("ev-2", "ev-3"):
         server.processes.stop(pid, True)
+
+def test_process_not_found_names_known_ids(tmp_path):
+    server = make(tmp_path)
+    server.processes.start([sys.executable, "-c", "print('done')"], process_id="known-1")
+    try:
+        with pytest.raises(RuntimeFault) as missing:
+            server.processes.read("nope")
+        assert missing.value.code == "process_not_found"
+        assert "known-1" in missing.value.message and "codemode" in missing.value.message
+    finally:
+        server.processes.stop("known-1", True)
+
 def test_process_string_auto_enables_shell(tmp_path): server = make(tmp_path); p = server.processes.start("echo proc-shell-ok")["process_id"]; out = server.processes.read(p, wait_ms=5000); assert "proc-shell-ok" in out["stdout"]; server.processes.stop(p, True)
 def test_cwd_persists_across_restart(tmp_path):
     from agent_runtime.server import Server

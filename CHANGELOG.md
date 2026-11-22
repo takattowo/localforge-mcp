@@ -3,6 +3,7 @@
 ## Unreleased
 
 - New config `call_log` (off by default): a file that gets one JSON line per tool call with `at`, `client`, `tool`, `result` (`ok`, `failed` or the error code), `ms` and `chars`, never the arguments. An unexpected server error is logged as `internal_error`. Several servers (Quick's and codemode's) can share one file; a line written by two at the same instant can rarely be lost or broken. A file that can't be written turns the log off until restart, with one stderr line, instead of failing calls. An unset `${NAME}` or `%NAME%` in the path is a config error; a bare `$NAME` expands if set and otherwise stays as written, as does any other `$` or `%` (an admin share such as `\\nas\d$`).
+- `process_not_found` now names the process ids this server knows and says why one may be missing: each LocalForge server (direct tools, a codemode wrapper) keeps its own processes, a restart forgets them, and an exited one is dropped `process_ttl_seconds` after its start. The call log showed agents waiting from codemode on processes started with direct tools, and the other way round.
 
 ## 1.11.0
 

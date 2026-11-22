@@ -513,7 +513,14 @@ class ProcessManager:
     def _get(self, process_id):
         with self.lock:
             if process_id not in self.items:
-                raise RuntimeFault("process_not_found", f"Unknown process: {process_id}")
+                # Agents often wait from one client on a process another one started.
+                known = ", ".join(self.items) or "none"
+                raise RuntimeFault(
+                    "process_not_found",
+                    f"Unknown process: {process_id}. Known here: {known}. Each LocalForge server keeps its own "
+                    "processes (direct tools and a codemode wrapper are separate servers): read, wait or stop "
+                    "from the one that started it. A restart forgets them all, and an exited one is dropped "
+                    "process_ttl_seconds after its start.")
             return self.items[process_id]
 
     def cleanup(self):
