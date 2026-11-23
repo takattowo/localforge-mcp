@@ -1584,7 +1584,7 @@ def test_batch_accepts_host_prefixed_tool_names(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
     out = server.call("batch", {"calls": [
-        {"tool": "MyHost_localforge_mcp__search",
+        {"tool": "MyHost_localforge__search",
          "arguments": {"query": "alpha", "path": str(tmp_path)},
          "label": "prefixed"},
     ]})
@@ -1598,7 +1598,7 @@ def test_batch_maps_common_tool_names(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("needle\n")
     out = server.batch([{"tool": "grep", "arguments": {"query": "needle"}},
-                        {"tool": "MyHost_localforge_mcp__bash", "arguments": {"command": [sys.executable, "-c", "print(7)"]}},
+                        {"tool": "MyHost_localforge__bash", "arguments": {"command": [sys.executable, "-c", "print(7)"]}},
                         {"tool": "nope", "arguments": {}}])
     first, second, third = out["results"]
     assert first["tool"] == "search" and first["result"]["match_count"] == 1
@@ -1629,7 +1629,7 @@ def test_batch_sequential_keeps_order_and_stops_on_success_false(tmp_path):
     out = server.call("batch", {"sequential": True, "calls": [
         {"tool": "filesystem", "arguments": {"action": "replace_text", "path": "a.txt",
             "old_text": "old", "new_text": "new"}, "label": "edit"},
-        {"tool": "MyHost_localforge_mcp__filesystem", "arguments": {"action": "read", "path": "a.txt",
+        {"tool": "MyHost_localforge__filesystem", "arguments": {"action": "read", "path": "a.txt",
             "line_start": 1}, "label": "read"},
         {"tool": "execute", "arguments": {"command": [sys.executable, "-c", "raise SystemExit(3)"]},
          "label": "test"},
@@ -1680,7 +1680,7 @@ def test_batch_refuses_set_cwd_unless_sequential(tmp_path):
     refused = {"code": "invalid_arguments", "message": "set_cwd needs sequential: true in batch"}
     out = server.call("batch", {"calls": [
         {"tool": "workspace", "arguments": {"action": "set_cwd", "path": "sub"}},
-        {"tool": "MyHost_localforge_mcp__workspace", "arguments": {"action": "set_cwd", "dir": "sub"}},
+        {"tool": "MyHost_localforge__workspace", "arguments": {"action": "set_cwd", "dir": "sub"}},
         {"tool": "filesystem", "arguments": {"action": "read", "path": "a.txt", "line_start": 1}},
     ]})
     first, prefixed, read = out["results"]
