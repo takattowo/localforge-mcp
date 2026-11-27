@@ -1,9 +1,16 @@
 """The program tool: a Python program that calls LocalForge tools in this server."""
 import json
+import os
+import sys
 
 import pytest
 from agent_runtime.config import Config
+from agent_runtime.errors import RuntimeFault
 from test_runtime import make
+
+
+def run(server, code, **arguments):
+    return server.call("program", {"code": code, **arguments})
 
 
 def test_program_limits_and_concurrency_come_from_the_config(tmp_path):
@@ -21,3 +28,138 @@ def test_program_limits_and_concurrency_come_from_the_config(tmp_path):
         path.write_text(json.dumps({"workspace_root": str(tmp_path), key: 0}))
         with pytest.raises(ValueError, match=f"{key} must be positive"):
             Config.load(str(path))
+
+
+def test_program_returns_its_value_and_prints_to_logs(tmp_path):
+    server = make(tmp_path)
+    assert run(server, "return 1 + 1") == {"ok": True, "value": 2, "calls": []}
+    body = run(server, "print('a', 2)\nprint('b', end='')\nprint('c\\nd')\nx = 3")
+    # No return gives None; each printed line is one log entry.
+    assert body == {"ok": True, "value": None, "logs": ["a 2", "bc", "d"], "calls": []}
+    # Sets and tuples come back as lists.
+    assert run(server, "return {'s': {1}, 't': (1, 2)}")["value"] == {"s": [1], "t": [1, 2]}
+
+
+def test_program_chains_tool_calls_and_counts_the_completed_ones(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("one\ntwo\n")
+    body = run(server, f"""
+hits = lf.search(query="two", path={str(tmp_path)!r})
+lines = [m["line"] for f in hits["results"] for m in f["matches"]]
+read = lf.filesystem(action="read", path={str(tmp_path / "a.txt")!r}, line_start=2, line_end=2)
+return lines, read["content"]
+""")
+    assert body["value"] == [[2], "2\ttwo"]
+    # A completed call is only counted: the program already has its result.
+    assert body["completed"] == {"search": 1, "filesystem": 1}
+    assert body["calls"] == [] and list(body)[-2:] == ["completed", "calls"]
+
+
+def test_a_refused_call_raises_and_a_failed_command_returns_success_false(tmp_path):
+    server = make(tmp_path, require_absolute_paths=True)
+    body = run(server, f"""
+try:
+    lf.filesystem(action="read", path="a.txt")
+except LocalForgeError as e:
+    refused = [e.type, e.message]
+res = lf.execute(command=[{sys.executable!r}, "-c", "raise SystemExit(3)"], cwd={str(tmp_path)!r})
+return refused, res["success"], res["exit_code"]
+""")
+    assert body["ok"], body
+    (code, message), success, exit_code = body["value"]
+    assert code == "relative_path" and "absolute" in message
+    assert (success, exit_code) == (False, 3)
+    # Both show in the call rows, with their input; neither is counted as completed.
+    assert [(c["tool"], c["status"]) for c in body["calls"]] == [("filesystem", "error"), ("execute", "error")]
+    assert body["calls"][0]["input"] == '{"action":"read","path":"a.txt"}'
+    assert "completed" not in body
+    # Uncaught, the refusal ends the program.
+    body = run(server, 'x = 1\nlf.filesystem(action="read", path="a.txt")')
+    assert not body["ok"] and body["error"]["kind"] == "ToolFailure"
+    assert body["error"]["message"].startswith("LocalForgeError: relative_path: ")
+    assert body["error"]["message"].endswith("(line 2)")
+    assert [c["status"] for c in body["calls"]] == ["error"]
+
+
+def test_a_failing_program_says_what_went_wrong_and_where(tmp_path):
+    server = make(tmp_path)
+    assert run(server, "x = 1\nreturn x / 0") == {
+        "ok": False, "error": {"kind": "ExecutionFailure", "message": "ZeroDivisionError: division by zero (line 2)"},
+        "calls": []}
+    body = run(server, "x = 1\nreturn (")
+    assert body["error"]["kind"] == "ParseError" and "(line 2)" in body["error"]["message"]
+    # The program's own frames give the line, not the runner's.
+    body = run(server, "def f():\n    raise KeyError('k')\n\nf()")
+    assert body["error"]["message"] == "KeyError: 'k' (line 2)"
+    with pytest.raises(RuntimeFault) as bad:
+        run(server, 5)
+    assert bad.value.code == "invalid_arguments"
+
+
+def test_programs_reach_every_tool_but_program(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("one\n")
+    body = run(server, f"""
+names = sorted(vars(lf))
+both = lf.batch(calls=[{{"tool": "workspace", "arguments": {{"action": "get"}}}},
+                       {{"tool": "todo", "arguments": {{"action": "get"}}}}])
+found = lf.multi_search(searches=[{{"query": "one", "path": {str(tmp_path)!r}}}])
+try:
+    lf.search({{"query": "one"}})
+except TypeError as e:
+    positional = str(e)
+return names, [r["index"] for r in both["results"] if "result" in r], len(found["results"]), positional
+""")
+    names, ran, found, positional = body["value"]
+    assert names == ["batch", "execute", "filesystem", "git", "multi_search", "process", "search", "todo", "workspace"]
+    assert ran == [0, 1] and found == 1
+    assert "keyword arguments" in positional
+    assert body["completed"] == {"batch": 1, "multi_search": 1}
+
+
+def test_processes_are_shared_with_direct_calls(tmp_path):
+    server = make(tmp_path)
+    child = [sys.executable, "-c", "print('READY', flush=True)"]
+    started = run(server, f'return lf.process(action="start", command={child!r}, process_id="from-program")')
+    assert started["value"]["process_id"] == "from-program"
+    waited = server.call("process", {"action": "wait", "process_id": "from-program", "pattern": "READY"})
+    assert "READY" in waited["tail"]
+    server.call("process", {"action": "start", "command": child, "process_id": "direct"})
+    waited = run(server, 'return lf.process(action="wait", process_id="direct", pattern="READY")["tail"]')
+    assert "READY" in waited["value"]
+
+
+def test_tools_list_describes_program_with_its_limits(tmp_path):
+    tools = {t["name"]: t for t in make(tmp_path).tools()}
+    program = tools["program"]
+    text = program["description"]
+    # Quick cuts tool descriptions at about 2,048 characters.
+    assert len(text) <= 1900, len(text)
+    assert "Limits: 120 s (timeout_seconds, up to 280), 5000 calls" in text
+    assert "(default 120, max 280)" in program["inputSchema"]["properties"]["timeout_seconds"]["description"]
+    for rule in ("lf.filesystem", "LocalForgeError", "success False", "keep(name=value)", "unique session",
+                 "print()", "os.system", "or return less"):
+        assert rule in text, rule
+    assert program["inputSchema"]["required"] == ["code"]
+    # A default over the most a program may ask for is advertised as that most, which is what a run gets.
+    tools = {t["name"]: t for t in make(tmp_path, program_timeout_seconds=90, program_max_timeout_seconds=60,
+                                         program_max_calls=7).tools()}
+    assert "Limits: 60 s (timeout_seconds, up to 60), 7 calls" in tools["program"]["description"]
+    # Like batch and multi_search, it needs advanced_features.
+    off = make(tmp_path, advanced_features=False)
+    assert "program" not in {t["name"] for t in off.tools()}
+    with pytest.raises(RuntimeFault) as missing:
+        run(off, "return 1")
+    assert missing.value.code == "tool_not_found"
+
+
+def test_a_failed_program_is_an_error_result(tmp_path):
+    server = make(tmp_path)
+
+    def call(code):
+        return server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "program", "arguments": {"code": code}}})["result"]
+
+    ok, failed = call("return 'fine'"), call("raise ValueError('nope')")
+    assert "isError" not in ok and json.loads(ok["content"][0]["text"])["value"] == "fine"
+    assert failed["isError"] is True and json.loads(failed["content"][0]["text"])["error"]["kind"] == "ExecutionFailure"

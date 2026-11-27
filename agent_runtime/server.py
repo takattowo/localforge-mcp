@@ -18,6 +18,7 @@ from .errors import RuntimeFault
 from .security import PathPolicy, Policy, READ_ACTIONS
 from .processes import ProcessManager
 from .capabilities import Capabilities, _clip
+from . import program
 from .state import StateStore
 from .todos import TodoStore
 
@@ -387,6 +388,11 @@ SCHEMAS = {
                 "required": ["tool"]}},
         "sequential": {"type": "boolean", "description": "Run the calls one at a time in order and stop at the first failed call (an error, or a result with success false); later calls are reported as skipped, as are calls left once the run has taken longer than execute_background_after_seconds. Default false: run in parallel."},
         }, "required": ["calls"]},
+    "program": {"type": "object", "properties": {
+        "code": {"type": "string", "description": "The Python program to run; a top-level return sends its value back."},
+        "timeout_seconds": {"type": "number", "description": "Time limit for this program in seconds (default {program_timeout}, max {program_max_timeout})."},
+        "session": {"type": "string", "description": "Whose kept values the program gets (default \"default\"); background tasks pass a unique one."}},
+        "required": ["code"]},
 }
 DESCRIPTIONS = {
     "workspace": "Inspect workspace, Git root and repo state (branch, dirty, recent_commits; not in modes that forbid running git), or change runtime current directory. Call get once at the start of a task: it also returns the project's AGENTS.md/CLAUDE.md rules (project_instructions, from the Git root down to the cwd, outermost first), which you must follow; set_cwd returns them for the new folder too.",
@@ -398,6 +404,12 @@ DESCRIPTIONS = {
     "multi_search": "Run up to 16 independent searches in one call, e.g. {\"searches\": [{\"query\": \"UserService\", \"glob\": [\"*.py\"], \"label\": \"users\"}, {\"query\": \"TODO\", \"files_only\": true}]}. Each entry takes the same arguments as the search tool and returns the same grouped-by-file results. A failing entry is reported per-entry without failing the batch.",
     "batch": "Run up to 16 tool calls in one call, in parallel, e.g. {\"calls\": [{\"tool\": \"search\", \"arguments\": {\"query\": \"todo\"}}, {\"tool\": \"git\", \"arguments\": {\"action\": \"status\"}}]}. Each entry names a tool and its arguments; tool names may carry the host prefix (MyHost_localforge__search). Distinct paths run concurrently while edits to the same file serialize. Results come back with index and label; match on those. A failing call is reported per-call without failing the batch. For dependent steps (edit, then run tests, then git commit) pass sequential: true: calls run one at a time in order, and after the first failed call (an error, or a result with success false, such as a failing or backgrounded execute or git command) the rest come back as skipped, so the commit never runs when the tests fail. The reply adds completed (calls run without failure) and stopped_at (index of the failed call, or of the first call skipped because the run already took longer than execute_background_after_seconds, or null). Other results never stop the run: an edit whose check has ok false still counts as done, so check it yourself.",
     "todo": "Persistent task list (TodoWrite-style) with get, add, update, delete, and clear. Keep it current across turns: add before starting work, mark in_progress while working, completed when done. State survives server restarts.",
+    "program": (
+        "Run Python on the user's PC that calls LocalForge tools in this server; only its return value comes back: chain calls, shrink big results.\n"
+        "`code` is plain synchronous Python, no code fence; a top-level `return x` sends x back (none: null). Tools are lf.<tool>(**arguments) with the direct tools' arguments, e.g. lf.search(query=\"x\", path=r\"C:\\repo\"): plain dicts back; a refused call raises LocalForgeError (.type, .message), a failed command returns success False. Use absolute paths or an absolute cwd. Every tool works (lf.batch, lf.multi_search run calls in parallel); processes, todos and the cwd are the ones direct calls see, so set_cwd moves it for every chat.\n"
+        "Edit files only through lf.filesystem: open(), os, shutil and subprocess skip LocalForge's checks. print() goes to logs; os.system and uncaptured subprocess output can break the reply channel.\n"
+        "keep(name=value): pickled copies, ready variables in the session's later programs (sets stay sets; functions and classes a program defines can't be kept); forget(name?) drops. Background tasks: pass a unique session.\n"
+        "Limits: {program_timeout} s (timeout_seconds, up to {program_max_timeout}), {program_max_calls} calls; a blocking call outside lf (time.sleep) can't be stopped until it returns. Reply: ok, value|error, logs, warnings, kept, calls [{tool, status, input}] (interrupted may still finish); if ok, completed calls only as completed {tool: n}. Over 30000 bytes: spilled {path, bytes}, preview, the calls that fit; or return less."),
 }
 
 # Filled into the execute description from default_shell.
@@ -409,7 +421,7 @@ SHELL_NOTES = {
 }
 
 # Tools, actions and arguments that only exist with advanced_features.
-SWITCHED_TOOLS = ("multi_search", "batch")
+SWITCHED_TOOLS = ("multi_search", "batch", "program")
 SWITCHED_ACTIONS = {"filesystem": ("multi_edit",)}
 SWITCHED_ARGS = {"filesystem": ("edits",)}
 
@@ -482,9 +494,27 @@ class Server:
         self.pool.shutdown(wait=False)
 
     def tools(self):
-        shell_note = SHELL_NOTES.get(str(self.cfg.default_shell).lower(), "")
-        return [{"name": name, "description": text.replace("{shell_note}", shell_note),
-                 "inputSchema": self.schemas[name]} for name, text in self.descriptions.items()]
+        cfg = self.cfg
+        fills = {"{shell_note}": SHELL_NOTES.get(str(cfg.default_shell).lower(), ""),
+                 # A default over the most a program may ask for is that most, which is what a run gets.
+                 "{program_timeout}": f"{min(cfg.program_timeout_seconds, cfg.program_max_timeout_seconds):g}",
+                 "{program_max_timeout}": f"{cfg.program_max_timeout_seconds:g}",
+                 "{program_max_calls}": str(cfg.program_max_calls)}
+
+        def fill(text):
+            for key, value in fills.items():
+                text = text.replace(key, value)
+            return text
+
+        tools = []
+        for name, text in self.descriptions.items():
+            schema = self.schemas[name]
+            if name == "program":
+                schema = copy.deepcopy(schema)
+                timeout = schema["properties"]["timeout_seconds"]
+                timeout["description"] = fill(timeout["description"])
+            tools.append({"name": name, "description": fill(text), "inputSchema": schema})
+        return tools
 
     ARG_KEYS = {
         "workspace": ("action", "path", "dir"),
@@ -500,6 +530,7 @@ class Server:
         "multi_search": ("searches",),
         "batch": ("calls", "sequential"),
         "todo": ("action", "id", "title", "status"),
+        "program": ("code", "timeout_seconds", "session"),
     }
 
     # Model-facing aliases: Quick's model is not trained on these
@@ -672,6 +703,7 @@ class Server:
         if name == "git": return self.cap.git(**args)
         if name == "execute": return self.cap.execute(**args)
         if name == "todo": return self._todo(args)
+        if name == "program": return program.run(self, **args)
         action = args.pop("action")
         required_by_action = {
             "start": ["command"], "read": ["process_id"], "wait": ["process_id"], "write": ["process_id", "text"],
@@ -915,6 +947,8 @@ class Server:
             text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             value, text = self._fit_result(params["name"], value, text)
             result = {"content": [{"type": "text", "text": text}]}
+            if params["name"] == "program" and value.get("ok") is False:
+                result["isError"] = True
             if self.cfg.structured_content:
                 result["structuredContent"] = value
         elif method == "ping":
