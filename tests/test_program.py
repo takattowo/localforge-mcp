@@ -163,3 +163,102 @@ def test_a_failed_program_is_an_error_result(tmp_path):
     ok, failed = call("return 'fine'"), call("raise ValueError('nope')")
     assert "isError" not in ok and json.loads(ok["content"][0]["text"])["value"] == "fine"
     assert failed["isError"] is True and json.loads(failed["content"][0]["text"])["error"]["kind"] == "ExecutionFailure"
+
+
+def test_kept_values_are_variables_in_later_programs_as_copies(tmp_path):
+    server = make(tmp_path)
+    # keep() saves at once: the values outlive a program that fails afterwards.
+    first = run(server, "files = ['a', 'b']\nkeep(files=files, n=2)\nfiles.append('c')\nraise RuntimeError('boom')")
+    assert not first["ok"] and first["kept"] == ["files", "n"]
+    body = run(server, "return files, n")
+    assert body["value"] == [["a", "b"], 2] and body["kept"] == ["files", "n"]
+    # A program may still use a kept name for its own variable.
+    assert run(server, "n = 5\nreturn n")["value"] == 5
+    # Pickled, so types come back as they were.
+    run(server, "import datetime\nkeep(seen={'a', 'b'}, deep={'s': frozenset([1])}, day=datetime.date(2026, 11, 27))")
+    body = run(server, "return type(seen).__name__, sorted(seen), type(deep['s']).__name__, day.isoformat()")
+    assert body["value"] == ["set", ["a", "b"], "frozenset", "2026-11-27"]
+
+
+def test_each_session_has_its_own_kept_values(tmp_path):
+    server = make(tmp_path)
+    run(server, "keep(x='a')", session="task-a")
+    run(server, "keep(x='default')")
+    assert run(server, "return x", session="task-a")["value"] == "a"
+    assert run(server, "return x")["value"] == "default"
+    other = run(server, "return 'x' in globals()", session="task-b")
+    # An empty session adds no kept field.
+    assert other["value"] is False and "kept" not in other
+
+
+def test_forget_drops_one_value_or_all_of_the_session(tmp_path):
+    server = make(tmp_path)
+    run(server, "keep(a=1, b=2, c=3)")
+    # Values are bound when a program starts, so forget() shows from the next one.
+    run(server, "forget('a')")
+    assert run(server, "return 'a' in globals(), b")["value"] == [False, 2]
+    assert run(server, "return 0")["kept"] == ["b", "c"]
+    cleared = run(server, "forget()\nreturn b")
+    assert cleared["value"] == 2 and "kept" not in cleared
+    assert run(server, "return 'b' in globals()")["value"] is False
+
+
+def test_keep_refuses_names_programs_already_have(tmp_path):
+    server = make(tmp_path)
+    for name in ("lf", "keep", "forget", "print", "LocalForgeError", "list", "__name__", "1x", "a-b", "if"):
+        body = run(server, f"try:\n    keep(fine=1, **{{{name!r}: 2}})\nexcept ValueError as e:\n    return str(e)")
+        assert f'"{name}"' in body["value"] and "pick another" in body["value"], body
+        # Nothing in that call is kept.
+        assert "kept" not in body
+    body = run(server, "try:\n    keep({'a': 1})\nexcept TypeError as e:\n    return str(e)")
+    assert "keep(name=value)" in body["value"]
+
+
+def test_keep_refuses_what_the_program_defined_and_what_cannot_be_pickled(tmp_path):
+    server = make(tmp_path)
+    body = run(server, """
+def f():
+    pass
+
+class C:
+    def m(self):
+        pass
+
+out = []
+for value in (f, C, C(), lambda: 1, [f], {"m": C().m}):
+    try:
+        keep(v=value)
+    except TypeError as e:
+        out.append(str(e))
+try:
+    import threading
+    keep(lock=threading.Lock())
+except TypeError as e:
+    out.append(str(e))
+return out
+""")
+    *defined, lock = body["value"]
+    assert len(defined) == 6 and all("define it again in the next program" in m for m in defined), defined
+    assert lock.startswith('keep: "lock" can\'t be pickled: ') and "lock" in lock[30:]
+    assert "kept" not in body
+    # A module's own function is kept by reference.
+    run(server, "import os.path\nkeep(join=os.path.join)")
+    assert run(server, "return join('a', 'b')")["value"] == os.path.join("a", "b")
+
+
+def test_kept_values_past_the_cap_drop_the_oldest_across_sessions(tmp_path, monkeypatch):
+    import pickle
+    from agent_runtime import program
+    size = len(pickle.dumps("x" * 10, pickle.HIGHEST_PROTOCOL))
+    # Room for two such values.
+    monkeypatch.setattr(program, "KEEP_BYTES", size * 2 + size // 2)
+    server = make(tmp_path)
+    run(server, "keep(a='x' * 10)", session="one")
+    run(server, "keep(b='x' * 10)", session="two")
+    # Setting a again makes it the newest.
+    run(server, "keep(a='x' * 10)", session="one")
+    third = run(server, "keep(c='x' * 10)\nreturn 0", session="one")
+    assert third["kept"] == ["a", "c"]
+    assert run(server, "return 'b' in globals()", session="two")["value"] is False
+    big = run(server, "try:\n    keep(d='x' * 1000)\nexcept ValueError as e:\n    return str(e)", session="one")
+    assert f"over the {size * 2 + size // 2}-byte cap" in big["value"] and big["kept"] == ["a", "c"]

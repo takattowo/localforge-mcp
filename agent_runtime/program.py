@@ -8,7 +8,10 @@ program returns (and prints) goes back.
 from __future__ import annotations
 import ast
 import builtins
+import io
 import json
+import keyword
+import pickle
 import threading
 import traceback
 import types
@@ -19,6 +22,10 @@ FILENAME = "<program>"
 # Functions and classes a program defines get this __module__.
 MODULE = "__program__"
 INPUT_CHARS = 160
+# What keep() holds, as pickled bytes, across every session.
+KEEP_BYTES = 50_000_000
+# Names a kept value can't take: they would hide what every program has.
+TAKEN = frozenset(("lf", "keep", "forget", "print", "LocalForgeError", "__builtins__", "__program__", *dir(builtins)))
 
 
 class LocalForgeError(Exception):
@@ -45,6 +52,69 @@ def _compile(code):
     return compile(wrapper, FILENAME, "exec")
 
 
+class Kept:
+    """keep() values per session, as pickled copies, in memory only.
+
+    Past KEEP_BYTES, across every session, the least recently kept go first.
+    """
+
+    def __init__(self):
+        self.values = {}  # (session, name) -> pickled bytes, least recently kept first
+        self.lock = threading.Lock()
+
+    def names(self, session):
+        with self.lock:
+            return [name for owner, name in self.values if owner == session]
+
+    def items(self, session):
+        with self.lock:
+            return [(name, data) for (owner, name), data in self.values.items() if owner == session]
+
+    def keep(self, session, entries):
+        size = sum(map(len, entries.values()))
+        if size > KEEP_BYTES:
+            raise ValueError(f"keep: {size} bytes is over the {KEEP_BYTES}-byte cap")
+        with self.lock:
+            for name, data in entries.items():
+                self.values.pop((session, name), None)
+                self.values[(session, name)] = data
+            total = sum(map(len, self.values.values()))
+            while total > KEEP_BYTES:
+                total -= len(self.values.pop(next(iter(self.values))))
+
+    def forget(self, session, name=None):
+        with self.lock:
+            for key in [key for key in self.values if key[0] == session and name in (None, key[1])]:
+                del self.values[key]
+
+
+class _Defined(Exception):
+    pass
+
+
+class _Finder(pickle.Pickler):
+    # Pickle saves functions and classes by reference, and one the program defined has no real module, so it
+    # can't be kept; this pass only finds one, to say so.
+    def persistent_id(self, item):
+        if isinstance(item, (types.FunctionType, type)) and getattr(item, "__module__", None) == MODULE:
+            raise _Defined()
+        return None
+
+
+def _pickled(name, value):
+    try:
+        return pickle.dumps(value, pickle.HIGHEST_PROTOCOL)
+    except Exception as e:
+        try:
+            _Finder(io.BytesIO(), pickle.HIGHEST_PROTOCOL).dump(value)
+        except _Defined:
+            raise TypeError(f'keep: "{name}" holds a function or class this program defined; '
+                            "define it again in the next program") from None
+        except Exception:
+            pass
+        raise TypeError(f"keep: \"{name}\" can't be pickled: {e}") from None
+
+
 def _failure(error):
     kind = "ToolFailure" if isinstance(error, LocalForgeError) else "ExecutionFailure"
     lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__) if frame.filename == FILENAME]
@@ -53,8 +123,9 @@ def _failure(error):
 
 
 class _Run:
-    def __init__(self, server):
+    def __init__(self, server, session):
         self.server = server
+        self.session = session
         self.rows = []
         self.out = []
         self.warnings = []
@@ -88,6 +159,22 @@ class _Run:
         with self.lock:
             self.out.append(text)
 
+    def keep(self, *args, **values):
+        if args:
+            raise TypeError("keep takes names: keep(name=value)")
+        entries = {}
+        for name, value in values.items():
+            if not name.isidentifier() or keyword.iskeyword(name) or name in TAKEN:
+                raise ValueError(f"keep: \"{name}\" can't be a variable: not an identifier, a keyword, or a name "
+                                 "every program has; pick another")
+            entries[name] = _pickled(name, value)
+        self.server.kept.keep(self.session, entries)
+
+    def forget(self, name=None):
+        if name is not None and not isinstance(name, str):
+            raise TypeError("forget takes a kept name, or nothing for all")
+        self.server.kept.forget(self.session, name)
+
     def tool(self, name):
         def call(*args, **arguments):
             if args:
@@ -111,6 +198,9 @@ class _Run:
             body["logs"] = logs
         if self.warnings:
             body["warnings"] = self.warnings
+        kept = self.server.kept.names(self.session)
+        if kept:
+            body["kept"] = kept
         if failure is None:
             # A completed call only as a count: the program already had its result. A failed run keeps every
             # row, since it has no value to show which side effects happened.
@@ -144,15 +234,21 @@ def _plain(value, run):
 def run(server, code, timeout_seconds=None, session="default"):
     if not isinstance(code, str):
         raise RuntimeFault("invalid_arguments", "program code must be a string")
-    state = _Run(server)
+    state = _Run(server, session)
     try:
         compiled = _compile(code)
     except (SyntaxError, ValueError) as e:  # ValueError: a null byte, before Python 3.12
         where = f" (line {e.lineno})" if getattr(e, "lineno", None) else ""
         return state.reply(("ParseError", f"{type(e).__name__}: {getattr(e, 'msg', e)}{where}"))
     lf = types.SimpleNamespace(**{name: state.tool(name) for name in server.schemas if name != "program"})
-    namespace = {"__name__": MODULE, "__builtins__": builtins, "lf": lf, "print": state.print,
-                 "LocalForgeError": LocalForgeError}
+    namespace = {"__name__": MODULE, "__builtins__": builtins}
+    # Kept values are bound when the program starts: a keep() or forget() shows from the next program on.
+    for name, data in server.kept.items(session):
+        try:
+            namespace[name] = pickle.loads(data)
+        except Exception as e:
+            state.warnings.append(f'kept "{name}" could not be loaded: {e}')
+    namespace.update(lf=lf, keep=state.keep, forget=state.forget, print=state.print, LocalForgeError=LocalForgeError)
     exec(compiled, namespace)
     main = namespace.pop("__program__")
     outcome = {}

@@ -474,6 +474,8 @@ class Server:
         self.state = StateStore(cfg.state_file) if cfg.state_file else None
         self.cap = Capabilities(cfg, self.paths, self.policy, self.processes, self.state)
         self.todos = TodoStore(self.state)
+        # The program tool's keep() values, shared by every session's programs.
+        self.kept = program.Kept()
         self._client_log = None
         # Name the client sent in initialize, for call_log lines.
         self.client = None
