@@ -319,6 +319,10 @@ def test_the_reply_comes_back_at_the_limit_while_a_call_or_a_blocking_call_runs_
     started = time.monotonic()
     body = run(server, "import time\ntime.sleep(3)\nreturn 1")
     assert time.monotonic() - started < 2.9 and body["error"]["kind"] == "TimeoutExceeded"
+    # A call a program's own thread still runs when the program returns shows as interrupted.
+    body = run(server, f"import threading, time\nthreading.Thread(target=lambda: lf.execute(command={sleeper!r})).start()\n"
+                       "time.sleep(0.5)\nreturn 'left early'")
+    assert body["value"] == "left early" and [c["status"] for c in body["calls"]] == ["interrupted"]
 
 
 def _reply_bytes(body):

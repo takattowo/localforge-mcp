@@ -100,7 +100,10 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `process_buffer_bytes` | `4000000` | Kept output per process; the oldest part is dropped past it. |
 | `max_result_bytes` | `200000` | Any tool result above this is saved to a file (minimum 1024). |
 | `spill_dir` | per-config folder under `%TEMP%\localforge-results` | Where saved output goes; added to the read roots. |
-| `max_concurrency` | `8` | Tool calls run in parallel. |
+| `max_concurrency` | `16` | Tool calls run in parallel; a running `program` holds one for its whole run. |
+| `program_timeout_seconds` | `120` | Time limit of a `program` without `timeout_seconds`. |
+| `program_max_timeout_seconds` | `280` | Most a `program` may ask for with `timeout_seconds`. Quick ends a tool call at 300 s, so keep it under that. |
+| `program_max_calls` | `5000` | `lf.*` calls per `program` (a `batch` counts as one). |
 | `edit_diff_max_bytes` | `4000` | Diff returned by edits; `0` turns it off. |
 | `edit_checks` | `{}` | File glob to argv run after each edit of a matching file. |
 | `edit_check_timeout_seconds` | `30` | Timeout of an edit check. |
@@ -108,7 +111,7 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `project_instruction_files` | `["AGENTS.md", "CLAUDE.md"]` | Instruction file names. |
 | `max_project_instruction_bytes` | `8000` | Total budget for them. |
 | `log_to_client` | `false` | MCP log notification per tool call (`LOCALFORGE_LOG=1` writes it to stderr). |
-| `call_log` | off | File that gets one JSON line per tool call: `at` (UTC), `client` (the name from `initialize`), `tool`, `result` (`ok`, `failed` for a result with `success: false`, or the error code), `ms` and `chars` (result size). Never the arguments. A relative path is next to the config; environment variables expand: `${NAME}` and `%NAME%` must be set (an unset one is a config error), a bare `$NAME` expands if set and otherwise stays as written, as do `$$`, `%%` and a lone `$` or `%` (`\\nas\d$`). A `batch` logs each call inside it, then itself. A file that can't be written turns the log off until restart, with one stderr line; calls are never failed for it. Servers sharing one file (Quick's and codemode's) can rarely lose or break a line written at the same instant, so readers should skip lines that don't parse. |
+| `call_log` | off | File that gets one JSON line per tool call: `at` (UTC), `client` (the name from `initialize`), `tool`, `result` (`ok`, `failed` for a result with `success: false` or a `program` with `ok: false`, or the error code), `ms` and `chars` (result size). Never the arguments. A relative path is next to the config; environment variables expand: `${NAME}` and `%NAME%` must be set (an unset one is a config error), a bare `$NAME` expands if set and otherwise stays as written, as do `$$`, `%%` and a lone `$` or `%` (`\\nas\d$`). A `batch` or `program` logs each call inside it, then itself. A file that can't be written turns the log off until restart, with one stderr line; calls are never failed for it. Servers sharing one file (Quick's and codemode's) can rarely lose or break a line written at the same instant, so readers should skip lines that don't parse. |
 | `structured_content` | `false` | Add `structuredContent` to tool results. |
 | `advanced_features` | `false` | See [Advanced features](#advanced-features). |
 | `require_absolute_paths` | `true` | Every call names its location: `filesystem` and `search` (and each `multi_search` entry) an absolute `path`/`destination` or an absolute `cwd`; `git`, `execute` and `process start` an absolute `cwd`. Otherwise `relative_path`, since the runtime cwd is shared by every chat and task of the client. Search hits are then absolute. `false` lets calls use the runtime cwd. |
@@ -173,6 +176,7 @@ Runs a command and waits. Prefer argv arrays (`{"command": ["npm", "test"], "cwd
 - Each stream returns at most `max_inline_output_bytes`, head and tail; cut output is saved as `stdout_path`/`stderr_path` for `filesystem read` or `search`.
 - A command still running at its timeout (default `execute_background_after_seconds`) keeps running as a process entry: `success: false`, `error_type: "backgrounded"`, `process_id` (`exec-...`), `next_after`. Follow it with `process wait`/`read`, end it with `process stop`. `kill_on_timeout: true` stops it instead (`error_type: "timeout"`). So does a full `max_processes`. A command that exits while something it started holds its output is kept the same way.
 - An argv command whose program cannot be found fails with `command_not_found` (on Windows with a PATH / `shell: true` hint for `.cmd`, `.bat` and `.ps1`).
+- A call the client cancels (`notifications/cancelled`) stops its command (`error_type: "cancelled"`) and, as MCP says, gets no reply.
 - Output is UTF-8: on Windows the server switches its console to code page 65001 and children get `PYTHONUTF8=1` unless set (pass `env: {"PYTHONUTF8": "0"}` for legacy programs). Children also get the two git no-prompt variables.
 - Complex quoting (multi-line PowerShell, nested `python -c`) is easier as a script written with `filesystem write` and run by path. For ssh, use key auth with `-o BatchMode=yes` so prompts never hang.
 
@@ -188,7 +192,7 @@ Persistent task list: `get`, `add` (`title`), `update` (`id`, `title`, `status`:
 
 ## Advanced features
 
-`batch`, `multi_search` and `filesystem` `multi_edit` need `"advanced_features": true` in `localforge.json` (default false). Off, they are not listed, and a call to them fails like any unknown tool, action or argument.
+`batch`, `multi_search`, `program` and `filesystem` `multi_edit` need `"advanced_features": true` in `localforge.json` (default false). Off, they are not listed, and a call to them fails like any unknown tool, action or argument.
 
 ```json
 {
@@ -197,11 +201,29 @@ Persistent task list: `get`, `add` (`title`), `update` (`id`, `title`, `status`:
 }
 ```
 
-- `batch`: up to 16 calls (`{"tool", "arguments", "label"}`) in one request, in parallel; distinct paths run concurrently and edits to one file serialize. Results come back with `index` and `label`; a failing call is reported on its own. With `"sequential": true` calls run in order and stop at the first failure (an error or `success: false`); the rest come back `skipped`, with `completed` and `stopped_at`. A sequential run that outlasts `execute_background_after_seconds` skips the calls left. Entries may name `bash`, `shell`, `sh`, `powershell`, `pwsh`, `cmd` (run as `execute`, in `default_shell`) or `grep`, `rg`, `ripgrep` (run as `search`), with a `note`. Nested `batch` is refused.
+- `batch`: up to 16 calls (`{"tool", "arguments", "label"}`) in one request, in parallel; distinct paths run concurrently and edits to one file serialize. Results come back with `index` and `label`; a failing call is reported on its own. With `"sequential": true` calls run in order and stop at the first failure (an error or `success: false`); the rest come back `skipped`, with `completed` and `stopped_at`. A sequential run that outlasts `execute_background_after_seconds` skips the calls left. Entries may name `bash`, `shell`, `sh`, `powershell`, `pwsh`, `cmd` (run as `execute`, in `default_shell`) or `grep`, `rg`, `ripgrep` (run as `search`), with a `note`. Nested `batch` and `program` entries are refused.
 - `multi_search`: up to 16 `search` entries (with optional `label`) in parallel; a bad entry fails only itself.
 - `multi_edit`: several exact replacements (`edits`, up to 32, each with `old_text`, `new_text`, optional `expected_occurrences` or `replace_all`) to one file, applied in order, validated end-to-end and written once; one failing edit leaves the file untouched.
+- `program`: a Python program that calls the other tools in the server and returns only its result; see below.
 
 **Warning:** These features can cause Quick agents to have issues: responses often get interrupted for various reasons, and sub-agents especially can get stuck. The cause hasn't been found and it happens often. Use at your own risk.
+
+### `program`
+
+Runs a Python program in the server that calls the other tools as `lf.<tool>(**arguments)`; only what it returns goes back, so a program can chain calls and cut big results down before the model sees them.
+
+```json
+{"code": "hits = lf.search(query=\"TODO\", path=r\"C:\\src\\app\")\nreturn [f[\"path\"] for f in hits[\"results\"]]"}
+```
+
+- `code` is plain synchronous Python; a top-level `return x` sends `x` back (no `return`: `null`). Tuples and sets come back as lists; any other value JSON can't hold as its `str()`, with a `warnings` line.
+- `lf.<tool>` takes the direct tool's arguments as keywords and goes through the same checks, call log and state as a direct call: processes, todos and the runtime cwd are the ones direct calls see (`workspace` `set_cwd` moves it for every chat). Results are plain dicts. A refused call raises `LocalForgeError` (`.type` is the error code, `.message`, `.data`); a command that fails returns `success: false`. Every tool but `program` is there; `lf.batch` and `lf.multi_search` run calls in parallel.
+- `print()` goes to `logs`, one entry per line, up to 5,000,000 characters (later prints are dropped, with a warning). Other writes to `sys.stdout` (`pprint`, `sys.stdout.write`) go to the server's stderr. `os.system` and subprocess output a program does not capture write to the server's stdout itself and can break the connection. A program must not read stdin (`input()`, `sys.stdin`): it carries the client's requests.
+- `keep(name=value, ...)` saves pickled copies: in the session's later programs each name is a ready variable, of the same type (a set stays a set). `forget(name)` drops one, `forget()` all of the session. A name must be an identifier no program already has (`lf`, `keep`, `forget`, `print`, `LocalForgeError`, a builtin). Functions and classes a program defines can't be kept (define them again in the next program), nor can a value pickle refuses. `session` (default `default`) picks whose values a program gets: one server serves every chat and task, so a background task passes a unique one. Values are bound when a program starts, so `keep()` and `forget()` show from the next program on, and a `keep()` stays when the program fails afterwards. All sessions together hold up to 50 MB of pickled data; past that the least recently kept values go first, and one `keep()` over 50 MB is refused. Memory only: a restart loses them.
+- Reply: `ok`; `value`, or `error` with `kind` (`ParseError`, `ExecutionFailure`, `ToolFailure` for a `LocalForgeError` the program didn't catch, `InvalidDataValue`, `TimeoutExceeded`, `ToolCallLimitExceeded`, `InternalError`) and `message` (with the program's line); `logs`; `warnings`; `kept` (the session's names); `calls` (`tool`, `status`, `input`). After a run that succeeded, `calls` lists only the calls that failed (including `success: false`) or were still running (`interrupted`: they may still finish), and `completed` counts the rest per tool; a failed run lists every call and is an error result (`isError`). A reply over 30,000 bytes is saved whole to `spill_dir` (`lf-program-result-*.json`) and comes back as `spilled` (`path`, `bytes`), the calls that fit (`calls_omitted` counts the rest) and a `preview`.
+- Limits: `timeout_seconds` (default `program_timeout_seconds`, at most `program_max_timeout_seconds`) and `program_max_calls`. Past either, every `lf.*` call raises `ProgramStop`, and a program running plain Python gets it raised in (a `BaseException`, so `except Exception` lets it through). A call in flight is not stopped: the reply comes back about a second after the limit, with that call `interrupted`, and the call finishes in the background. A blocking call outside `lf` (`time.sleep(999)`, a socket read) runs on until it returns, though the reply comes back on time.
+- A client cancel (`notifications/cancelled`) stops the program the same way, and the request gets no reply. Calls it was running are not cancelled.
+- It is not a sandbox: see [Safety notes](#safety-notes).
 
 ## Large results
 
@@ -215,6 +237,7 @@ Any tool result over `max_result_bytes` is saved whole as JSON in `spill_dir` an
 - Secret-looking variables are filtered from children, and output gets basic secret redaction. Neither is complete.
 - `AGENTS.md`/`CLAUDE.md` from a repository steer the agent; set `project_instruction_files` to `[]` (or `load_project_instructions` to `false`) for untrusted code.
 - There is no approval tool: approving calls is the MCP host's job.
+- `program` (with `advanced_features`) runs agent-written Python inside the server, with your permissions: only its `lf.*` calls go through LocalForge's checks. `open()`, `os`, `shutil`, `subprocess`, sockets and `ctypes` skip roots, `denied_paths`, `mode` and `network`, so give `program` the host approval rule you give `execute`, or leave `advanced_features` off.
 
 ## Limitations
 
