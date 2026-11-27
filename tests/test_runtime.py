@@ -1958,7 +1958,7 @@ def test_call_log(tmp_path):
     assert [line["result"] for line in lines] == ["ok", refused.value.code, "failed", "ok", "ok"]
     for line in lines:
         assert line["client"] == "tester" and line["at"].endswith("Z") and line["ms"] >= 0, line
-        assert set(line) <= {"at", "client", "tool", "result", "ms", "chars"}, line
+        assert set(line) <= {"at", "client", "tool", "action", "git_command", "result", "ms", "chars"}, line
     assert lines[0]["chars"] > 0 and "chars" not in lines[1]
     # No arguments: paths and commands stay out of the log.
     assert "secret-name" not in text and "SystemExit" not in text
@@ -1970,6 +1970,35 @@ def test_call_log(tmp_path):
         server.call("workspace", {"action": "get"})
     assert json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["result"] == "internal_error"
     assert make(tmp_path).cfg.call_log is None
+
+
+def test_call_log_names_the_action_and_git_subcommand_only(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    (tmp_path / "secret-name.txt").write_text("hi")
+    server.call("filesystem", {"action": "read", "path": "secret-name.txt"})
+    server.call("workspace", {"action": "get"})
+    server.call("execute", {"command": [sys.executable, "-c", "print(1)"]})
+    server.call("search", {"query": "hi", "path": str(tmp_path)})
+    for args in (["status", "--", "secret-name.txt"], ["-c", "x.y=z", "log"], [5], [], ["a b"], ["x" * 33]):
+        with pytest.raises(RuntimeFault):
+            server.call("git", {"action": "run", "args": args, "cwd": str(tmp_path / "nope")})
+    with pytest.raises(RuntimeFault):
+        server.call("git", {"action": "status", "args": ["add"], "cwd": str(tmp_path / "nope")})
+    with pytest.raises(RuntimeFault):
+        server.call("filesystem", {"action": "read\\secret", "path": "x"})
+    with pytest.raises(RuntimeFault):
+        server.call("process", {"action": 7})
+    # Inside a batch too.
+    server.call("batch", {"calls": [{"tool": "todo", "arguments": {"action": "get"}}]})
+    text = log.read_text(encoding="utf-8")
+    lines = [json.loads(line) for line in text.splitlines()]
+    assert [(line["tool"], line.get("action"), line.get("git_command")) for line in lines] == [
+        ("filesystem", "read", None), ("workspace", "get", None), ("execute", None, None), ("search", None, None),
+        ("git", "run", "status"), ("git", "run", None), ("git", "run", None), ("git", "run", None),
+        ("git", "run", "other"), ("git", "run", "other"), ("git", "status", None),
+        ("filesystem", "other", None), ("process", None, None), ("todo", "get", None), ("batch", None, None)]
+    assert "secret" not in text and "x.y" not in text and "nope" not in text
 
 
 def test_call_log_that_cannot_be_written_warns_once_and_stops(tmp_path, capsys):

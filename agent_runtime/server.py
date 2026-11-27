@@ -630,15 +630,16 @@ class Server:
             if self.cfg.log_to_client:
                 self._log_to_client("info", f"tool={name} ms={elapsed} {fault}")
             if self.cfg.call_log and not self._call_log_off:
-                self._log_call(name, elapsed, fault, value)
+                self._log_call(name, elapsed, fault, value, arguments)
 
-    def _log_call(self, name, ms, fault, value):
-        # Tool, outcome, time and size only: arguments can hold paths, commands and secrets.
+    def _log_call(self, name, ms, fault, value, arguments=None):
+        # Tool, action, outcome, time and size only: arguments can hold paths, commands and secrets.
         failed = fault == "ok" and isinstance(value, dict) and (
             value.get("success") is False or (name == "program" and value.get("ok") is False))
         entry = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                  **({"client": self.client} if self.client else {}),
-                 "tool": name, "result": "failed" if failed else fault, "ms": ms}
+                 "tool": name, **self._log_action(name, arguments),
+                 "result": "failed" if failed else fault, "ms": ms}
         # Logging must never fail a call: on the first failure it warns and stays off, so the log has no silent gap.
         try:
             if value is not None:
@@ -661,6 +662,21 @@ class Server:
                     return
                 self._call_log_off = True
             print(f"localforge: call_log unusable, calls are not logged until restart: {e}", file=sys.stderr)
+
+    @staticmethod
+    def _log_action(name, arguments):
+        # The only argument values logged: a short identifier, else "other".
+        def word(value):
+            return value if len(value) <= 32 and re.fullmatch(r"[A-Za-z0-9_-]+", value) else "other"
+        action = arguments.get("action") if isinstance(arguments, dict) else None
+        if not isinstance(action, str):
+            return {}
+        logged = {"action": word(action)}
+        args = arguments.get("args")
+        if name == "git" and action == "run" and isinstance(args, list) and args:
+            if isinstance(args[0], str) and not args[0].startswith("-"):
+                logged["git_command"] = word(args[0])
+        return logged
 
     def _dispatch(self, name, arguments):
         if name not in self.schemas:

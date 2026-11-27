@@ -532,8 +532,11 @@ def test_a_program_is_one_call_log_line_after_its_calls(tmp_path):
     run(server, "raise ValueError('secret-ish')")
     text = log.read_text(encoding="utf-8")
     # Like a batch: its calls first, then itself; a program that fails is logged as failed.
-    assert [(line["tool"], line["result"]) for line in map(json.loads, text.splitlines())] == [
+    lines = list(map(json.loads, text.splitlines()))
+    assert [(line["tool"], line["result"]) for line in lines] == [
         ("todo", "ok"), ("program", "ok"), ("program", "failed")]
+    # A call inside a program logs its action; the program itself has none.
+    assert [line.get("action") for line in lines] == ["get", None, None]
     # Never the code or what it returned.
     assert "secret-ish" not in text and "lf.todo" not in text
 
