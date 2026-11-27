@@ -920,7 +920,8 @@ def test_process_not_found_names_known_ids(tmp_path):
         with pytest.raises(RuntimeFault) as missing:
             server.processes.read("nope")
         assert missing.value.code == "process_not_found"
-        assert "known-1" in missing.value.message and "codemode" in missing.value.message
+        assert "known-1" in missing.value.message and "own processes" in missing.value.message
+        assert "codemode" not in missing.value.message
     finally:
         server.processes.stop("known-1", True)
 

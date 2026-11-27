@@ -644,7 +644,7 @@ class Server:
             if value is not None:
                 entry["chars"] = len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
             line = json.dumps(entry, ensure_ascii=False) + "\n"
-            # shortcut: Quick's LocalForge and codemode's child append to one file with no shared lock, and on Windows
+            # shortcut: LocalForge servers of different clients can append to one file with no shared lock, and on Windows
             # two writes at the same instant can overwrite each other (a lost or broken line, never a failed call);
             # readers skip lines that don't parse. Add a file lock if that shows up.
             with self._call_log_lock:
