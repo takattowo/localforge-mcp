@@ -65,7 +65,7 @@ def _clip(text, limit):
 def _compile(code):
     # The program becomes the body of a function, so a top-level return works and line numbers stay the program's.
     wrapper = ast.parse("def __program__():\n    pass", FILENAME)
-    wrapper.body[0].body = ast.parse(code, FILENAME).body or [ast.Pass()]
+    wrapper.body[0].body = ast.parse(code, FILENAME).body or wrapper.body[0].body
     return compile(wrapper, FILENAME, "exec")
 
 
@@ -135,7 +135,10 @@ def _pickled(name, value):
 def _failure(error):
     kind = "ToolFailure" if isinstance(error, LocalForgeError) else "ExecutionFailure"
     lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__) if frame.filename == FILENAME]
-    text = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    try:
+        text = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    except Exception:  # a broken __str__
+        text = type(error).__name__
     return kind, text + (f" (line {lines[-1]})" if lines else "")
 
 
@@ -171,7 +174,8 @@ class _Run:
                     self.stopped = ("TimeoutExceeded", self.timeout)
                 elif self.cancel is not None and self.cancel.is_set():
                     self.stopped = CANCELLED
-            if self.stopped:
+            # A thread the program left running gets no calls after it returned.
+            if self.stopped or self.finished:
                 raise ProgramStop()
             self.rows.append(row)
             self.in_calls += 1
@@ -237,12 +241,24 @@ class _Run:
                 raise ValueError(f"keep: \"{name}\" can't be a variable: not an identifier, a keyword, or a name "
                                  "every program has; pick another")
             entries[name] = _pickled(name, value)
-        self.server.kept.keep(self.session, entries)
+        self._store(lambda: self.server.kept.keep(self.session, entries))
 
     def forget(self, name=None):
         if name is not None and not isinstance(name, str):
             raise TypeError("forget takes a kept name, or nothing for all")
-        self.server.kept.forget(self.session, name)
+        self._store(lambda: self.server.kept.forget(self.session, name))
+
+    def _store(self, change):
+        # Like a tool call: no stop is raised in while the shared store changes, which could leave it half changed.
+        with self.lock:
+            if self.stopped or self.finished:
+                raise ProgramStop()
+            self.in_calls += 1
+        try:
+            change()
+        finally:
+            with self.lock:
+                self.in_calls -= 1
 
     def tool(self, name):
         def call(*args, **arguments):
@@ -327,6 +343,7 @@ def _fit(body, server):
         # An error message gets at most an eighth of the cap.
         head["error"] = {"kind": error["kind"], "message": _clip(error["message"], REPLY_BYTES // 8)}
     if "kept" in body:
+        # shortcut: kept names are never cut, so hundreds of long ones could still go over the cap.
         head["kept"] = body["kept"]
     if path is None:
         return _with_calls(head, body["calls"])
@@ -381,30 +398,42 @@ def run(server, code, timeout_seconds=None, session="default", cancel=None):
         where = f" (line {e.lineno})" if getattr(e, "lineno", None) else ""
         return state.reply(("ParseError", f"{type(e).__name__}: {getattr(e, 'msg', e)}{where}"))
     lf = types.SimpleNamespace(**{name: state.tool(name) for name in server.schemas if name != "program"})
-    namespace = {"__name__": MODULE, "__builtins__": builtins}
-    # Kept values are bound when the program starts: a keep() or forget() shows from the next program on.
-    for name, data in server.kept.items(session):
-        try:
-            namespace[name] = pickle.loads(data)
-        except Exception as e:
-            state.warnings.append(f'kept "{name}" could not be loaded: {e}')
-    namespace.update(lf=lf, keep=state.keep, forget=state.forget, print=state.print, LocalForgeError=LocalForgeError)
+    namespace = {"__name__": MODULE, "__builtins__": builtins, "lf": lf, "keep": state.keep, "forget": state.forget,
+                 "print": state.print, "LocalForgeError": LocalForgeError}
     exec(compiled, namespace)
     main = namespace.pop("__program__")
+    kept = server.kept.items(session)
     outcome = {}
 
+    # Everything that can run the program's own code (unpickling, the program, str() of what it returns) runs on its
+    # thread, under its limits.
     def target():
         try:
-            outcome["value"] = main()
+            # Kept values are bound when the program starts: a keep() or forget() shows from the next program on.
+            for name, data in kept:
+                try:
+                    namespace[name] = pickle.loads(data)
+                except Exception as e:
+                    state.warnings.append(f'kept "{name}" could not be loaded: {e}')
+            value = main()
+            try:
+                outcome["value"] = _plain(value, state)
+            except (TypeError, ValueError) as e:
+                outcome["failure"] = ("InvalidDataValue", f"the return value can't be sent as JSON: {e}")
         except ProgramStop:
             pass
         except BaseException as e:
-            outcome["error"] = e
+            outcome["failure"] = _failure(e)
         finally:
-            with state.lock:
-                state.finished = True
-                # A stop raised in just as the program ended must not go off later, in this thread.
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(threading.get_ident()), None)
+            # The thread ends only after this, so stop() never raises into an ended thread (or one with its id).
+            while not state.finished:
+                try:
+                    with state.lock:
+                        state.finished = True
+                        # A stop raised in just as the program ended must not go off later, in this thread.
+                        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(threading.get_ident()), None)
+                except ProgramStop:
+                    pass
 
     state.deadline = time.monotonic() + limit
     state.thread = threading.Thread(target=target, name="localforge-program", daemon=True)
@@ -422,10 +451,6 @@ def run(server, code, timeout_seconds=None, session="default", cancel=None):
         state.thread.join(0.05)
     if state.stopped:
         return state.reply(state.stopped)
-    if "error" in outcome:
-        return state.reply(_failure(outcome["error"]))
-    try:
-        value = _plain(outcome.get("value"), state)
-    except (TypeError, ValueError) as e:
-        return state.reply(("InvalidDataValue", f"the return value can't be sent as JSON: {e}"))
-    return state.reply(value=value)
+    if "failure" in outcome:
+        return state.reply(outcome["failure"])
+    return state.reply(value=outcome.get("value"))

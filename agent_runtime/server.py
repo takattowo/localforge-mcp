@@ -954,7 +954,11 @@ class Server:
                 if not isinstance(params, dict) or not isinstance(params.get("name"), str):
                     raise RuntimeFault("invalid_arguments", "tools/call requires params.name")
                 self._request.cancel = cancel
-                value = self.call(params["name"], params.get("arguments", {}))
+                # One cancelled while it waited for a worker does not run at all.
+                value = None if cancel.is_set() else self.call(params["name"], params.get("arguments", {}))
+            except Exception:
+                if not cancel.is_set():
+                    raise
             finally:
                 self._request.cancel = None
                 with self._cancels_lock:
@@ -1102,7 +1106,7 @@ class Server:
                                       f"Server overloaded: more than {MAX_PENDING_REQUESTS} "
                                       "requests pending. Slow down or raise max_concurrency."}})
                 return
-            if method == "tools/call" and not is_notification:
+            if method == "tools/call" and not is_notification and request.get("jsonrpc") == "2.0":
                 # Known from now on, so a cancel that comes before the call starts still stops it.
                 self._cancel_event(request_id)
             try:

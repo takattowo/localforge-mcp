@@ -85,6 +85,9 @@ return refused, res["success"], res["exit_code"]
 
 def test_a_failing_program_says_what_went_wrong_and_where(tmp_path):
     server = make(tmp_path)
+    # An empty program, or one with only comments, is a no-op.
+    for code in ("", "  \n", "# nothing to do\n"):
+        assert run(server, code) == {"ok": True, "value": None, "calls": []}, repr(code)
     assert run(server, "x = 1\nreturn x / 0") == {
         "ok": False, "error": {"kind": "ExecutionFailure", "message": "ZeroDivisionError: division by zero (line 2)"},
         "calls": []}
@@ -325,6 +328,20 @@ def test_the_reply_comes_back_at_the_limit_while_a_call_or_a_blocking_call_runs_
     assert body["value"] == "left early" and [c["status"] for c in body["calls"]] == ["interrupted"]
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_the_limit_also_covers_turning_the_value_into_json_and_a_finished_program_makes_no_calls(tmp_path):
+    server = make(tmp_path, program_timeout_seconds=1)
+    started = time.monotonic()
+    body = run(server, "class Slow:\n    def __str__(self):\n        while True:\n            pass\n\nreturn Slow()")
+    assert time.monotonic() - started < 4 and body["error"]["kind"] == "TimeoutExceeded"
+    # A thread the program left behind can't call tools once the program has returned.
+    body = run(server, "import threading, time\n\ndef later():\n    time.sleep(0.5)\n"
+                       "    lf.todo(action='add', title='after the reply')\n\nthreading.Thread(target=later).start()\nreturn 1")
+    assert body["ok"]
+    time.sleep(1.5)
+    assert server.call("todo", {"action": "get"})["todos"] == []
+
+
 def _reply_bytes(body):
     return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
 
@@ -459,6 +476,32 @@ def test_run_stdio_cancels_a_program_even_when_every_worker_is_busy(tmp_path, mo
     server.run_stdio()
     assert time.monotonic() - started < 10
     assert [json.loads(line)["id"] for line in out.getvalue().splitlines()] == [2]
+
+
+def test_a_request_cancelled_while_it_waits_for_a_worker_never_runs(tmp_path, monkeypatch):
+    import io
+    server = make(tmp_path, max_concurrency=1)
+    ran = tmp_path / "ran.txt"
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "program", "arguments": {"code": "import time\ntime.sleep(1)"}}},
+             # Queued behind the program on the only worker, then cancelled before it starts.
+             {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+              "params": {"name": "execute", "arguments": {
+                  "command": [sys.executable, "-c", f"open({str(ran)!r}, 'w').close()"]}}},
+             {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}},
+             # Not JSON-RPC 2.0: refused, and nothing is left behind for it.
+             {"jsonrpc": "1.0", "id": 3, "method": "tools/call", "params": {"name": "todo"}}]
+
+    class _FakeStdin:
+        buffer = io.BytesIO("".join(json.dumps(line) + "\n" for line in lines).encode())
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin())
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    server.run_stdio()
+    replies = {reply["id"]: reply for reply in map(json.loads, out.getvalue().splitlines())}
+    assert sorted(replies) == [1, 3] and replies[3]["error"]["code"] == -32600
+    assert not ran.exists() and server._cancels == {}
 
 
 def test_a_program_is_one_call_log_line_after_its_calls(tmp_path):
