@@ -3131,7 +3131,8 @@ def test_windows_powershell_curl_and_and_hint(tmp_path):
     server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
     curl = server.cap.execute("(Get-Command curl).CommandType; (Get-Command wget -ErrorAction SilentlyContinue).CommandType")
     assert curl["success"] and curl["stdout"].split() == ["Application"]
-    chained = server.cap.execute("echo a && echo b")
+    # A chain the 5.1 rewrite can't take (no right side) still fails, with the hint.
+    chained = server.cap.execute("echo a &&")
     assert not chained["success"] and "&&" in chained["hint"]
     # Commands without curl/wget run as written: no prelude in the error.
     assert "Remove-Item" not in chained["stderr"] and "char:8" in chained["stderr"]
@@ -3151,6 +3152,61 @@ def test_windows_powershell_curl_and_and_hint(tmp_path):
     assert server.cap.execute("# x\n(Get-Command curl).CommandType")["stdout"].strip() == "Application"
     # The prelude shares line 1, so error line numbers stay as written.
     assert "At line:1" in server.cap.execute("throw 'x'")["stderr"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell only")
+def test_windows_powershell_runs_and_and_or(tmp_path):
+    server = make(tmp_path)
+    server.cfg.default_shell = "powershell"
+    server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
+    both = server.cap.execute("echo one && echo two")
+    assert both["success"] and both["stdout"].split() == ["one", "two"] and "hint" not in both
+    failed = server.cap.execute("cmd /c exit 1 && echo no")
+    assert not failed["success"] and "no" not in failed["stdout"]
+    rescued = server.cap.execute("cmd /c exit 1 || echo yes")
+    assert rescued["success"] and rescued["stdout"].split() == ["yes"]
+    # Left to right: || sees the failed exit 1 through the skipped echo.
+    assert server.cap.execute("cmd /c exit 1 && echo no || echo yes")["stdout"].split() == ["yes"]
+    assert server.cap.execute('echo "a && b"')["stdout"].strip() == "a && b"
+
+
+def test_powershell_51_and_or_rewrite(tmp_path):
+    import agent_runtime.security as sec
+    cfg = Config(str(tmp_path), default_shell="powershell")
+
+    def script(command):
+        return sec.command_for_spawn(cfg, command, True)[-1]
+
+    # As PowerShell 7 defines them: each operator looks at $? of what ran last.
+    assert script("echo one && echo two") == "echo one ; if ($?) { echo two }"
+    assert script("a || b") == "a ; if (-not $?) { b }"
+    assert script("a && b || c") == "a ; if ($?) { b }; if (-not $?) { c }"
+    # Strings, here-strings, comments and escapes keep their && and || as written.
+    for literal in ("echo 'a && b'", 'echo "a || b"', "echo 'it''s && x'", 'echo "say ""a && b"""',
+                    'echo "`"a && b"', "echo @'\na && b\n'@", 'echo @"\na || b\n"@', "echo a # x && y",
+                    "echo a <# x\n&& y #>", "echo a`&`& b"):
+        assert script(literal) == literal, literal
+    assert script("echo 'a && b' && echo \"c || d\"") == "echo 'a && b' ; if ($?) { echo \"c || d\" }"
+    # A comment ends the chain before it.
+    assert script("a && b # c && d") == "a ; if ($?) { b  }# c && d"
+    # So do ; a newline, and the bracket that closes the block the chain is in.
+    assert script("a && b; c || d\ne && f") == "a ; if ($?) { b }; c ; if (-not $?) { d }\ne ; if ($?) { f }"
+    assert script("if ($ok) { a && b }") == "if ($ok) { a ; if ($?) { b  }}"
+    assert script("$(a && b); @(c || d)") == "$(a ; if ($?) { b }); @(c ; if (-not $?) { d })"
+    assert script("a && $(b || c) && d") == "a ; if ($?) { $(b ; if (-not $?) { c }) }; if ($?) { d }"
+    # Code in a string's $( ) is code: its quotes nest and its chains are rewritten.
+    assert script('echo "$("a && b")" ${x&&y}') == 'echo "$("a && b")" ${x&&y}'
+    assert script('echo "x$(a && b)"') == 'echo "x$(a ; if ($?) { b })"'
+    # Unsure: runs as written, as before. PowerShell 7 assigns a whole chain,
+    # and ( ), [ ] and @{ } can't hold statements.
+    for unsure in ("&& b", "a &&", "a && && b", "a &&\nb", "a && b |\nc", "echo 'a && b", 'echo "a && b',
+                   "{ a && b", "a && b }", "echo a#b && c", "a && b <# x", "echo @'\na && b",
+                   "(a && b)", "@{ k = a && b }", "$x[a && b]", "$x = a && b", "[int]$n = a || b",
+                   "cmd /c --% a && b", "echo \u201ca && b\u201d", "echo \u2018a && b\u2019"):
+        assert script(unsure) == unsure, unsure
+    # Only Windows PowerShell 5.1 gets the rewrite.
+    for shell in ("pwsh", "cmd", "sh"):
+        assert sec.command_for_spawn(Config(str(tmp_path), default_shell=shell), "a && b", True)[-1] == "a && b"
 
 
 def test_auto_shell_picks_pwsh_when_installed(tmp_path, monkeypatch):

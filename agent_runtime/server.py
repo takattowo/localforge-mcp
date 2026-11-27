@@ -414,7 +414,7 @@ DESCRIPTIONS = {
 
 # Filled into the execute description from default_shell.
 SHELL_NOTES = {
-    "powershell": "String commands run in Windows PowerShell 5.1: no && or ||, chain with ; or make separate calls. ",
+    "powershell": "String commands run in Windows PowerShell 5.1: && and || are rewritten into if ($?) checks, except inside ( ) or after an assignment. ",
     "pwsh": "String commands run in PowerShell 7 (pwsh): && and || work. ",
     "cmd": "String commands run in cmd.exe. ",
     "sh": "String commands run in /bin/sh. ",

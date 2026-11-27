@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `execute` and `process`: under Windows PowerShell 5.1 (`default_shell` `powershell`, or `auto` without PowerShell 7), `&&` and `||` in string commands work. They are rewritten the way PowerShell 7 defines them, left to right: `a && b` runs as `a; if ($?) { b }`, `a || b` as `a; if (-not $?) { b }`. A chain inside `( )`, `[ ]` or `@{ }`, one after an assignment, or anything the rewrite is unsure of runs as written, as before (a failed one gets the hint).
+
 ## 1.12.0
 
 - New `program` tool (with `advanced_features`), replacing the separate localforge-codemode-mcp server: a Python program that calls the other tools in this server as `lf.<tool>(**arguments)` and returns only its result. Calls go through the same checks, call log and state as direct ones, so processes, todos and the cwd are shared (no more "start and follow a process from the same side"). A refused call raises `LocalForgeError`; a failed command returns `success: false`. `print()` goes to `logs`; `keep(name=value)` keeps pickled copies (a set stays a set) as variables for the session's later programs, 50 MB across sessions, oldest first out; `forget()` drops them. Limits: `program_timeout_seconds` (120), `program_max_timeout_seconds` (280) and `program_max_calls` (5000), checked at every `lf.*` call, with a plain-Python loop stopped by an exception raised into it. A reply over 30,000 bytes is saved to `spill_dir` and comes back as its path, a preview and the calls that fit. One call log line per program, after its calls; a program with `ok: false` counts as `failed`. `batch` refuses `program` entries.

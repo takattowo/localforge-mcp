@@ -10,7 +10,7 @@ Local Windows coding runtime for AWS Quick and other MCP clients. It gives an ag
 - Python 3.11 or newer, preferably from python.org (not the Microsoft Store; see [Limitations](#limitations)).
 - Git, for the `git` tool.
 - ripgrep (optional, recommended): faster `search`; a Python fallback is used without it.
-- PowerShell 7 (optional, recommended): `&&`/`||` in string commands. `winget install --id Microsoft.PowerShell --source winget`.
+- PowerShell 7 (optional, recommended): `&&`/`||` anywhere in string commands (Windows PowerShell 5.1 gets the usual cases rewritten). `winget install --id Microsoft.PowerShell --source winget`.
 - Whatever your projects need (Node.js, .NET SDK, Java, Docker, ...).
 
 ## Install
@@ -85,7 +85,7 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `deny_environment` | `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*KEY*`, `AWS_*`, `AZURE_*`, `GITHUB_*`, `NPM_TOKEN` | Name globs never passed on; a call's `env` naming one fails with `environment_denied`. |
 | `extra_environment` | `{}` | Variables added for every child. |
 
-`default_shell: "auto"` picks `pwsh` when PowerShell 7 is installed (on Windows also found in its MSI or Store/winget folder when not on `PATH`), else `powershell` (Windows PowerShell 5.1) on Windows and `sh` elsewhere. It is resolved once at startup; restart after installing PowerShell 7. Under `pwsh`, shell commands get `NO_COLOR=1`. Windows PowerShell 5.1 has no `&&`/`||` (a failed one gets a `hint`); under `powershell`, a command that mentions `curl` or `wget` drops those aliases so the real `curl.exe` runs.
+`default_shell: "auto"` picks `pwsh` when PowerShell 7 is installed (on Windows also found in its MSI or Store/winget folder when not on `PATH`), else `powershell` (Windows PowerShell 5.1) on Windows and `sh` elsewhere. It is resolved once at startup; restart after installing PowerShell 7. Under `pwsh`, shell commands get `NO_COLOR=1`. Windows PowerShell 5.1 has no `&&`/`||`, so under `powershell` they are rewritten the way PowerShell 7 defines them: `a && b || c` runs as `a; if ($?) { b }; if (-not $?) { c }`. A chain inside `( )`, `[ ]` or `@{ }`, one after an assignment (`$x = a && b`), or anything the rewrite is unsure of runs as written, as before (a failed one gets a `hint`). In 5.1, `$?` is false after a native command with `2>&1` that writes to stderr, even when it succeeds. Under `powershell`, a command that mentions `curl` or `wget` drops those aliases so the real `curl.exe` runs.
 
 `network: "disabled"` is command classification, not packet filtering: it blocks `curl`, `wget`, `git`, `npm`, `npx`, `pnpm`, `yarn`, `pip`, `python`, `py` and `docker` with `install`, `fetch`, `pull`, `push`, `clone` or a URL, and nearly every `gh` command. Use Windows Firewall, a proxy, a container or a VM for real restrictions.
 

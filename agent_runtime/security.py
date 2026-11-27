@@ -135,8 +135,73 @@ _PS_SCRIPT_START = re.compile(r"using\s|#requires|param\s*\(|\[cmdletbinding", r
 # Only commands that name curl or wget need the prelude; every other
 # command runs as written, so its errors show its own text and columns.
 _PS_NEEDS_PRELUDE = re.compile(r"\b(?:curl|wget)\b", re.I)
+# Windows PowerShell 5.1 has no && or ||. They become what PowerShell 7
+# defines them as, left to right, each looking at $? of what ran last:
+# a && b || c is a; if ($?) { b }; if (-not $?) { c }. A command the
+# scanner is unsure of runs as written, so it fails as before.
+# shortcut: in 5.1, $? after a native command with 2>&1 is false once it writes to stderr, even on success (PowerShell 7 fixed it); install PowerShell 7 where that matters.
+# PowerShell reads these as quotes too; --% passes the rest of the line on as written.
+_PS_UNSURE = re.compile("[\u2018\u2019\u201a\u201b\u201c\u201d\u201e]|--%")
+# Skipped: escapes, block comments, here-strings, single-quoted strings, ${names}.
+_PS_CODE = re.compile(r"""`.|<\#.*?\#>|@'.*?\n'@|@".*?\n"@|'(?:[^']|'')*'|\$\{[^}]*\}
+    |(?P<comment>(?<!\S)\#[^\r\n]*)|(?P<op>&&|\|\|)|(?P<open>[$@]?\(|@?\{|\[)|(?P<close>[)}\]])
+    |(?P<end>[;\r\n])|(?P<quote>")|(?P<odd>[#']|@["'])""", re.S | re.X)
+_PS_STRING = re.compile(r'`.|""|(?P<open>\$\()|(?P<close>")', re.S)
+_PS_CLOSER = {"(": ")", "$(": ")", "@(": ")", "{": "}", "@{": "}", "[": "]", '"': '"'}
+
+
+def _powershell_chains(command):
+    """command with && and || rewritten for Windows PowerShell 5.1, or as written when unsure."""
+    if not ("&&" in command or "||" in command) or _PS_UNSURE.search(command):
+        return command
+    edits, stack, at = [], [["", 0, []]], 0  # each level: opener, chain start, operator positions
+    while True:
+        level = stack[-1]
+        m = (_PS_STRING if level[0] == '"' else _PS_CODE).search(command, at)
+        if not m:
+            break
+        kind, at = m.lastgroup, m.end()
+        if kind == "op" and level[0] in ("", "$(", "@(", "{"):
+            level[2].append(m.start())
+        elif kind in ("open", "quote"):
+            stack.append([m.group(), at, []])
+        elif kind in ("end", "comment", "close"):
+            if not _chain_end(command, level, m.start(), edits):
+                return command
+            if kind != "close":
+                level[1:] = [at, []]
+            elif _PS_CLOSER.get(level[0]) == m.group():
+                stack.pop()
+            else:
+                return command
+        elif kind:  # an operator in ( ), [ ] or @{ }, or anything odd
+            return command
+    if len(stack) > 1 or not _chain_end(command, stack[0], len(command), edits):
+        return command
+    out, last = [], 0
+    for pos, size, text in sorted(edits):
+        out += [command[last:pos], text]
+        last = pos + size
+    return "".join(out) + command[last:]
+
+
+def _chain_end(command, level, end, edits):
+    """Queue the rewrite of level's chain, which ends at end; False when unsure."""
+    _, start, ops = level
+    if not ops:
+        return True
+    parts = [command[a:b].strip() for a, b in zip([start] + [p + 2 for p in ops], ops + [end])]
+    # PowerShell 7 assigns the whole chain; a line ending in | goes on.
+    if not all(parts) or any(p.endswith("|") for p in parts) or re.match(r"[$\[].*=", parts[0], re.S):
+        return False
+    for k, p in enumerate(ops):
+        edits.append((p, 2, ("}" if k else "") + ("; if ($?) {" if command[p] == "&" else "; if (-not $?) {")))
+    edits.append((end, 0, " }"))
+    return True
+
 
 def _powershell_script(command):
+    command = _powershell_chains(command)
     if not _PS_NEEDS_PRELUDE.search(command):
         return command
     body = command[_PS_LEADING.match(command).end():]
