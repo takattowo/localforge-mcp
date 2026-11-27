@@ -3201,7 +3201,7 @@ def test_powershell_51_and_or_rewrite(tmp_path):
     # and ( ), [ ] and @{ } can't hold statements.
     for unsure in ("&& b", "a &&", "a && && b", "a &&\nb", "a && b |\nc", "echo 'a && b", 'echo "a && b',
                    "{ a && b", "a && b }", "echo a#b && c", "a && b <# x", "echo @'\na && b",
-                   "(a && b)", "@{ k = a && b }", "$x[a && b]", "$x = a && b", "[int]$n = a || b",
+                   "(a && b)", "@{ k = a && b }", "$x[a && b]", "$x = a && b", "[int]$n = a || b", "$x =\n a && b",
                    "cmd /c --% a && b", "echo \u201ca && b\u201d", "echo \u2018a && b\u2019"):
         assert script(unsure) == unsure, unsure
     # Only Windows PowerShell 5.1 gets the rewrite.

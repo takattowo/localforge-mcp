@@ -191,8 +191,9 @@ def _chain_end(command, level, end, edits):
     if not ops:
         return True
     parts = [command[a:b].strip() for a, b in zip([start] + [p + 2 for p in ops], ops + [end])]
-    # PowerShell 7 assigns the whole chain; a line ending in | goes on.
-    if not all(parts) or any(p.endswith("|") for p in parts) or re.match(r"[$\[].*=", parts[0], re.S):
+    # PowerShell 7 assigns the whole chain, also one after a line ending in =; a line ending in | goes on.
+    if (not all(parts) or any(p.endswith("|") for p in parts) or re.match(r"[$\[].*=", parts[0], re.S)
+            or command[:start].rstrip().endswith("=")):
         return False
     for k, p in enumerate(ops):
         edits.append((p, 2, ("}" if k else "") + ("; if ($?) {" if command[p] == "&" else "; if (-not $?) {")))
