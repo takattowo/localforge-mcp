@@ -32,7 +32,12 @@ class Config:
     process_buffer_bytes: int = 4_000_000
     process_ttl_seconds: int = 3600
     max_processes: int = 50
-    max_concurrency: int = 8
+    # Tool calls run at once; a running program holds one slot for its whole run.
+    max_concurrency: int = 16
+    # The program tool: default and longest time limit per program, and lf.* calls per program.
+    program_timeout_seconds: int = 120
+    program_max_timeout_seconds: int = 280
+    program_max_calls: int = 5000
     state_file: str | None = None
     config_path: str | None = None
     inherit_environment: list[str] = field(default_factory=lambda: [
@@ -106,7 +111,7 @@ class Config:
             raise ValueError(f"invalid mode: {cfg.mode}")
         if cfg.network not in NETWORK_MODES:
             raise ValueError("network must be 'disabled' or 'unrestricted'")
-        for name in ("default_timeout_seconds", "execute_background_after_seconds", "max_capture_bytes", "max_file_read_bytes", "max_read_chars", "process_buffer_bytes", "process_ttl_seconds", "max_processes", "max_concurrency", "max_inline_output_bytes", "max_result_bytes", "edit_check_timeout_seconds", "max_project_instruction_bytes"):
+        for name in ("default_timeout_seconds", "execute_background_after_seconds", "max_capture_bytes", "max_file_read_bytes", "max_read_chars", "process_buffer_bytes", "process_ttl_seconds", "max_processes", "max_concurrency", "max_inline_output_bytes", "max_result_bytes", "edit_check_timeout_seconds", "max_project_instruction_bytes", "program_timeout_seconds", "program_max_timeout_seconds", "program_max_calls"):
             if int(getattr(cfg, name)) <= 0:
                 raise ValueError(f"{name} must be positive")
         if int(cfg.max_read_chars) < 64:
