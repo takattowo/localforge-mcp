@@ -805,10 +805,10 @@ class Server:
             return reply
 
         def run(index, name, arguments, label):
-            if name == "batch":
+            if name in ("batch", "program"):
                 results[index] = {"index": index, "tool": name, "label": label,
                                   "error": {"code": "invalid_arguments",
-                                            "message": "batch cannot nest batch calls"}}
+                                            "message": f"batch cannot nest {name} calls"}}
                 return
             # Parallel calls would race on the cwd a set_cwd changes.
             if (name == "workspace" and not sequential

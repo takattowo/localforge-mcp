@@ -117,6 +117,9 @@ return names, [r["index"] for r in both["results"] if "result" in r], len(found[
     assert ran == [0, 1] and found == 1
     assert "keyword arguments" in positional
     assert body["completed"] == {"batch": 1, "multi_search": 1}
+    # Nor does batch run a program.
+    out = server.call("batch", {"calls": [{"tool": "program", "arguments": {"code": "return 1"}}]})
+    assert out["results"][0]["error"] == {"code": "invalid_arguments", "message": "batch cannot nest program calls"}
 
 
 def test_processes_are_shared_with_direct_calls(tmp_path):
