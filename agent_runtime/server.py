@@ -476,6 +476,11 @@ class Server:
         self.todos = TodoStore(self.state)
         # The program tool's keep() values, shared by every session's programs.
         self.kept = program.Kept()
+        # tools/call requests in flight, by JSON request id: notifications/cancelled sets the event, and the
+        # thread handling the request finds it in self._request.cancel (program and execute stop on it).
+        self._cancels = {}
+        self._cancels_lock = threading.Lock()
+        self._request = threading.local()
         self._client_log = None
         # Name the client sent in initialize, for call_log lines.
         self.client = None
@@ -705,7 +710,7 @@ class Server:
         if name == "git": return self.cap.git(**args)
         if name == "execute": return self.cap.execute(**args)
         if name == "todo": return self._todo(args)
-        if name == "program": return program.run(self, **args)
+        if name == "program": return program.run(self, **args, cancel=getattr(self._request, "cancel", None))
         action = args.pop("action")
         required_by_action = {
             "start": ["command"], "read": ["process_id"], "wait": ["process_id"], "write": ["process_id", "text"],
@@ -921,6 +926,10 @@ class Server:
                 return value, out
             cap //= 2
 
+    def _cancel_event(self, request_id):
+        with self._cancels_lock:
+            return self._cancels.setdefault(json.dumps(request_id), threading.Event())
+
     def handle(self, request):
         if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
             raise ValueError("Invalid Request")
@@ -939,9 +948,19 @@ class Server:
             result = {"tools": self.tools()}
         elif method == "tools/call":
             params = request.get("params")
-            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
-                raise RuntimeFault("invalid_arguments", "tools/call requires params.name")
-            value = self.call(params["name"], params.get("arguments", {}))
+            cancel = self._cancel_event(request_id)
+            try:
+                if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+                    raise RuntimeFault("invalid_arguments", "tools/call requires params.name")
+                self._request.cancel = cancel
+                value = self.call(params["name"], params.get("arguments", {}))
+            finally:
+                self._request.cancel = None
+                with self._cancels_lock:
+                    self._cancels.pop(json.dumps(request_id), None)
+            if cancel.is_set():
+                # MCP: the receiver of a cancel sends no reply to that request.
+                return None
             # Compact separators: the model reads this text, so every
             # byte costs tokens. structuredContent repeats the whole
             # result; Quick showed both copies on failed calls, so it
@@ -955,6 +974,14 @@ class Server:
                 result["structuredContent"] = value
         elif method == "ping":
             result = {}
+        elif method == "notifications/cancelled":
+            params = request.get("params")
+            if isinstance(params, dict):
+                with self._cancels_lock:
+                    event = self._cancels.get(json.dumps(params.get("requestId")))
+                if event is not None:
+                    event.set()
+            return None
         elif method.startswith("notifications/") or method == "initialized":
             return None
         else:
@@ -1044,6 +1071,7 @@ class Server:
             # as they expect no response anyway.
             nonlocal pending
             request_id = None
+            request = None
             is_notification = False
             try:
                 request = json.loads(raw)
@@ -1052,6 +1080,14 @@ class Server:
                     is_notification = "id" not in request
             except ValueError:
                 pass
+            method = request.get("method") if isinstance(request, dict) else None
+            if is_notification and method == "notifications/cancelled":
+                # Handled here, not on the pool: a cancel must not wait behind the calls it stops.
+                try:
+                    self.handle(request)
+                except Exception:
+                    pass
+                return
             with pending_lock:
                 pending += 1
                 overloaded = pending > MAX_PENDING_REQUESTS
@@ -1064,6 +1100,9 @@ class Server:
                                       f"Server overloaded: more than {MAX_PENDING_REQUESTS} "
                                       "requests pending. Slow down or raise max_concurrency."}})
                 return
+            if method == "tools/call" and not is_notification:
+                # Known from now on, so a cancel that comes before the call starts still stops it.
+                self._cancel_event(request_id)
             try:
                 self.pool.submit(_handle, raw)
             except RuntimeError:

@@ -30,6 +30,7 @@ KEEP_BYTES = 50_000_000
 TAKEN = frozenset(("lf", "keep", "forget", "print", "LocalForgeError", "__builtins__", "__program__", *dir(builtins)))
 # How long a stopped program gets to end before the reply goes without it.
 GRACE_SECONDS = 1.0
+CANCELLED = ("Cancelled", "The run was cancelled.")
 # A bigger reply is saved to the spill folder; the model gets its path, a preview and the calls that fit.
 REPLY_BYTES = 30_000
 # Printed text kept per program; later prints are dropped.
@@ -150,6 +151,7 @@ class _Run:
         self.lock = threading.Lock()
         self.deadline = 0.0
         self.timeout = ""
+        self.cancel = None
         self.stopped = None  # (kind, message) once the run is stopped
         self.in_calls = 0
         self.thread = None
@@ -167,6 +169,8 @@ class _Run:
                     self.stopped = ("ToolCallLimitExceeded", f"The program made more than {self.max_calls} tool calls.")
                 elif time.monotonic() >= self.deadline:
                     self.stopped = ("TimeoutExceeded", self.timeout)
+                elif self.cancel is not None and self.cancel.is_set():
+                    self.stopped = CANCELLED
             if self.stopped:
                 raise ProgramStop()
             self.rows.append(row)
@@ -358,7 +362,7 @@ def _plain(value, run):
     return plain
 
 
-def run(server, code, timeout_seconds=None, session="default"):
+def run(server, code, timeout_seconds=None, session="default", cancel=None):
     cfg = server.cfg
     if not isinstance(code, str):
         raise RuntimeFault("invalid_arguments", "program code must be a string")
@@ -370,6 +374,7 @@ def run(server, code, timeout_seconds=None, session="default"):
     limit = min(float(asked), float(cfg.program_max_timeout_seconds))
     state = _Run(server, session, int(cfg.program_max_calls))
     state.timeout = f"The program ran over its {limit:g} s time limit."
+    state.cancel = cancel
     try:
         compiled = _compile(code)
     except (SyntaxError, ValueError) as e:  # ValueError: a null byte, before Python 3.12
@@ -405,8 +410,11 @@ def run(server, code, timeout_seconds=None, session="default"):
     state.thread = threading.Thread(target=target, name="localforge-program", daemon=True)
     state.thread.start()
     while state.thread.is_alive():
-        if time.monotonic() >= state.deadline:
+        if cancel is not None and cancel.is_set():
+            state.stop(*CANCELLED)
+        elif time.monotonic() >= state.deadline:
             state.stop("TimeoutExceeded", state.timeout)
+        if state.stopped:
             state.thread.join(GRACE_SECONDS)
             if state.thread.is_alive():
                 threading.Thread(target=state.reap, name="localforge-program-reaper", daemon=True).start()

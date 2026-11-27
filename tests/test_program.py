@@ -406,3 +406,52 @@ def test_prints_past_the_log_cap_are_dropped_with_a_warning(tmp_path, monkeypatc
     monkeypatch.setattr(program, "LOG_CHARS", 10)
     body = run(make(tmp_path), "for _ in range(5):\n    print('abc')")
     assert body["logs"] == ["abc", "abc"] and body["warnings"] == ["logs: over 10 characters, later prints dropped"]
+
+
+def _tools_call(server, request_id, name, arguments):
+    return server.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}})
+
+
+def _cancel(server, request_id):
+    return server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                          "params": {"requestId": request_id, "reason": "user"}})
+
+
+def test_a_cancelled_program_stops_and_gets_no_reply(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    server = make(tmp_path)
+    started = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(_tools_call, server, 7, "program", {"code": "keep(y=2)\nwhile True:\n    pass"})
+        time.sleep(0.5)
+        assert _cancel(server, 7) is None
+        # MCP: a cancelled request gets no reply.
+        assert future.result(timeout=10) is None
+    assert time.monotonic() - started < 5
+    # keep() ran before the cancel, so its value stays.
+    assert run(server, "return y")["value"] == 2
+    # A cancel for a finished or unknown request is ignored.
+    assert _cancel(server, 7) is None and _cancel(server, "nope") is None
+    assert _tools_call(server, 7, "program", {"code": "return 3"})["result"]["content"][0]["text"].startswith('{"ok":true')
+
+
+def test_run_stdio_cancels_a_program_even_when_every_worker_is_busy(tmp_path, monkeypatch):
+    import io
+    server = make(tmp_path, max_concurrency=1)
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "program", "arguments": {"code": "while True:\n    pass"}}},
+             # Read at once, so it can come before the call starts: it still counts.
+             {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+             {"jsonrpc": "2.0", "id": 2, "method": "ping"}]
+
+    class _FakeStdin:
+        buffer = io.BytesIO("".join(json.dumps(line) + "\n" for line in lines).encode())
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin())
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    started = time.monotonic()
+    server.run_stdio()
+    assert time.monotonic() - started < 10
+    assert [json.loads(line)["id"] for line in out.getvalue().splitlines()] == [2]
