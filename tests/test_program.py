@@ -468,3 +468,50 @@ def test_a_program_is_one_call_log_line_after_its_calls(tmp_path):
         ("todo", "ok"), ("program", "ok"), ("program", "failed")]
     # Never the code or what it returned.
     assert "secret-ish" not in text and "lf.todo" not in text
+
+
+def test_the_stdio_server_runs_programs_and_keeps_stdout_for_replies(tmp_path):
+    import subprocess
+    config = tmp_path / "lf.json"
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "spill_dir": str(tmp_path / "spill"),
+                                  "advanced_features": True}))
+    (tmp_path / "a.txt").write_bytes(b"one\n")
+    code = f"""
+import pprint, sys
+print("to logs")
+sys.stdout.write("stray write\\n")
+pprint.pprint({{"stray": "pprint"}})
+return lf.filesystem(action="read", path={str(tmp_path / "a.txt")!r})["content"]
+"""
+
+    def call(request_id, arguments):
+        return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": "program", "arguments": arguments}}
+
+    messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                call(3, {"code": code}),
+                # Without the cancel this would run for the default 120 s.
+                call(4, {"code": "while True:\n    pass"}),
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}}]
+    err = tmp_path / "server.err"
+    with open(err, "wb") as err_file:
+        # A hidden console of its own, so the live server's console code page is untouched.
+        server = subprocess.Popen([sys.executable, "-m", "agent_runtime.server"],
+                                  cwd=str(Path(__file__).resolve().parent.parent),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_file,
+                                  env={**os.environ, "LOCALFORGE_CONFIG": str(config)},
+                                  creationflags=0x08000000 if os.name == "nt" else 0)
+        started = time.monotonic()
+        out, _ = server.communicate("".join(json.dumps(m) + "\n" for m in messages).encode(), timeout=60)
+    assert server.returncode == 0 and time.monotonic() - started < 30
+    # Every stdout line is a JSON-RPC message: the program's stray writes went to stderr.
+    replies = {reply["id"]: reply for reply in map(json.loads, out.decode().splitlines())}
+    assert "stray write" in err.read_text(encoding="utf-8", errors="replace")
+    assert "program" in {tool["name"] for tool in replies[2]["result"]["tools"]}
+    body = json.loads(replies[3]["result"]["content"][0]["text"])
+    assert body["value"] == "one\n" and body["logs"] == ["to logs"], body
+    # The cancelled call gets no reply.
+    assert sorted(replies) == [1, 2, 3]

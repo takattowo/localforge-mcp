@@ -993,7 +993,7 @@ class Server:
             return None
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
-    def run_stdio(self):
+    def run_stdio(self, out=None):
         """Serve newline-delimited JSON-RPC on stdio with concurrent tool calls.
 
         Each request is handled on the shared thread pool, so pipelined
@@ -1009,6 +1009,7 @@ class Server:
         """
         write_lock = threading.Lock()
         stdout_dead = False
+        out = out or sys.stdout
 
         def _write(response):
             nonlocal stdout_dead
@@ -1018,8 +1019,8 @@ class Server:
 
             def _emit():
                 with write_lock:
-                    sys.stdout.write(payload)
-                    sys.stdout.flush()
+                    out.write(payload)
+                    out.flush()
 
             if not _guarded_write(_emit, STDOUT_WRITE_TIMEOUT_SECONDS):
                 # The client is not draining stdout (or the pipe is
@@ -1159,7 +1160,10 @@ def main():
     except Exception as e:
         print(f"configuration error: {e}", file=sys.stderr)
         raise SystemExit(2)
-    server.run_stdio()
+    # Programs run Python in this process: their stray writes to sys.stdout (sys.stdout.write, pprint) go to
+    # stderr, and replies keep the real stdout to themselves.
+    out, sys.stdout = sys.stdout, sys.stderr
+    server.run_stdio(out)
 
 
 if __name__ == "__main__":
