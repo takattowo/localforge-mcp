@@ -349,11 +349,12 @@ def _glob_tokens(glob):
                     j += 1
             cls = "[" + ("^" if negate else "") + "".join(items) + "]"
             try:
-                # A range or negation can cover "/" too ([ -~], [!a]).
-                spans_sep = re.fullmatch(cls, "/") is not None
+                re.compile(cls)
             except re.error:
-                spans_sep = False  # reported when the whole glob compiles
-            tokens.append(("sep" if spans_sep else "lit", cls))
+                tokens.append(("lit", cls))  # reported when the whole glob compiles
+            else:
+                # Like ripgrep 16, a class never matches "/", even a range or negation that covers it.
+                tokens.append(("lit", "(?:(?!/)" + cls + ")"))
             i = end
         else:
             tokens.append(("sep" if c == "/" else "lit", re.escape(c)))
@@ -400,14 +401,14 @@ def _glob_regex(pattern, folders=True):
     from the whole pattern before braces expand, as ripgrep does. A
     folder-only pattern matches whatever lies inside a matching folder,
     and never matches when folders is false (includes match files).
-    Returns None for a pattern ripgrep ignores: an empty one, or slashes
-    alone as an exclude; slashes alone as an include match nothing.
+    Returns None for a pattern ripgrep ignores: an empty one, a lone "/",
+    or slashes alone as an exclude; other slashes-only includes match nothing.
     """
     core = pattern.rstrip("/")
     if not pattern:
         return None
     if not core.strip("/"):
-        return None if folders else _NEVER
+        return None if folders or pattern == "/" else _NEVER
     anchored = "/" in core
     core = core.lstrip("/")
     suffix = ""

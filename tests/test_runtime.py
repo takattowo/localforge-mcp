@@ -2516,7 +2516,7 @@ def test_python_search_total_is_exact_unless_it_stopped_early(tmp_path, no_rg):
 
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_globs_follow_ripgrep_rules(tmp_path, request, engine):
-    # Expectations recorded from ripgrep 15.1.0 run from the search root;
+    # Expectations recorded from ripgrep 16.0.0 run from the search root;
     # the Python fallback must give the same answers.
     if engine == "ripgrep" and not shutil.which("rg"):
         pytest.skip("ripgrep unavailable")
@@ -2571,11 +2571,12 @@ def test_search_globs_follow_ripgrep_rules(tmp_path, request, engine):
     # A folder-only exclude ending in ** hides only folders below it.
     assert files(exclude=["src/**/"]) == ["a/src/x.py", "scripts/build", "src/a.py"]
     assert files(exclude=["**/"]) == []
-    # Slashes alone: as an include nothing matches, as an exclude it is ignored.
-    assert files(glob=["/"]) == []
+    # Slashes alone: a single "/" is ignored (ripgrep 16), more match nothing as an include; as an exclude, ignored.
+    assert files(glob=["/"]) == defaults
+    assert files(glob=["//"]) == []
     assert files(exclude=["/"]) == defaults
-    # A class can match "/" when its range covers it.
-    assert files(glob=["*/*[ -~]*"]) == ["a/src/x.py", "scripts/build", "src/a.py", "src/deep/a.py"]
+    # A class never matches "/" (ripgrep 16), even when its range covers it.
+    assert files(glob=["*/*[ -~]*"]) == ["scripts/build", "src/a.py"]
     # A range followed by -X is extended: [a-c-z] is a to z, so y.cs matches.
     assert files(glob=["[a-c-z]*.cs"]) == ["src/deep/er/y.cs"]
 
@@ -2600,16 +2601,18 @@ def test_python_glob_fallback_is_bounded(tmp_path, no_rg):
 def test_glob_atomic_form_matches_plain_translation():
     import re
     from agent_runtime.capabilities import _glob_body, _glob_tokens
-    # Includes a negated class, which can match "/" and so must not be
-    # folded into an atomic chunk (found by fuzzing).
-    cases = [("a**[!a]b*[!a]", "abbbb/b/"), ("*a*b*", "xaybz"), ("**/x/**/y", "q/x/r/x/y"),
-             ("*[ab]?*c", "zbqqc"), ("**/a/b/**/c", "a/b/a/b/c"), ("x/*[ -~]*", "x/a/b"),
-             ("*[+-0]*", "-a/b"), ("**/**/b", "a/b"), ("a/**/**", "a/b/c")]
+    # Includes negated and range classes, which must not be folded wrongly (found by fuzzing).
+    cases = [("a**[!a]b*[!a]", "axbyc"), ("*a*b*", "xaybz"), ("**/x/**/y", "q/x/r/x/y"),
+             ("*[ab]?*c", "zbqqc"), ("**/a/b/**/c", "a/b/a/b/c"), ("x/*[ -~]*", "x/ab"),
+             ("*[+-0]*", "-ab"), ("**/**/b", "a/b"), ("a/**/**", "a/b/c")]
     for glob, path in cases:
         plain = re.compile("".join(rx for _, rx in _glob_tokens(glob)))
         fast = re.compile(_glob_body(glob))
         assert bool(plain.fullmatch(path)) == bool(fast.fullmatch(path)), (glob, path)
         assert plain.fullmatch(path), (glob, path)
+    # A class never matches "/", even a negated one or a range over it.
+    for glob, path in (("a[!x]b", "a/b"), ("x/*[ -~]*", "x/a/b"), ("*[+-0]*", "-a/b")):
+        assert not re.compile(_glob_body(glob)).fullmatch(path), (glob, path)
     # Set-operation lookalikes in a class are literal, with no FutureWarning.
     import warnings
     from agent_runtime.capabilities import _glob_regex
