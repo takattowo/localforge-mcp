@@ -2555,7 +2555,7 @@ class Capabilities:
         return shown, full_cut or shown_cut, path
 
     def execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
-                kill_on_timeout=False):
+                kill_on_timeout=False, cancel=None):
         work = self.paths.resolve(cwd or ".", cwd=self.cwd, access="read", must_exist=True)
         command = coerce_command(command)
         stdin_bytes = None
@@ -2587,10 +2587,21 @@ class Capabilities:
         proc = item.proc
         if stdin_bytes is not None:
             threading.Thread(target=self._feed_stdin, args=(proc, stdin_bytes), daemon=True).start()
-        try:
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pass
+        # In short waits when the call can be cancelled (notifications/cancelled), so a cancel stops the command.
+        while True:
+            left = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=left if cancel is None else min(left, 0.2))
+                break
+            except subprocess.TimeoutExpired:
+                if cancel is None or cancel.is_set() or not left:
+                    break
+        cancelled = cancel is not None and cancel.is_set() and (proc.poll() is None or held(item))
+        if cancelled:
+            try:
+                self.processes.stop(item.id, True)
+            except subprocess.TimeoutExpired:
+                pass
 
         def drain():
             # Let the readers drain the pipes, both by one deadline (with a
@@ -2605,7 +2616,9 @@ class Capabilities:
             drain()
         error_type, hint = None, None
         running = proc.poll() is None
-        if running or held(item):
+        if cancelled:
+            error_type, hint = "cancelled", "The call was cancelled, so its command was stopped."
+        elif running or held(item):
             # Still running, or exited while a process it started holds
             # its output open: either way it can move to the background.
             # active() counts this command either way, so <= leaves it room.

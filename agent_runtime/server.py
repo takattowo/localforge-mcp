@@ -708,7 +708,7 @@ class Server:
             return self.cap.multi_search(**args, invalid=invalid)
         if name == "batch": return self.batch(**args)
         if name == "git": return self.cap.git(**args)
-        if name == "execute": return self.cap.execute(**args)
+        if name == "execute": return self.cap.execute(**args, cancel=getattr(self._request, "cancel", None))
         if name == "todo": return self._todo(args)
         if name == "program": return program.run(self, **args, cancel=getattr(self._request, "cancel", None))
         action = args.pop("action")

@@ -4934,3 +4934,23 @@ def test_files_only_with_a_query_lists_the_files_that_match(tmp_path, monkeypatc
     # Without a query it still lists files by name.
     names = server.call("search", {"files_only": True, "path": ".", "glob": ["*.py"]})
     assert sorted(r["path"] for r in names["results"]) == ["a.py", "b.py"] and "note" not in names
+
+
+def test_a_cancelled_execute_stops_its_command(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    server = make(tmp_path)
+    late = tmp_path / "late.txt"
+    # Writes a file after 3 s unless it is stopped before.
+    child = [sys.executable, "-c", f"import pathlib, time; time.sleep(3); pathlib.Path({str(late)!r}).write_text('x')"]
+    request = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+               "params": {"name": "execute", "arguments": {"command": child, "timeout": 30}}}
+    started = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(server.handle, request)
+        time.sleep(0.5)
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}})
+        # MCP: a cancelled request gets no reply.
+        assert future.result(timeout=10) is None
+    assert time.monotonic() - started < 3
+    time.sleep(3.5)
+    assert not late.exists() and not server.processes.items
