@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `program`: `forget()` takes several names (`forget("a", "b")`). A spilled reply is smaller: its `preview` is at most 4,000 bytes, and `calls` shows the first and last 5 rows (`calls_omitted` counts the rest; the saved file has every one).
 - `execute` and `process`: under Windows PowerShell 5.1 (`default_shell` `powershell`, or `auto` without PowerShell 7), `&&` and `||` in string commands work. They are rewritten the way PowerShell 7 defines them, left to right: `a && b` runs as `a; if ($?) { b }`, `a || b` as `a; if (-not $?) { b }`. A chain inside `( )`, `[ ]` or `@{ }`, one after an assignment, or anything the rewrite is unsure of runs as written, as before (a failed one gets the hint).
 
 ## 1.12.0

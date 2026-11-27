@@ -211,6 +211,13 @@ def test_forget_drops_one_value_or_all_of_the_session(tmp_path):
     assert run(server, "return 'b' in globals()")["value"] is False
 
 
+def test_forget_takes_several_names(tmp_path):
+    server = make(tmp_path)
+    run(server, "keep(a=1, b=2, c=3)")
+    run(server, "forget('a', 'c')")
+    assert run(server, "return 0")["kept"] == ["b"]
+
+
 def test_keep_refuses_names_programs_already_have(tmp_path):
     server = make(tmp_path)
     for name in ("lf", "keep", "forget", "print", "LocalForgeError", "list", "__name__", "1x", "a-b", "if"):
@@ -389,6 +396,20 @@ return "\u65e5\u672c" * 3000
     body = run(limited, "while True:\n    lf.todo(action='get')")
     assert _reply_bytes(body) <= 2000 and body["error"]["kind"] == "ToolCallLimitExceeded"
     assert len(body["calls"]) + body["calls_omitted"] == 40
+
+
+def test_a_spilled_reply_shows_the_first_and_last_calls_and_a_short_preview(tmp_path, monkeypatch):
+    from agent_runtime import program
+    monkeypatch.setattr(program, "PREVIEW_BYTES", 300)
+    monkeypatch.setattr(program, "REPLY_BYTES", 3000)
+    server = make(tmp_path, program_max_calls=200)
+    body = run(server, "while True:\n    lf.todo(action='get')")
+    assert body["error"]["kind"] == "ToolCallLimitExceeded" and body["spilled"]["path"]
+    # The whole list is in the saved file; the reply shows its two ends.
+    assert len(body["calls"]) == 10 and body["calls_omitted"] == 190
+    saved = json.loads(Path(body["spilled"]["path"]).read_text(encoding="utf-8"))
+    assert body["calls"] == saved["calls"][:5] + saved["calls"][-5:]
+    assert len(body["preview"].encode()) <= 300
 
 
 def test_only_the_newest_100_saved_files_are_kept(tmp_path, monkeypatch):

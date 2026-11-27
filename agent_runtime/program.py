@@ -33,6 +33,10 @@ GRACE_SECONDS = 1.0
 CANCELLED = ("Cancelled", "The run was cancelled.")
 # A bigger reply is saved to the spill folder; the model gets its path, a preview and the calls that fit.
 REPLY_BYTES = 30_000
+# A spilled reply's preview: enough to see the start, the rest is in the file.
+PREVIEW_BYTES = 4_000
+# A spilled reply shows this many call rows from each end; the file has them all.
+END_CALLS = 5
 # Printed text kept per program; later prints are dropped.
 # shortcut: logs are held in memory until the reply; stream them to a file if programs need to print more.
 LOG_CHARS = 5_000_000
@@ -243,10 +247,11 @@ class _Run:
             entries[name] = _pickled(name, value)
         self._store(lambda: self.server.kept.keep(self.session, entries))
 
-    def forget(self, name=None):
-        if name is not None and not isinstance(name, str):
-            raise TypeError("forget takes a kept name, or nothing for all")
-        self._store(lambda: self.server.kept.forget(self.session, name))
+    def forget(self, *names):
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("forget takes kept names, or nothing for all")
+        kept = self.server.kept
+        self._store(lambda: [kept.forget(self.session, name) for name in names] if names else kept.forget(self.session))
 
     def _store(self, change):
         # Like a tool call: no stop is raised in while the shared store changes, which could leave it half changed.
@@ -306,12 +311,14 @@ def _size(body):
     return len(_json(body).encode("utf-8", "surrogatepass"))
 
 
-def _with_calls(head, rows, **tail):
-    """head with as many call rows, from the start, as fit REPLY_BYTES; calls_omitted counts the rest."""
+def _with_calls(head, rows, total=None, **tail):
+    """head with as many call rows, from the start, as fit REPLY_BYTES; calls_omitted counts the rest of total."""
+    total = len(rows) if total is None else total
+
     def part(count):
         out = dict(head, calls=rows[:count])
-        if count < len(rows):
-            out["calls_omitted"] = len(rows) - count
+        if count < total:
+            out["calls_omitted"] = total - count
         out.update(tail)
         return out
 
@@ -350,12 +357,16 @@ def _fit(body, server):
     head["spilled"] = {"path": path, "bytes": size}
     if "completed" in body:
         head["completed"] = body["completed"]
-    reply = _with_calls(head, body["calls"], preview="")
-    # The longest start of the whole reply that still fits.
-    low, high = 0, min(len(text), REPLY_BYTES)
+    rows = body["calls"]
+    if len(rows) > 2 * END_CALLS:
+        rows = rows[:END_CALLS] + rows[-END_CALLS:]
+    reply = _with_calls(head, rows, len(body["calls"]), preview="")
+    # The longest start of the whole reply that fits PREVIEW_BYTES and the cap.
+    low, high = 0, min(len(text), PREVIEW_BYTES)
     while low < high:
         middle = (low + high + 1) // 2
-        if _size(dict(reply, preview=text[:middle])) <= REPLY_BYTES:
+        if (len(text[:middle].encode("utf-8", "surrogatepass")) <= PREVIEW_BYTES
+                and _size(dict(reply, preview=text[:middle])) <= REPLY_BYTES):
             low = middle
         else:
             high = middle - 1
