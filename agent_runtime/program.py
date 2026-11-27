@@ -8,11 +8,13 @@ program returns (and prints) goes back.
 from __future__ import annotations
 import ast
 import builtins
+import ctypes
 import io
 import json
 import keyword
 import pickle
 import threading
+import time
 import traceback
 import types
 
@@ -26,6 +28,8 @@ INPUT_CHARS = 160
 KEEP_BYTES = 50_000_000
 # Names a kept value can't take: they would hide what every program has.
 TAKEN = frozenset(("lf", "keep", "forget", "print", "LocalForgeError", "__builtins__", "__program__", *dir(builtins)))
+# How long a stopped program gets to end before the reply goes without it.
+GRACE_SECONDS = 1.0
 
 
 class LocalForgeError(Exception):
@@ -34,6 +38,13 @@ class LocalForgeError(Exception):
     def __init__(self, type, message, data=None):
         super().__init__(f"{type}: {message}")
         self.type, self.message, self.data = type, message, data
+
+
+class ProgramStop(BaseException):
+    """Raised in a program its run stopped (time limit, call limit, cancel).
+
+    Not an Exception, so a program's except Exception lets it through.
+    """
 
 
 def _json(value, default=None):
@@ -123,13 +134,20 @@ def _failure(error):
 
 
 class _Run:
-    def __init__(self, server, session):
+    def __init__(self, server, session, max_calls=0):
         self.server = server
         self.session = session
+        self.max_calls = max_calls
         self.rows = []
         self.out = []
         self.warnings = []
         self.lock = threading.Lock()
+        self.deadline = 0.0
+        self.timeout = ""
+        self.stopped = None  # (kind, message) once the run is stopped
+        self.in_calls = 0
+        self.thread = None
+        self.finished = False
 
     def call(self, name, arguments):
         try:
@@ -138,17 +156,52 @@ class _Run:
             shown = "[unserializable]"
         row = {"tool": name, "status": "running", "input": _clip(shown, INPUT_CHARS)}
         with self.lock:
+            if self.stopped is None:
+                if len(self.rows) >= self.max_calls:
+                    self.stopped = ("ToolCallLimitExceeded", f"The program made more than {self.max_calls} tool calls.")
+                elif time.monotonic() >= self.deadline:
+                    self.stopped = ("TimeoutExceeded", self.timeout)
+            if self.stopped:
+                raise ProgramStop()
             self.rows.append(row)
+            self.in_calls += 1
         try:
             value = self.server.call(name, arguments)
         except RuntimeFault as e:
             row["status"] = "error"
-            raise LocalForgeError(e.code, e.message, e.data) from None
+            error = LocalForgeError(e.code, e.message, e.data)
         except Exception as e:
             row["status"] = "error"
-            raise LocalForgeError("invalid_arguments" if isinstance(e, TypeError) else "internal_error", str(e)) from None
-        row["status"] = "error" if isinstance(value, dict) and value.get("success") is False else "completed"
+            error = LocalForgeError("invalid_arguments" if isinstance(e, TypeError) else "internal_error", str(e))
+        else:
+            error = None
+            row["status"] = "error" if isinstance(value, dict) and value.get("success") is False else "completed"
+        finally:
+            with self.lock:
+                self.in_calls -= 1
+        if self.stopped:
+            # The run stopped while this call ran: the program goes no further.
+            raise ProgramStop()
+        if error is not None:
+            raise error
         return value
+
+    def stop(self, kind, message):
+        """Stop the run: lf.* calls raise ProgramStop from now on, and a program outside one gets it raised in."""
+        with self.lock:
+            if self.stopped is None:
+                self.stopped = (kind, message)
+            # Never inside a LocalForge call, where an exception could leave its state half changed; and only into
+            # the live program thread, since a later thread can get its id.
+            if not self.in_calls and not self.finished and self.thread.is_alive():
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.thread.ident),
+                                                           ctypes.py_object(ProgramStop))
+
+    def reap(self):
+        # Until it ends, a program that caught ProgramStop, or sat in a blocking call, gets it again.
+        while self.thread.is_alive():
+            self.stop(*self.stopped)
+            self.thread.join(1.0)
 
     def print(self, *args, sep=" ", end="\n", file=None, flush=False):
         # The server's stdout carries JSON-RPC, so the program's own print goes to logs.
@@ -184,8 +237,9 @@ class _Run:
         return call
 
     def reply(self, failure=None, value=None):
-        rows = [dict(row, status="interrupted") if row["status"] == "running" else dict(row) for row in self.rows]
-        text = "".join(self.out)
+        with self.lock:
+            rows = [dict(row, status="interrupted") if row["status"] == "running" else dict(row) for row in self.rows]
+            text = "".join(self.out)
         logs = text.split("\n")
         if text.endswith("\n") or not text:
             logs.pop()
@@ -232,9 +286,17 @@ def _plain(value, run):
 
 
 def run(server, code, timeout_seconds=None, session="default"):
+    cfg = server.cfg
     if not isinstance(code, str):
         raise RuntimeFault("invalid_arguments", "program code must be a string")
-    state = _Run(server, session)
+    if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))):
+        raise RuntimeFault("invalid_arguments", "timeout_seconds must be a number")
+    if not isinstance(session, str):
+        raise RuntimeFault("invalid_arguments", "session must be a string")
+    asked = timeout_seconds if timeout_seconds and timeout_seconds > 0 else cfg.program_timeout_seconds
+    limit = min(float(asked), float(cfg.program_max_timeout_seconds))
+    state = _Run(server, session, int(cfg.program_max_calls))
+    state.timeout = f"The program ran over its {limit:g} s time limit."
     try:
         compiled = _compile(code)
     except (SyntaxError, ValueError) as e:  # ValueError: a null byte, before Python 3.12
@@ -256,12 +318,29 @@ def run(server, code, timeout_seconds=None, session="default"):
     def target():
         try:
             outcome["value"] = main()
+        except ProgramStop:
+            pass
         except BaseException as e:
             outcome["error"] = e
+        finally:
+            with state.lock:
+                state.finished = True
+                # A stop raised in just as the program ended must not go off later, in this thread.
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(threading.get_ident()), None)
 
-    thread = threading.Thread(target=target, name="localforge-program", daemon=True)
-    thread.start()
-    thread.join()
+    state.deadline = time.monotonic() + limit
+    state.thread = threading.Thread(target=target, name="localforge-program", daemon=True)
+    state.thread.start()
+    while state.thread.is_alive():
+        if time.monotonic() >= state.deadline:
+            state.stop("TimeoutExceeded", state.timeout)
+            state.thread.join(GRACE_SECONDS)
+            if state.thread.is_alive():
+                threading.Thread(target=state.reap, name="localforge-program-reaper", daemon=True).start()
+            break
+        state.thread.join(0.05)
+    if state.stopped:
+        return state.reply(state.stopped)
     if "error" in outcome:
         return state.reply(_failure(outcome["error"]))
     try:

@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 
 import pytest
 from agent_runtime.config import Config
@@ -262,3 +263,55 @@ def test_kept_values_past_the_cap_drop_the_oldest_across_sessions(tmp_path, monk
     assert run(server, "return 'b' in globals()", session="two")["value"] is False
     big = run(server, "try:\n    keep(d='x' * 1000)\nexcept ValueError as e:\n    return str(e)", session="one")
     assert f"over the {size * 2 + size // 2}-byte cap" in big["value"] and big["kept"] == ["a", "c"]
+
+
+def test_the_call_limit_stops_the_program(tmp_path):
+    server = make(tmp_path, program_max_calls=2)
+    body = run(server, "for _ in range(5):\n    lf.todo(action='get')\nreturn 'done'")
+    assert not body["ok"] and body["error"]["kind"] == "ToolCallLimitExceeded"
+    # A failed run has no value, so every call keeps its row: the model must see which side effects happened.
+    assert "completed" not in body and [c["status"] for c in body["calls"]] == ["completed", "completed"]
+    # Catching the stop does not let the program go on calling.
+    body = run(server, "for _ in range(5):\n    try:\n        lf.todo(action='get')\n    except BaseException:\n        pass\n"
+                       "return 'swallowed'")
+    assert body["error"]["kind"] == "ToolCallLimitExceeded" and len(body["calls"]) == 2
+
+
+def test_a_timeout_stops_a_loop_of_calls_and_a_pure_python_loop(tmp_path):
+    # todo get is fast enough to reach 5000 calls in a second.
+    server = make(tmp_path, program_timeout_seconds=1, program_max_calls=10 ** 9)
+    for code in ("while True:\n    lf.todo(action='get')",
+                 "while True:\n    pass",
+                 # except Exception does not catch the stop.
+                 "while True:\n    try:\n        x = [1] * 10\n    except Exception:\n        pass"):
+        started = time.monotonic()
+        body = run(server, code)
+        assert time.monotonic() - started < 4, code
+        assert body["error"]["kind"] == "TimeoutExceeded", body
+
+
+def test_a_program_can_ask_for_more_time_up_to_the_most(tmp_path):
+    server = make(tmp_path, program_timeout_seconds=1, program_max_timeout_seconds=3)
+
+    def timed(**arguments):
+        started = time.monotonic()
+        body = run(server, "while True:\n    pass", **arguments)
+        return body["error"]["kind"], time.monotonic() - started
+
+    (by_default, default_s), (asked, asked_s), (capped, capped_s) = timed(), timed(timeout_seconds=2), timed(timeout_seconds=60)
+    assert by_default == asked == capped == "TimeoutExceeded"
+    # Wide gaps between the three limits, so a busy machine doesn't make this flaky.
+    assert default_s < 1.8 and 1.9 <= asked_s < 2.8 and 2.9 <= capped_s < 4.5, (default_s, asked_s, capped_s)
+
+
+def test_the_reply_comes_back_at_the_limit_while_a_call_or_a_blocking_call_runs_on(tmp_path):
+    server = make(tmp_path, program_timeout_seconds=1)
+    sleeper = [sys.executable, "-c", "import time; time.sleep(4)"]
+    started = time.monotonic()
+    body = run(server, f"lf.execute(command={sleeper!r}, timeout=10)\nreturn 1")
+    assert time.monotonic() - started < 3.5
+    # The call still runs in LocalForge; the program stops waiting for it.
+    assert body["error"]["kind"] == "TimeoutExceeded" and [c["status"] for c in body["calls"]] == ["interrupted"]
+    started = time.monotonic()
+    body = run(server, "import time\ntime.sleep(3)\nreturn 1")
+    assert time.monotonic() - started < 2.9 and body["error"]["kind"] == "TimeoutExceeded"
