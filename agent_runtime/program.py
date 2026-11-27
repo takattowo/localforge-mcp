@@ -30,6 +30,11 @@ KEEP_BYTES = 50_000_000
 TAKEN = frozenset(("lf", "keep", "forget", "print", "LocalForgeError", "__builtins__", "__program__", *dir(builtins)))
 # How long a stopped program gets to end before the reply goes without it.
 GRACE_SECONDS = 1.0
+# A bigger reply is saved to the spill folder; the model gets its path, a preview and the calls that fit.
+REPLY_BYTES = 30_000
+# Printed text kept per program; later prints are dropped.
+# shortcut: logs are held in memory until the reply; stream them to a file if programs need to print more.
+LOG_CHARS = 5_000_000
 
 
 class LocalForgeError(Exception):
@@ -140,6 +145,7 @@ class _Run:
         self.max_calls = max_calls
         self.rows = []
         self.out = []
+        self.printed = 0
         self.warnings = []
         self.lock = threading.Lock()
         self.deadline = 0.0
@@ -210,6 +216,12 @@ class _Run:
             return
         text = (" " if sep is None else sep).join(map(str, args)) + ("\n" if end is None else end)
         with self.lock:
+            if self.printed + len(text) > LOG_CHARS:
+                if self.printed <= LOG_CHARS:
+                    self.printed = LOG_CHARS + 1
+                    self.warnings.append(f"logs: over {LOG_CHARS} characters, later prints dropped")
+                return
+            self.printed += len(text)
             self.out.append(text)
 
     def keep(self, *args, **values):
@@ -266,7 +278,68 @@ class _Run:
                 body["completed"] = completed
             rows = [row for row in rows if row["status"] != "completed"]
         body["calls"] = rows
+        return _fit(body, self.server)
+
+
+def _size(body):
+    # surrogatepass: a lone surrogate (Windows file names) has no UTF-8 encoding.
+    return len(_json(body).encode("utf-8", "surrogatepass"))
+
+
+def _with_calls(head, rows, **tail):
+    """head with as many call rows, from the start, as fit REPLY_BYTES; calls_omitted counts the rest."""
+    def part(count):
+        out = dict(head, calls=rows[:count])
+        if count < len(rows):
+            out["calls_omitted"] = len(rows) - count
+        out.update(tail)
+        return out
+
+    low, high = 0, len(rows)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _size(part(middle)) <= REPLY_BYTES:
+            low = middle
+        else:
+            high = middle - 1
+    return part(low)
+
+
+def _fit(body, server):
+    """body if it fits REPLY_BYTES; else the whole reply is saved and comes back as its path and a preview."""
+    text = _json(body)
+    size = len(text.encode("utf-8", "surrogatepass"))
+    if size <= REPLY_BYTES:
         return body
+    head = {"ok": body["ok"]}
+    error = body.get("error")
+    try:
+        path = server.cap.spill("program-result", text, ".json")
+    except OSError as e:
+        path, error = None, {"kind": "InternalError",
+                             "message": f"The reply is {size} bytes, over {REPLY_BYTES}, and could not be saved: {e}"}
+        head["ok"] = False
+    if error:
+        # An error message gets at most an eighth of the cap.
+        head["error"] = {"kind": error["kind"], "message": _clip(error["message"], REPLY_BYTES // 8)}
+    if "kept" in body:
+        head["kept"] = body["kept"]
+    if path is None:
+        return _with_calls(head, body["calls"])
+    head["spilled"] = {"path": path, "bytes": size}
+    if "completed" in body:
+        head["completed"] = body["completed"]
+    reply = _with_calls(head, body["calls"], preview="")
+    # The longest start of the whole reply that still fits.
+    low, high = 0, min(len(text), REPLY_BYTES)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _size(dict(reply, preview=text[:middle])) <= REPLY_BYTES:
+            low = middle
+        else:
+            high = middle - 1
+    reply["preview"] = text[:low]
+    return reply
 
 
 def _plain(value, run):

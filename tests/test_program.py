@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from agent_runtime.config import Config
@@ -315,3 +316,90 @@ def test_the_reply_comes_back_at_the_limit_while_a_call_or_a_blocking_call_runs_
     started = time.monotonic()
     body = run(server, "import time\ntime.sleep(3)\nreturn 1")
     assert time.monotonic() - started < 2.9 and body["error"]["kind"] == "TimeoutExceeded"
+
+
+def _reply_bytes(body):
+    return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def test_a_reply_over_the_cap_is_saved_whole_and_comes_back_as_its_path_and_a_preview(tmp_path, monkeypatch):
+    from agent_runtime import program
+    monkeypatch.setattr(program, "REPLY_BYTES", 1000)
+    server = make(tmp_path)
+    run(server, "keep(x=1)")
+    body = run(server, "return 'x' * 5000")
+    assert _reply_bytes(body) <= 1000 and body["ok"] and body["kept"] == ["x"]
+    saved = Path(body["spilled"]["path"]).read_text(encoding="utf-8")
+    assert body["spilled"]["bytes"] == len(saved.encode()) and json.loads(saved)["value"] == "x" * 5000
+    assert len(body["preview"]) > 500 and saved.startswith(body["preview"])
+    # The saved reply is under the read roots, so the model can read it.
+    assert server.call("filesystem", {"action": "stat", "path": body["spilled"]["path"]})["size"] > 5000
+    # A failing program that spills keeps its error at the top level.
+    body = run(server, "print('x' * 5000)\nraise RuntimeError('boom')")
+    assert _reply_bytes(body) <= 1000 and not body["ok"] and body["spilled"]["path"]
+    assert body["error"]["kind"] == "ExecutionFailure" and "boom" in body["error"]["message"]
+
+
+def test_a_spilled_reply_keeps_the_calls_that_fit_and_counts_the_rest(tmp_path, monkeypatch):
+    from agent_runtime import program
+    monkeypatch.setattr(program, "REPLY_BYTES", 2000)
+    server = make(tmp_path)
+    # Every other call fails, so half keep a row and the rest are only counted.
+    body = run(server, """
+for i in range(20):
+    if i % 2:
+        try:
+            lf.filesystem(action="stat", path="missing-" + "\u65e5\u672c\u8a9e" * 40)
+        except LocalForgeError:
+            pass
+    else:
+        lf.todo(action="get")
+return "\u65e5\u672c" * 3000
+""")
+    assert _reply_bytes(body) <= 2000 and body["ok"] and body["completed"] == {"todo": 10}
+    assert len(body["calls"]) + body.get("calls_omitted", 0) == 10 and body["calls"]
+    assert all(row["status"] == "error" for row in body["calls"])
+    assert json.loads(Path(body["spilled"]["path"]).read_text(encoding="utf-8"))["value"] == "\u65e5\u672c" * 3000
+    # A failed run keeps every row, still within the cap.
+    limited = make(tmp_path, program_max_calls=40)
+    body = run(limited, "while True:\n    lf.todo(action='get')")
+    assert _reply_bytes(body) <= 2000 and body["error"]["kind"] == "ToolCallLimitExceeded"
+    assert len(body["calls"]) + body["calls_omitted"] == 40
+
+
+def test_only_the_newest_100_saved_files_are_kept(tmp_path, monkeypatch):
+    from agent_runtime import program
+    monkeypatch.setattr(program, "REPLY_BYTES", 1000)
+    server = make(tmp_path)
+    spill = Path(server.cap.spill_dir)
+    for i in range(105):
+        old = spill / f"lf-old-{i:03}.json"
+        old.write_text("{}")
+        os.utime(old, (1_000_000_000 + i, 1_000_000_000 + i))
+    (spill / "notes.json").write_text("{}")
+    path = Path(run(server, "return 'x' * 5000")["spilled"]["path"])
+    left = {item.name for item in spill.iterdir()}
+    assert len([name for name in left if name.startswith("lf-")]) == 100
+    assert path.name in left and path.name.startswith("lf-program-result-") and "notes.json" in left
+    assert "lf-old-005.json" not in left and "lf-old-006.json" in left
+
+
+def test_a_reply_that_cannot_be_saved_is_an_internal_error_within_the_cap(tmp_path, monkeypatch):
+    from agent_runtime import program
+    monkeypatch.setattr(program, "REPLY_BYTES", 1000)
+    server = make(tmp_path)
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(server.cap, "spill", broken)
+    body = run(server, "for _ in range(30):\n    lf.todo(action='get')\nreturn 'x' * 5000")
+    assert _reply_bytes(body) <= 1000 and not body["ok"]
+    assert body["error"]["kind"] == "InternalError" and "disk full" in body["error"]["message"]
+
+
+def test_prints_past_the_log_cap_are_dropped_with_a_warning(tmp_path, monkeypatch):
+    from agent_runtime import program
+    monkeypatch.setattr(program, "LOG_CHARS", 10)
+    body = run(make(tmp_path), "for _ in range(5):\n    print('abc')")
+    assert body["logs"] == ["abc", "abc"] and body["warnings"] == ["logs: over 10 characters, later prints dropped"]
