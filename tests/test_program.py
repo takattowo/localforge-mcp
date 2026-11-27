@@ -455,3 +455,16 @@ def test_run_stdio_cancels_a_program_even_when_every_worker_is_busy(tmp_path, mo
     server.run_stdio()
     assert time.monotonic() - started < 10
     assert [json.loads(line)["id"] for line in out.getvalue().splitlines()] == [2]
+
+
+def test_a_program_is_one_call_log_line_after_its_calls(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    run(server, "lf.todo(action='get')\nreturn 1")
+    run(server, "raise ValueError('secret-ish')")
+    text = log.read_text(encoding="utf-8")
+    # Like a batch: its calls first, then itself; a program that fails is logged as failed.
+    assert [(line["tool"], line["result"]) for line in map(json.loads, text.splitlines())] == [
+        ("todo", "ok"), ("program", "ok"), ("program", "failed")]
+    # Never the code or what it returned.
+    assert "secret-ish" not in text and "lf.todo" not in text

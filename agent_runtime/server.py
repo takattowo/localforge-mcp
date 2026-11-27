@@ -634,7 +634,8 @@ class Server:
 
     def _log_call(self, name, ms, fault, value):
         # Tool, outcome, time and size only: arguments can hold paths, commands and secrets.
-        failed = fault == "ok" and isinstance(value, dict) and value.get("success") is False
+        failed = fault == "ok" and isinstance(value, dict) and (
+            value.get("success") is False or (name == "program" and value.get("ok") is False))
         entry = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                  **({"client": self.client} if self.client else {}),
                  "tool": name, "result": "failed" if failed else fault, "ms": ms}
