@@ -1891,6 +1891,18 @@ def test_todo_lifecycle_and_persistence(tmp_path):
     assert second.call("todo", {"action": "get"})["todos"] == []
 
 
+def test_todos_stay_one_list_for_two_servers_on_one_config(tmp_path):
+    # Quick's stdio server and a --http one share the state file: each must see the other's changes.
+    import json
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps({"workspace_root": str(tmp_path)}))
+    stdio, http = Server(Config.load(str(cfg_file))), Server(Config.load(str(cfg_file)))
+    stdio.call("todo", {"action": "add", "title": "one"})
+    http.call("todo", {"action": "add", "title": "two"})
+    listed = stdio.call("todo", {"action": "get"})["todos"]
+    assert [(t["id"], t["title"]) for t in listed] == [(1, "one"), (2, "two")]
+
+
 def test_todo_validation_errors(tmp_path):
     server = make(tmp_path)
     with pytest.raises(RuntimeFault) as blank:

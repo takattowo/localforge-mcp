@@ -18,16 +18,20 @@ class TodoStore:
         self._store = state_store
         self._lock = threading.Lock()
         self._items: list[dict] = []
-        if state_store is not None:
-            saved = state_store.load().get("todos")
-            if isinstance(saved, list):
-                self._items = [
-                    dict(item) for item in saved
-                    if isinstance(item, dict)
-                    and isinstance(item.get("id"), int)
-                    and isinstance(item.get("title"), str)
-                    and item.get("status") in STATUSES
-                ]
+        self._reload()
+
+    def _reload(self):
+        # Quick's stdio server and a --http one share the state file, so every call starts from what is saved.
+        # shortcut: no lock across processes, so two changes at the same instant can lose one; add a file lock if that shows up.
+        saved = self._store.load().get("todos") if self._store is not None else None
+        if isinstance(saved, list):  # an unreadable file keeps the list in memory
+            self._items = [
+                dict(item) for item in saved
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), int)
+                and isinstance(item.get("title"), str)
+                and item.get("status") in STATUSES
+            ]
 
     def _persist(self):
         if self._store is not None:
@@ -38,10 +42,12 @@ class TodoStore:
 
     def get(self):
         with self._lock:
+            self._reload()
             return [dict(item) for item in self._items]
 
     def add(self, title):
         with self._lock:
+            self._reload()
             item = {"id": self._next_id(), "title": title, "status": "pending"}
             self._items.append(item)
             self._persist()
@@ -52,6 +58,7 @@ class TodoStore:
             raise RuntimeFault("invalid_arguments",
                                f"status must be one of: {', '.join(sorted(STATUSES))}")
         with self._lock:
+            self._reload()
             for item in self._items:
                 if item["id"] != todo_id:
                     continue
@@ -65,6 +72,7 @@ class TodoStore:
 
     def delete(self, todo_id):
         with self._lock:
+            self._reload()
             for index, item in enumerate(self._items):
                 if item["id"] != todo_id:
                     continue
@@ -75,6 +83,7 @@ class TodoStore:
 
     def clear(self):
         with self._lock:
+            self._reload()
             count = len(self._items)
             self._items = []
             self._persist()

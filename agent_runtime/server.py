@@ -1020,11 +1020,12 @@ class Server:
         """The JSON-RPC reply to one raw message, or None for a notification or a cancelled request."""
         request_id = None
         try:
-            request = json.loads(raw)
+            try:
+                request = json.loads(raw)
+            except ValueError:  # not JSON, or bytes that aren't UTF-8
+                return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
             request_id = request.get("id") if isinstance(request, dict) else None
             return self.handle(request)
-        except json.JSONDecodeError:
-            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         except ValueError as e:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": str(e)}}
         except RuntimeFault as e:
@@ -1153,45 +1154,75 @@ class Server:
         self.pool.shutdown(wait=True)
 
     def run_http(self, port):
-        """Serve MCP Streamable HTTP on 127.0.0.1:port, at /mcp/<http_token> only.
+        """Serve MCP Streamable HTTP on 127.0.0.1:port (0: any free one), at /mcp/<http_token> only.
 
-        Each POST runs on its own thread and gets plain JSON back: no SSE stream
-        (GET and DELETE get 405) and no sessions, so no log notifications either.
-        The token is the only auth, since Quick's connector can't send custom headers.
+        Calls run on the worker pool (max_concurrency), as on stdio, and get plain
+        JSON back: no SSE stream (GET and DELETE get 405) and no sessions, so no log
+        notifications either. The token is the only auth, since Quick's connector
+        can't send custom headers.
         shortcut: cancels match by request id alone, so two clients using the same
         id can stop each other's call; key them by session if a client needs that.
         """
-        server, path = self, ("/mcp/" + self.cfg.http_token).encode()
+        server, secret_path = self, ("/mcp/" + self.cfg.http_token).encode()
+        waiting = threading.BoundedSemaphore(MAX_PENDING_REQUESTS)
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 30  # seconds for each read or write on a connection
+
             def _reply(self, status, body=None):
                 data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
                 self.send_response(status)
+                if status == 405:
+                    self.send_header("Allow", "POST")
                 if body is not None:
                     self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
-            def _known(self):
+            def _authorised_or_404(self):
                 # The path holds the token, so compare in constant time; anything else is just not there.
-                if hmac.compare_digest(self.path.split("?", 1)[0].encode(), path):
+                if hmac.compare_digest(self.path.split("?", 1)[0].encode(), secret_path):
                     return True
                 self._reply(404)
                 return False
 
             def do_POST(self):
-                if not self._known():
+                if not self._authorised_or_404():
                     return
                 # shortcut: Content-Length bodies only, a chunked one reads as empty (parse error); add a chunk reader if a proxy sends them.
-                response = server.respond(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    return self._reply(400)
+                raw = self.rfile.read(length)
+                try:
+                    request = json.loads(raw)
+                except Exception:
+                    request = None  # respond() reports it
+                method = request.get("method") if isinstance(request, dict) else None
+                if method == "notifications/cancelled":
+                    # Handled here, not on the pool: a cancel must not wait behind the calls it stops.
+                    response = server.respond(raw)
+                elif not waiting.acquire(blocking=False):
+                    return self._reply(503)
+                else:
+                    try:
+                        if method == "tools/call" and "id" in request and request.get("jsonrpc") == "2.0":
+                            # Known from now on, so a cancel that comes while it waits for a worker still stops it.
+                            server._cancel_event(request["id"])
+                        response = server.pool.submit(server.respond, raw).result()
+                    finally:
+                        waiting.release()
                 if response is None:
                     self._reply(202)
                 else:
                     self._reply(200, response)
 
             def do_GET(self):
-                if self._known():
+                if self._authorised_or_404():
                     self._reply(405)
 
             do_DELETE = do_GET
@@ -1199,8 +1230,23 @@ class Server:
             def log_message(self, *args):
                 pass  # the request line holds the token
 
-        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        print(f"localforge: MCP over HTTP at http://127.0.0.1:{port}/mcp/<http_token>", file=sys.stderr)
+        class Listener(ThreadingHTTPServer):
+            # On Windows SO_REUSEADDR lets a second server share the port, and an old one would keep answering.
+            allow_reuse_address = os.name != "nt"
+            request_queue_size = 64  # each POST is a new connection: room for a burst of parallel calls
+
+            def handle_error(self, request, client_address):
+                # A client that left mid-call (Quick gives up after 5 minutes) is not a server fault.
+                if not isinstance(sys.exc_info()[1], ConnectionError):
+                    super().handle_error(request, client_address)
+
+        try:
+            httpd = Listener(("127.0.0.1", port), Handler)
+        except OSError as e:
+            print(f"localforge: cannot listen on 127.0.0.1:{port}: {e}", file=sys.stderr)
+            raise SystemExit(2)
+        print(f"localforge: MCP over HTTP at http://127.0.0.1:{httpd.server_address[1]}/mcp/<http_token>",
+              file=sys.stderr)
         try:
             httpd.serve_forever()
         finally:
@@ -1235,8 +1281,11 @@ def _utf8_console():
 def main():
     parser = argparse.ArgumentParser(prog="localforge-mcp")
     parser.add_argument("--http", type=int, metavar="PORT",
-                        help="serve MCP over HTTP at http://127.0.0.1:PORT/mcp/<http_token> instead of stdio")
+                        help="serve MCP over HTTP at http://127.0.0.1:PORT/mcp/<http_token> instead of stdio "
+                             "(0: any free port, printed at start)")
     args = parser.parse_args()
+    if args.http is not None and not 0 <= args.http <= 65535:
+        parser.error("--http PORT must be 0 to 65535")
     # First, so its atexit restore runs last: atexit is last-in,
     # first-out, and process cleanup must still see UTF-8.
     _utf8_console()
