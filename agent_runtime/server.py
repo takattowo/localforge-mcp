@@ -1,7 +1,9 @@
 from __future__ import annotations
+import argparse
 import atexit
 import copy
 import difflib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import __version__
 from .config import Config
 from .errors import RuntimeFault
@@ -1013,6 +1016,27 @@ class Server:
             return None
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
+    def respond(self, raw):
+        """The JSON-RPC reply to one raw message, or None for a notification or a cancelled request."""
+        request_id = None
+        try:
+            request = json.loads(raw)
+            request_id = request.get("id") if isinstance(request, dict) else None
+            return self.handle(request)
+        except json.JSONDecodeError:
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        except ValueError as e:
+            return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": str(e)}}
+        except RuntimeFault as e:
+            return {"jsonrpc": "2.0", "id": request_id, "result": {
+                "content": [{"type": "text", "text": json.dumps(e.as_dict())}], "isError": True}}
+        except TypeError as e:
+            return {"jsonrpc": "2.0", "id": request_id, "result": {
+                "content": [{"type": "text", "text": json.dumps({"code": "invalid_arguments", "message": str(e)})}], "isError": True}}
+        except Exception:
+            print(traceback.format_exc(), file=sys.stderr)
+            return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
+
     def run_stdio(self, out=None):
         """Serve newline-delimited JSON-RPC on stdio with concurrent tool calls.
 
@@ -1062,24 +1086,7 @@ class Server:
 
         def _handle(raw):
             nonlocal pending
-            request_id = None
-            try:
-                request = json.loads(raw)
-                request_id = request.get("id") if isinstance(request, dict) else None
-                response = self.handle(request)
-            except json.JSONDecodeError:
-                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-            except ValueError as e:
-                response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": str(e)}}
-            except RuntimeFault as e:
-                response = {"jsonrpc": "2.0", "id": request_id, "result": {
-                    "content": [{"type": "text", "text": json.dumps(e.as_dict())}], "isError": True}}
-            except TypeError as e:
-                response = {"jsonrpc": "2.0", "id": request_id, "result": {
-                    "content": [{"type": "text", "text": json.dumps({"code": "invalid_arguments", "message": str(e)})}], "isError": True}}
-            except Exception:
-                print(traceback.format_exc(), file=sys.stderr)
-                response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
+            response = self.respond(raw)
             if response is not None:
                 _write(response)
             with pending_lock:
@@ -1145,6 +1152,60 @@ class Server:
         # forever on a flooded queue.
         self.pool.shutdown(wait=True)
 
+    def run_http(self, port):
+        """Serve MCP Streamable HTTP on 127.0.0.1:port, at /mcp/<http_token> only.
+
+        Each POST runs on its own thread and gets plain JSON back: no SSE stream
+        (GET and DELETE get 405) and no sessions, so no log notifications either.
+        The token is the only auth, since Quick's connector can't send custom headers.
+        shortcut: cancels match by request id alone, so two clients using the same
+        id can stop each other's call; key them by session if a client needs that.
+        """
+        server, path = self, ("/mcp/" + self.cfg.http_token).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def _reply(self, status, body=None):
+                data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+                self.send_response(status)
+                if body is not None:
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _known(self):
+                # The path holds the token, so compare in constant time; anything else is just not there.
+                if hmac.compare_digest(self.path.split("?", 1)[0].encode(), path):
+                    return True
+                self._reply(404)
+                return False
+
+            def do_POST(self):
+                if not self._known():
+                    return
+                # shortcut: Content-Length bodies only, a chunked one reads as empty (parse error); add a chunk reader if a proxy sends them.
+                response = server.respond(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                if response is None:
+                    self._reply(202)
+                else:
+                    self._reply(200, response)
+
+            def do_GET(self):
+                if self._known():
+                    self._reply(405)
+
+            do_DELETE = do_GET
+
+            def log_message(self, *args):
+                pass  # the request line holds the token
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        print(f"localforge: MCP over HTTP at http://127.0.0.1:{port}/mcp/<http_token>", file=sys.stderr)
+        try:
+            httpd.serve_forever()
+        finally:
+            httpd.server_close()
+
 
 def _utf8_console():
     """Switch the server's console to UTF-8 (code page 65001).
@@ -1172,18 +1233,27 @@ def _utf8_console():
 
 
 def main():
+    parser = argparse.ArgumentParser(prog="localforge-mcp")
+    parser.add_argument("--http", type=int, metavar="PORT",
+                        help="serve MCP over HTTP at http://127.0.0.1:PORT/mcp/<http_token> instead of stdio")
+    args = parser.parse_args()
     # First, so its atexit restore runs last: atexit is last-in,
     # first-out, and process cleanup must still see UTF-8.
     _utf8_console()
     try:
         server = Server(Config.load())
+        if args.http is not None and not re.fullmatch(r"[A-Za-z0-9_-]{16,}", server.cfg.http_token):
+            raise ValueError("--http needs http_token in the config: 16 or more letters, digits, - or _")
     except Exception as e:
         print(f"configuration error: {e}", file=sys.stderr)
         raise SystemExit(2)
     # Programs run Python in this process: their stray writes to sys.stdout (sys.stdout.write, pprint) go to
     # stderr, and replies keep the real stdout to themselves.
     out, sys.stdout = sys.stdout, sys.stderr
-    server.run_stdio(out)
+    if args.http is None:
+        server.run_stdio(out)
+    else:
+        server.run_http(args.http)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,8 @@ class Config:
     # One server serves every chat and task, and a set_cwd anywhere moves its cwd: edits, git, execute and
     # process start must then name an absolute path or cwd, so one chat can't change another's repo.
     require_absolute_paths: bool = True
+    # Secret path segment for --http: MCP is served only at /mcp/<http_token>.
+    http_token: str = ""
 
     def __post_init__(self):
         # Resolved once, so the rest of the server only sees real shells.

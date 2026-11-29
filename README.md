@@ -42,6 +42,18 @@ Without `LOCALFORGE_CONFIG` the server tries the older `WIN_AGENT_RUNTIME_CONFIG
 
 Smoke test: run the same command in a terminal with `$env:LOCALFORGE_CONFIG` set. A blank terminal means it is waiting for newline-delimited JSON-RPC on stdin; `Ctrl+C` stops it.
 
+## Remote access (HTTP)
+
+For a cloud MCP client (such as a Quick **Model Context Protocol** connector, which reaches the server from the web and from schedules without the desktop app), serve MCP Streamable HTTP instead of stdio:
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_runtime.server --http 8765
+```
+
+It listens on `127.0.0.1:8765` only and answers at `/mcp/<http_token>`; every other path gets 404. Set `http_token` in `localforge.json` to a long random string (16 or more letters, digits, `-` or `_`; without one `--http` refuses to start), for example `[guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')`. The token sits in the URL because Quick's connector sends no custom headers: anyone with the URL has full use of the server, so keep it secret. Replies are plain JSON (no SSE stream, no sessions, so no `log_to_client` notifications).
+
+To reach it from the internet, put an HTTPS tunnel in front, e.g. Tailscale Funnel (`tailscale funnel --bg 8765`, from an Administrator console), and use `https://<machine>.<tailnet>.ts.net/mcp/<http_token>` as the MCP server endpoint with **No authentication**. Pick a tunnel that keeps a request open for the longest call you run: Quick allows 5 minutes per call, while Cloudflare cuts requests at about 2 minutes. The HTTP server is a separate process from the stdio one Quick desktop starts: processes, todos (in memory) and kept `program` values are not shared between them.
+
 ## Config
 
 One repository:
@@ -115,6 +127,7 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `structured_content` | `false` | Add `structuredContent` to tool results. |
 | `advanced_features` | `false` | See [Advanced features](#advanced-features). |
 | `require_absolute_paths` | `true` | Every call names its location: `filesystem` and `search` (and each `multi_search` entry) an absolute `path`/`destination` or an absolute `cwd`; `git`, `execute` and `process start` an absolute `cwd`. Otherwise `relative_path`, since the runtime cwd is shared by every chat and task of the client. Search hits are then absolute. `false` lets calls use the runtime cwd. |
+| `http_token` | `""` | Secret path for `--http`: MCP is served at `/mcp/<http_token>` only. 16 or more letters, digits, `-` or `_`; required with `--http`. See [Remote access](#remote-access-http). |
 
 `edit_checks` example (keep checks as argv arrays: wrapping one in `cmd /c` or `powershell -Command` lets a crafted file name inject shell syntax):
 
@@ -246,7 +259,7 @@ Any tool result over `max_result_bytes` is saved whole as JSON in `spill_dir` an
 - Process state is in memory and does not survive a restart; the `todo` list does.
 - Network detection is conservative and cannot see inside scripts.
 - Writes are atomic at replacement but may not keep every filesystem metadata attribute.
-- Transport is stdio only.
+- Transport is stdio, or HTTP with `--http` (plain JSON replies, no SSE or sessions; see [Remote access](#remote-access-http)).
 
 ## Development
 
