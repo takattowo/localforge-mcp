@@ -154,6 +154,27 @@ def _wide_hint(head: bytes):
     return ""
 
 
+# A read result's image, {data, mimeType}: the server sends it as an MCP image block in a
+# tools/call reply, and leaves it out of batch and program results.
+IMAGE_KEY = "_image"
+# shortcut: one fixed cap, from Quick's device relay, which carried a 1.64 MB image and dropped
+# a 1.95 MB one; make it a config key if a client without that relay needs bigger images.
+IMAGE_MAX_BYTES = 1_500_000
+
+
+def _image_type(head: bytes):
+    """The mime type of a PNG, JPEG, GIF or WebP file, from its first 12 bytes; None for any other file."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 def _refuse_binary(head: bytes, encoding: str, what: str):
     """Fail with binary_file when head holds a NUL byte, unless the
     encoding is UTF-16 or UTF-32, whose ASCII characters hold zero bytes.
@@ -1269,6 +1290,12 @@ class Capabilities:
                                    note)
             if not target.is_file():
                 raise RuntimeFault("not_file", f"Not a file: {target}")
+            try:
+                image = self._read_image(target)
+            except OSError as e:
+                _fs_error("read", target, e)
+            if image:
+                return self._noted(image, note)
             if line_start is not None or line_end is not None:
                 return self._noted(self._read_lines(target, encoding, line_start, line_end), note)
             cap = min(int(max_bytes or self.cfg.max_file_read_bytes), self.cfg.max_file_read_bytes)
@@ -1680,6 +1707,23 @@ class Capabilities:
         for key in ("stdout_path", "stderr_path"):
             if key in run:
                 result["check"][key] = run[key]
+
+    def _read_image(self, target):
+        """A PNG, JPEG, GIF or WebP file as path, mime_type and size, with its
+        bytes under IMAGE_KEY; None for any other file."""
+        with target.open("rb") as handle:
+            head = handle.read(12)
+            mime = _image_type(head)
+            if mime is None:
+                return None
+            data = head + handle.read(IMAGE_MAX_BYTES + 1 - len(head))
+        if len(data) > IMAGE_MAX_BYTES:
+            raise RuntimeFault("image_too_large",
+                               f"{target} is a {target.stat().st_size}-byte image, over the {IMAGE_MAX_BYTES}-byte "
+                               "limit for images read returns. Copy it to a folder your client opens itself "
+                               "to look at it.")
+        return {"path": str(target), "mime_type": mime, "size": len(data),
+                IMAGE_KEY: {"data": base64.b64encode(data).decode("ascii"), "mimeType": mime}}
 
     def _read_lines(self, target, encoding, line_start, line_end):
         """Line-mode read as numbered text, one "N<TAB>line" per line.

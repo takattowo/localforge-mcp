@@ -20,7 +20,7 @@ from .config import Config
 from .errors import RuntimeFault
 from .security import PathPolicy, Policy, READ_ACTIONS
 from .processes import ProcessManager
-from .capabilities import Capabilities, _clip
+from .capabilities import Capabilities, IMAGE_KEY, _clip
 from . import program
 from .state import StateStore
 from .todos import TodoStore
@@ -33,6 +33,8 @@ TOOL_ALIASES = {"bash": "execute", "shell": "execute", "sh": "execute", "powersh
                 "pwsh": "execute", "cmd": "execute", "grep": "search", "rg": "search", "ripgrep": "search"}
 STDOUT_WRITE_TIMEOUT_SECONDS = 30
 MAX_PENDING_REQUESTS = 128
+# A read's image goes only in a tools/call reply's own content; batch and program results are JSON.
+NESTED_IMAGE_NOTE = "Call filesystem read directly to see the image: batch and program results carry no images."
 # Sent in the initialize result; MCP clients may show it to the model.
 INSTRUCTIONS = (
     "LocalForge rules: "
@@ -288,7 +290,7 @@ SCHEMAS = {
         "action": {"enum": ["get", "set_cwd"], "description": "get returns roots and Git root, plus, in a Git repo, branch, dirty (git status --porcelain lines, repo-root relative, at most 50) and recent_commits (last 5), left out when the mode forbids running git; set_cwd changes runtime directory."},
         "path": {"type": "string", "description": "Directory for set_cwd, relative to cwd or absolute, must resolve inside read roots."}}, "required": ["action"]},
     "filesystem": {"type": "object", "properties": {
-        "action": {"enum": ["read", "list", "stat", "write", "replace_text", "multi_edit", "apply_patch", "mkdir", "delete", "move", "copy"], "description": "read defaults to byte mode; pass line_start/line_end for line mode, which returns numbered text (one 'N<TAB>line' per line, up to 2000 lines, each cut to 2000 characters; next_line continues). read on a directory lists it like list, with a note. list is paginated. multi_edit applies several exact replacements to one file, validated end-to-end and written once. apply_patch takes a unified diff string. copy duplicates a file (or a directory with recursive=true) without shell quoting issues."},
+        "action": {"enum": ["read", "list", "stat", "write", "replace_text", "multi_edit", "apply_patch", "mkdir", "delete", "move", "copy"], "description": "read defaults to byte mode; pass line_start/line_end for line mode, which returns numbered text (one 'N<TAB>line' per line, up to 2000 lines, each cut to 2000 characters; next_line continues). read on a directory lists it like list, with a note. read on a PNG, JPEG, GIF or WebP image (up to 1.5 MB) returns the image itself, in either mode; batch and program results leave it out. list is paginated. multi_edit applies several exact replacements to one file, validated end-to-end and written once. apply_patch takes a unified diff string. copy duplicates a file (or a directory with recursive=true) without shell quoting issues."},
         "path": {"type": "string", "description": "Target path: absolute, or relative to cwd. Reads need read roots, writes need write roots."},
         "cwd": {"type": "string", "description": "Folder a relative path and destination resolve against, else the runtime cwd, which every chat shares. While require_absolute_paths is on (default) it must be absolute, and a relative path without it is refused."},
         "content": {"type": "string", "description": "Full replacement content for write; overwrites the file."},
@@ -399,7 +401,7 @@ SCHEMAS = {
 }
 DESCRIPTIONS = {
     "workspace": "Inspect workspace, Git root and repo state (branch, dirty, recent_commits; not in modes that forbid running git), or change runtime current directory. Call get once at the start of a task: it also returns the project's AGENTS.md/CLAUDE.md rules (project_instructions, from the Git root down to the cwd, outermost first), which you must follow; set_cwd returns them for the new folder too.",
-    "filesystem": "Policy-checked real filesystem operations: line or byte reads, paginated lists, atomic writes, guarded text replacement, multi_edit for several exact replacements per file (all-or-nothing), policy-checked copy. Edits return a short diff (and a check result when edit_checks is configured), so no re-read is needed to confirm them; a missed old_text gets the closest lines in the error, to retry from, and a missing path gets similar names (a relative one that exists from the Git root is read from there, with a note). Never edit files via execute, process, or scripts; use write, replace_text, multi_edit, and apply_patch.",
+    "filesystem": "Policy-checked real filesystem operations: line or byte reads, viewing images, paginated lists, atomic writes, guarded text replacement, multi_edit for several exact replacements per file (all-or-nothing), policy-checked copy. Edits return a short diff (and a check result when edit_checks is configured), so no re-read is needed to confirm them; a missed old_text gets the closest lines in the error, to retry from, and a missing path gets similar names (a relative one that exists from the Git root is read from there, with a note). Never edit files via execute, process, or scripts; use write, replace_text, multi_edit, and apply_patch.",
     "search": "Repository text or filename search with glob filters, default ignores, and context lines. Content matches come grouped by file: results [{path, matches: [{line, text, before?, after?}]}] plus match_count; max_results counts matches; a cut page is spread round-robin across files (spread, total_matches). Result paths under the call's cwd (else the runtime cwd) are relative to it, unless require_absolute_paths is on (default): then absolute. Several searches: use multi_search (or batch) in one call, not one search per turn.",
     "git": "Common structured Git operations plus a generic argument-array action. Anything beyond the presets goes through run, e.g. {\"action\": \"run\", \"args\": [\"commit\", \"-m\", \"fix parser\", \"--\", \"src/parser.py\"]}. Stage explicit files only; git add -A / --all / . is blocked. git never prompts: GIT_EDITOR is true, so commit needs -m.",
     "execute": "Run a command and wait for it, with structured output; argv arrays preferred. {shell_note}Long output is cut to head and tail and saved at stdout_path/stderr_path (up to max_capture_bytes; past process_buffer_bytes the oldest part is dropped and marked). A command still running at its timeout keeps running in the background instead of being killed (so does one that exited while a process it started still holds its output); the result has the output so far, error_type backgrounded, and a process_id for the process tool (read, stop). For long waits or polling, use the process tool instead of a long-timeout execute. Do not edit files with it; prefer the filesystem write, replace_text, or apply_patch actions.",
@@ -448,7 +450,8 @@ def _switch_off_surface():
     fs = schemas["filesystem"]["properties"]
     fs["action"]["description"] = _cut(fs["action"]["description"], (
         " multi_edit applies several exact replacements to one file, validated end-to-end and written once.",
-        " Several changes to one file: one apply_patch (all-or-nothing) instead of one replace_text per change."))
+        " Several changes to one file: one apply_patch (all-or-nothing) instead of one replace_text per change."),
+        ("; batch and program results leave it out.", "."))
     descriptions = {name: text for name, text in DESCRIPTIONS.items() if name not in SWITCHED_TOOLS}
     descriptions["filesystem"] = _cut(descriptions["filesystem"],
                                       ("multi_edit for several exact replacements per file (all-or-nothing), ",
@@ -608,12 +611,15 @@ class Server:
                     raise self._unknown_argument(name, key)
                 return
 
-    def call(self, name, arguments):
+    def call(self, name, arguments, images=False):
         start = time.monotonic()
         fault = "ok"
         value = None
         try:
             value = self._dispatch(name, arguments)
+            if not images and isinstance(value, dict) and IMAGE_KEY in value:
+                del value[IMAGE_KEY]
+                self.cap._noted(value, NESTED_IMAGE_NOTE)
             return value
         except RuntimeFault as e:
             fault = e.code
@@ -974,7 +980,7 @@ class Server:
                     raise RuntimeFault("invalid_arguments", "tools/call requires params.name")
                 self._request.cancel = cancel
                 # One cancelled while it waited for a worker does not run at all.
-                value = None if cancel.is_set() else self.call(params["name"], params.get("arguments", {}))
+                value = None if cancel.is_set() else self.call(params["name"], params.get("arguments", {}), images=True)
             except Exception:
                 if not cancel.is_set():
                     raise
@@ -985,6 +991,8 @@ class Server:
             if cancel.is_set():
                 # MCP: the receiver of a cancel sends no reply to that request.
                 return None
+            # An image goes in its own content block, after the text.
+            image = value.pop(IMAGE_KEY, None) if isinstance(value, dict) else None
             # Compact separators: the model reads this text, so every
             # byte costs tokens. structuredContent repeats the whole
             # result; Quick showed both copies on failed calls, so it
@@ -992,6 +1000,8 @@ class Server:
             text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             value, text = self._fit_result(params["name"], value, text)
             result = {"content": [{"type": "text", "text": text}]}
+            if image:
+                result["content"].append({"type": "image", **image})
             if params["name"] == "program" and value.get("ok") is False:
                 result["isError"] = True
             if self.cfg.structured_content:

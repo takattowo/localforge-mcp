@@ -1,3 +1,4 @@
+import base64
 import codecs
 import json
 import os
@@ -3743,6 +3744,52 @@ def test_utf16_text_reads_and_patches_with_its_encoding(tmp_path):
     with pytest.raises(RuntimeFault) as fault:
         server.cap.filesystem("read", "bin.dat")
     assert "Binary file read" in str(fault.value) and "utf-16" not in str(fault.value)
+
+
+@pytest.mark.parametrize("head, mime", [
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff\xe0", "image/jpeg"),
+    (b"GIF89a", "image/gif"),
+    (b"RIFF\x24\x00\x00\x00WEBPVP8 ", "image/webp"),
+])
+def test_read_returns_an_image_as_an_image_block(tmp_path, head, mime):
+    server = make(tmp_path)
+    data = head + bytes(range(256))
+    # No extension: an image is told by its first bytes, in either read mode.
+    (tmp_path / "shot").write_bytes(data)
+    for arguments in ({"action": "read", "path": "shot"}, {"action": "read", "path": "shot", "line_start": 1}):
+        reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": "filesystem", "arguments": arguments}})["result"]
+        text, image = reply["content"]
+        assert json.loads(text["text"]) == {"path": str(tmp_path / "shot"), "mime_type": mime, "size": len(data)}
+        assert (image["type"], image["mimeType"]) == ("image", mime)
+        assert base64.b64decode(image["data"]) == data
+
+
+def test_read_refuses_an_image_over_1_5_mb(tmp_path):
+    server = make(tmp_path)
+    png = b"\x89PNG\r\n\x1a\n"
+    (tmp_path / "max.png").write_bytes(png + bytes(1_500_000 - len(png)))
+    (tmp_path / "big.png").write_bytes(png + bytes(1_500_001 - len(png)))
+    assert server.cap.filesystem("read", "max.png")["size"] == 1_500_000
+    with pytest.raises(RuntimeFault, match="big.png is a 1500001-byte image") as fault:
+        server.cap.filesystem("read", "big.png")
+    assert fault.value.code == "image_too_large"
+
+
+def test_batch_and_program_reads_of_an_image_carry_no_image(tmp_path):
+    server = make(tmp_path)
+    path = tmp_path / "a.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(100))
+    read = {"tool": "filesystem", "arguments": {"action": "read", "path": str(path)}}
+    reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "batch", "arguments": {"calls": [read]}}})["result"]
+    assert len(reply["content"]) == 1
+    entry = json.loads(reply["content"][0]["text"])["results"][0]["result"]
+    body = server.call("program", {"code": f"return lf.filesystem(action='read', path={str(path)!r})"})
+    for value in (entry, body["value"]):
+        assert set(value) == {"path", "mime_type", "size", "note"} and value["size"] == 108
+        assert value["note"].startswith("Call filesystem read directly to see the image")
 
 
 def test_wide_byte_reads_page_by_whole_code_units(tmp_path):
