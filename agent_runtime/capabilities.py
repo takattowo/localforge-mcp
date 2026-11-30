@@ -5,6 +5,7 @@ import contextlib
 import base64
 import bisect
 import difflib
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import fnmatch
@@ -1588,7 +1589,19 @@ class Capabilities:
                                 raise
                         dest = renamed
                     else:
-                        target.replace(dest)
+                        try:
+                            target.replace(dest)
+                        except OSError as e:
+                            if e.errno != errno.EXDEV:
+                                raise
+                            # replace can't cross drives: copy, then delete the source.
+                            # shortcut: a failed delete leaves both copies; the error names the source.
+                            if target.is_dir():
+                                shutil.copytree(target, dest)
+                                shutil.rmtree(target, **{_RMTREE_HOOK: _remove_read_only})
+                            else:
+                                shutil.copy2(target, dest)
+                                target.unlink()
                 except OSError as e:
                     _fs_error("move", target, e)
             return {"source": str(target), "destination": str(dest)}

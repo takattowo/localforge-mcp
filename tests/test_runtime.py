@@ -1,5 +1,6 @@
 import base64
 import codecs
+import errno
 import json
 import os
 import re
@@ -925,6 +926,57 @@ def test_process_not_found_names_known_ids(tmp_path):
         assert "codemode" not in missing.value.message
     finally:
         server.processes.stop("known-1", True)
+
+def test_process_not_found_says_whether_it_was_dropped(tmp_path):
+    server = make(tmp_path, process_ttl_seconds=1, max_processes=10)
+    server.processes.start([sys.executable, "-c", "print('done')"], process_id="old-1")
+    _wait_exit(server, "old-1")
+    time.sleep(1.2)
+    server.processes.list()
+    with pytest.raises(RuntimeFault) as dropped:
+        server.processes.read("old-1")
+    assert "old-1 exited and was dropped" in dropped.value.message and "process_ttl_seconds" in dropped.value.message
+    with pytest.raises(RuntimeFault) as unknown:
+        server.processes.read("never-1")
+    assert "never-1" in unknown.value.message and "dropped" not in unknown.value.message
+    assert "This server has run for" in unknown.value.message
+
+def test_process_wait_takes_timeout_as_seconds(tmp_path):
+    server = make(tmp_path)
+    pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", "import time; time.sleep(30)"]})["process_id"]
+    try:
+        began = time.monotonic()
+        out = server.call("process", {"action": "wait", "process_id": pid, "timeout": 1})
+        assert out["reason"] == "timeout" and 0.8 <= time.monotonic() - began < 10
+        # wait_ms is the real argument and wins when both are given.
+        began = time.monotonic()
+        server.call("process", {"action": "wait", "process_id": pid, "timeout": 30, "wait_ms": 200})
+        assert time.monotonic() - began < 5
+    finally:
+        server.processes.stop(pid, True)
+
+def test_move_across_drives_copies_then_deletes(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("one")
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "b.txt").write_text("two")
+
+    def other_drive(self, target):
+        raise OSError(errno.EXDEV, "cross-device link")
+    monkeypatch.setattr(Path, "replace", other_drive)
+    server.cap.filesystem("move", "a.txt", destination="out/a.txt")
+    server.cap.filesystem("move", "dir", destination="out/dir")
+    assert (tmp_path / "out" / "a.txt").read_text() == "one" and not (tmp_path / "a.txt").exists()
+    assert (tmp_path / "out" / "dir" / "b.txt").read_text() == "two" and not (tmp_path / "dir").exists()
+    # Any other failure still reports as before.
+    (tmp_path / "c.txt").write_text("three")
+
+    def denied(self, target):
+        raise PermissionError(errno.EACCES, "denied")
+    monkeypatch.setattr(Path, "replace", denied)
+    with pytest.raises(RuntimeFault) as fault:
+        server.cap.filesystem("move", "c.txt", destination="out/c.txt")
+    assert fault.value.code == "permission_denied" and (tmp_path / "c.txt").exists()
 
 def test_process_string_auto_enables_shell(tmp_path): server = make(tmp_path); p = server.processes.start("echo proc-shell-ok")["process_id"]; out = server.processes.read(p, wait_ms=5000); assert "proc-shell-ok" in out["stdout"]; server.processes.stop(p, True)
 def test_cwd_persists_across_restart(tmp_path):

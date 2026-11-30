@@ -577,6 +577,12 @@ class Server:
                 del renamed[alias]
             else:
                 renamed[canonical] = renamed.pop(alias)
+        # process has no timeout: callers send one in seconds, as execute's is. wait caps wait_ms at 60 s anyway.
+        if name == "process" and "timeout" in renamed and renamed.get("action") in ("wait", "read"):
+            if "wait_ms" in renamed:
+                del renamed["timeout"]
+            elif isinstance(renamed["timeout"], (int, float)) and not isinstance(renamed["timeout"], bool):
+                renamed["wait_ms"] = int(renamed.pop("timeout") * 1000)
         return renamed
 
     def _arg_keys(self, name):

@@ -69,10 +69,17 @@ def held(item):
     return any(p.is_alive() for p in item.pumps)
 
 
+def _ago(seconds):
+    return f"{int(seconds)} s" if seconds < 120 else f"{int(seconds // 60)} min"
+
+
 class ProcessManager:
     def __init__(self, cfg, paths, policy):
         self.cfg, self.paths, self.policy = cfg, paths, policy
         self.items = {}
+        self.born = time.time()
+        # Ids _gc dropped, id -> (when, why), the newest 200: a later miss can say it was dropped.
+        self.gone = {}
         self.lock = threading.RLock()
 
     @staticmethod
@@ -94,12 +101,17 @@ class ProcessManager:
         with self.lock:
             live = {k: v for k, v in self.items.items()
                     if v.proc.poll() is None or held(v) or (now - v.started) < ttl}
+            for key in self.items.keys() - live.keys():
+                self.gone[key] = (now, "its entry expired (process_ttl_seconds)")
             if len(live) > int(self.cfg.max_processes):
                 exited = sorted(((k, v) for k, v in live.items() if v.proc.poll() is not None and not held(v)),
                                 key=lambda kv: kv[1].started)
                 drop = len(live) - int(self.cfg.max_processes)
                 for key, _ in exited[:drop]:
                     live.pop(key, None)
+                    self.gone[key] = (now, "max_processes was reached")
+            while len(self.gone) > 200:
+                del self.gone[next(iter(self.gone))]
             self.items = live
             active = sum(1 for v in self.items.values() if v.proc.poll() is None or held(v))
             return active
@@ -513,14 +525,21 @@ class ProcessManager:
     def _get(self, process_id):
         with self.lock:
             if process_id not in self.items:
+                now = time.time()
+                if process_id in self.gone:
+                    when, why = self.gone[process_id]
+                    raise RuntimeFault(
+                        "process_not_found",
+                        f"Process {process_id} exited and was dropped {_ago(now - when)} ago: {why}. "
+                        "Its output is gone; run the command again if you need it.")
                 # Agents often wait from one client on a process another one started.
                 known = ", ".join(self.items) or "none"
                 raise RuntimeFault(
                     "process_not_found",
                     f"Unknown process: {process_id}. Known here: {known}. Each LocalForge server keeps its own "
                     "processes (each client starts its own server): read, wait or stop "
-                    "from the one that started it. A restart forgets them all, and an exited one is dropped "
-                    "process_ttl_seconds after its start.")
+                    f"from the one that started it. This server has run for {_ago(now - self.born)}; a restart "
+                    "forgets every process started before it.")
             return self.items[process_id]
 
     def cleanup(self):
