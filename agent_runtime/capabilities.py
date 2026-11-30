@@ -70,13 +70,53 @@ def _remove_read_only(func, path, exc):
 
 _RMTREE_HOOK = "onexc" if sys.version_info >= (3, 12) else "onerror"
 _JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+# How long a cross-drive move retries putting a file's copy in place: antivirus or the search
+# indexer can hold a file for a moment after it is written (npm retries the same way).
+REPLACE_RETRY_SECONDS = 2
+
+
+def _delete(path, recursive=True):
+    """Delete a file, or a folder (recursive for a non-empty one), read-only entries too."""
+    if path.is_dir() and recursive:
+        shutil.rmtree(path, **{_RMTREE_HOOK: _remove_read_only})
+        return
+    remove = os.rmdir if path.is_dir() else os.unlink
+    try:
+        remove(path)
+    except OSError as e:
+        _remove_read_only(remove, path, e)
+
+
+def _discard(path, error):
+    """Delete the partial copy a failed move made; if that fails too, raise an error naming it."""
+    try:
+        if path.exists():
+            _delete(path)
+    except OSError as e:
+        raise RuntimeFault("io_error", f"The move failed ({error}), and its partial copy at {path} could not be "
+                                       f"removed ({e.strerror or e}): delete it by hand.") from error
+
+
+def _replace_retrying(src, dest):
+    """os.replace, retried on PermissionError for REPLACE_RETRY_SECONDS."""
+    deadline = time.monotonic() + REPLACE_RETRY_SECONDS
+    while True:
+        try:
+            return os.replace(src, dest)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
 
 
 def _first_link(folder):
     """The first symlink or junction inside folder, else None: copying a folder follows them."""
     for root, dirs, files in os.walk(folder):
         for name in dirs + files:
-            info = os.lstat(os.path.join(root, name))
+            try:
+                info = os.lstat(os.path.join(root, name))
+            except FileNotFoundError:
+                continue  # deleted since the listing, e.g. a build's temp file
             if stat.S_ISLNK(info.st_mode) or (_JUNCTION and getattr(info, "st_reparse_tag", 0) == _JUNCTION):
                 return os.path.join(root, name)
     return None
@@ -1553,14 +1593,7 @@ class Capabilities:
             with self._locked_paths([target]):
                 try:
                     count = sum(1 for _ in target.rglob("*")) + 1 if target.is_dir() else 1
-                    if target.is_dir() and recursive:
-                        shutil.rmtree(target, **{_RMTREE_HOOK: _remove_read_only})
-                    else:
-                        remove = os.rmdir if target.is_dir() else os.unlink
-                        try:
-                            remove(target)
-                        except OSError as e:
-                            _remove_read_only(remove, target, e)
+                    _delete(target, recursive)
                 except OSError as e:
                     _fs_error("delete", target, e)
             return {"path": str(target), "deleted_items": count}
@@ -1616,47 +1649,51 @@ class Capabilities:
         """Move target to dest on another drive, which replace can't do.
 
         A folder holding a symlink or junction is refused: the copy would
-        follow it. The copy goes to a temporary name beside dest and is put in
-        place in one step, so a failed copy leaves nothing at dest and the
-        move can be retried. A source that can't be fully deleted afterwards
-        (a file in use) still counts as moved; the reply says where it stopped.
+        follow it. A folder is copied straight to dest (a move never merges
+        into a folder, so whatever is there is this copy); a file goes to a
+        temporary file beside dest that then replaces it, so a file it
+        overwrites stays whole if the copy fails. A failed copy is removed, so
+        the move can be retried. A source that can't be fully deleted
+        afterwards still counts as moved; the reply says what is left.
         """
-        link = _first_link(target) if target.is_dir() else None
-        if link:
-            raise RuntimeFault("invalid_arguments",
-                               f"{target} holds a link ({link}), and a move to another drive would copy what it "
-                               "points to. Remove or move the link first, or copy the folder with execute.")
-        temp = dest.with_name(f".localforge-{uuid.uuid4().hex[:8]}-{dest.name}")
-        try:
-            if target.is_dir():
-                shutil.copytree(target, temp)
-            else:
+        folder = target.is_dir()
+        if folder:
+            link = _first_link(target)
+            if link:
+                raise RuntimeFault("invalid_arguments",
+                                   f"{target} holds a link ({link}), and a move to another drive would copy what it "
+                                   "points to. Remove or move the link first, or copy the folder with execute.")
+            try:
+                shutil.copytree(target, dest)
+            except FileExistsError:
+                raise  # dest appeared after the check: not this copy's to remove
+            except BaseException as e:
+                _discard(dest, e)
+                raise
+        else:
+            fd, name = tempfile.mkstemp(prefix=".lf-", dir=dest.parent)
+            os.close(fd)
+            temp = Path(name)
+            try:
                 shutil.copy2(target, temp)
-            os.replace(temp, dest)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                if temp.is_dir():
-                    shutil.rmtree(temp, **{_RMTREE_HOOK: _remove_read_only})
-                elif temp.exists():
-                    try:
-                        temp.unlink()
-                    except OSError as e:
-                        _remove_read_only(os.unlink, temp, e)
-            raise
-        try:
-            if target.is_dir():
-                shutil.rmtree(target, **{_RMTREE_HOOK: _remove_read_only})
-            else:
                 try:
-                    target.unlink()
-                except OSError as e:
-                    # Windows won't delete a read-only file: clear the flag and retry, as delete does.
-                    _remove_read_only(os.unlink, target, e)
+                    _replace_retrying(temp, dest)
+                except PermissionError as e:
+                    raise RuntimeFault("permission_denied",
+                                       f"Permission denied: the copy could not be put in place at {dest} for "
+                                       f"{REPLACE_RETRY_SECONDS} s ({e.strerror}); {target} was not moved.") from e
+            except BaseException as e:
+                _discard(temp, e)
+                raise
+        try:
+            _delete(target)
         except OSError as e:
+            # In use by another program (ERROR_SHARING_VIOLATION), or a file delete refuses too.
+            advice = "delete it once nothing uses it" if getattr(e, "winerror", None) == 32 else "delete it by hand"
+            left = (f"deleting {target} stopped at {e.filename or target} ({e.strerror or e}), so part of it is "
+                    "still there" if folder else f"{target} could not be deleted ({e.strerror or e})")
             return {"source": str(target), "destination": str(dest), "source_left": True,
-                    "note": f"Moved: {dest} is complete. Deleting the source stopped at {e.filename or target} "
-                            f"({e.strerror or e}), so some of {target} is still there; delete it once nothing "
-                            "uses it."}
+                    "note": f"Moved: {dest} is complete, but {left}; {advice}."}
         return {"source": str(target), "destination": str(dest)}
 
     @staticmethod

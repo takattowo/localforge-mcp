@@ -963,6 +963,31 @@ def test_process_not_found_forgets_the_oldest_drops(tmp_path, monkeypatch):
     with pytest.raises(RuntimeFault, match="g-2 exited and was dropped"):
         server.processes.read("g-2")
 
+def test_process_not_found_keeps_a_restarted_id_as_the_newest_drop(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.processes.GONE_KEEP", 2)
+    server = make(tmp_path, process_ttl_seconds=1, max_processes=10)
+
+    def drop(*ids):
+        for pid in ids:
+            server.processes.start([sys.executable, "-c", "print('done')"], process_id=pid)
+        for pid in ids:
+            _wait_exit(server, pid)
+        time.sleep(1.2)
+        server.processes.list()
+    drop("x", "y")
+    # x runs again, so dropping it now makes it the newest drop, not the oldest.
+    drop("x")
+    drop("z")
+    with pytest.raises(RuntimeFault, match="Process x exited and was dropped"):
+        server.processes.read("x")
+    with pytest.raises(RuntimeFault, match="Unknown process: y"):
+        server.processes.read("y")
+
+def test_process_ages_never_go_negative():
+    from agent_runtime.processes import _ago
+    # A clock set back makes now earlier than the time recorded.
+    assert _ago(-5) == "0 s"
+
 def test_process_wait_takes_timeout_as_seconds(tmp_path):
     server = make(tmp_path)
     pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", "import time; time.sleep(30)"]})["process_id"]
@@ -1071,10 +1096,85 @@ def test_move_across_drives_reports_a_source_it_could_not_delete(tmp_path, monke
     with open(tmp_path / "proj" / "busy.log", "rb"), open(tmp_path / "solo.log", "rb"):
         folder = server.cap.filesystem("move", "proj", destination="out/proj")
         solo = server.cap.filesystem("move", "solo.log", destination="out/solo.log")
-    assert folder["source_left"] is True and "busy.log" in folder["note"]
+    assert folder["source_left"] is True and "busy.log" in folder["note"] and "part of it" in folder["note"]
     assert sorted(os.listdir(tmp_path / "out" / "proj")) == ["a.txt", "busy.log"]
     assert (tmp_path / "proj" / "busy.log").exists()
     assert solo["source_left"] is True and (tmp_path / "out" / "solo.log").read_text() == "three"
+    # A file is still there whole; it's in use, so it can go once nothing uses it.
+    assert "could not be deleted" in solo["note"] and "part of" not in solo["note"]
+    assert solo["note"].endswith("delete it once nothing uses it.")
+
+@pytest.mark.skipif(os.name != "nt", reason="a read-only file blocks its delete only on Windows")
+def test_move_across_drives_says_when_to_delete_the_source_by_hand(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("one")
+    # Read-only with a second hard link, like a git clone --local object: delete refuses it too.
+    os.link(tmp_path / "a.txt", tmp_path / "b.txt")
+    os.chmod(tmp_path / "a.txt", 0o444)
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    out = server.cap.filesystem("move", "a.txt", destination="out/a.txt")
+    assert out["source_left"] is True and out["note"].endswith("delete it by hand.")
+    assert (tmp_path / "out" / "a.txt").read_text() == "one"
+
+def test_move_across_drives_retries_putting_a_file_in_place(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("one")
+    real, calls = os.replace, []
+
+    def held_twice(src, dst):
+        # Antivirus or the search indexer holding the new copy for a moment.
+        calls.append(src)
+        if len(calls) <= 2:
+            raise PermissionError(errno.EACCES, "Access is denied", str(src))
+        return real(src, dst)
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    monkeypatch.setattr(os, "replace", held_twice)
+    server.cap.filesystem("move", "a.txt", destination="out/a.txt")
+    assert len(calls) == 3 and os.listdir(tmp_path / "out") == ["a.txt"]
+    assert (tmp_path / "out" / "a.txt").read_text() == "one" and not (tmp_path / "a.txt").exists()
+
+def test_move_across_drives_names_a_copy_it_could_not_put_in_place(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("one")
+
+    def held(src, dst):
+        raise PermissionError(errno.EACCES, "Access is denied", str(src))
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    monkeypatch.setattr(os, "replace", held)
+    monkeypatch.setattr("agent_runtime.capabilities.REPLACE_RETRY_SECONDS", 0)
+    with pytest.raises(RuntimeFault, match="could not be put in place") as fault:
+        server.cap.filesystem("move", "a.txt", destination="out/a.txt")
+    assert fault.value.code == "permission_denied" and str(tmp_path / "out" / "a.txt") in fault.value.message
+    assert os.listdir(tmp_path / "out") == [] and (tmp_path / "a.txt").read_text() == "one"
+    # The temporary copy can't be removed either: the error says where it is.
+    real_unlink = os.unlink
+
+    def stuck(path, *args, **kwargs):
+        if os.path.basename(path).startswith(".lf-"):
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(os, "unlink", stuck)
+    with pytest.raises(RuntimeFault, match="delete it by hand") as fault:
+        server.cap.filesystem("move", "a.txt", destination="out/a.txt")
+    [left] = os.listdir(tmp_path / "out")
+    assert left.startswith(".lf-") and left in fault.value.message
+
+def test_move_across_drives_skips_a_file_deleted_while_checking_for_links(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "a.txt").write_text("one")
+    (tmp_path / "proj" / "build.tmp").write_text("temp")
+    real = os.lstat
+
+    def gone(path, *args, **kwargs):
+        # A build deletes its temp file between the listing and this check.
+        if os.path.basename(path) == "build.tmp":
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    monkeypatch.setattr(os, "lstat", gone)
+    server.cap.filesystem("move", "proj", destination="out/proj")
+    assert (tmp_path / "out" / "proj" / "a.txt").read_text() == "one"
 
 def test_process_string_auto_enables_shell(tmp_path): server = make(tmp_path); p = server.processes.start("echo proc-shell-ok")["process_id"]; out = server.processes.read(p, wait_ms=5000); assert "proc-shell-ok" in out["stdout"]; server.processes.stop(p, True)
 def test_cwd_persists_across_restart(tmp_path):
