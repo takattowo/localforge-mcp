@@ -966,6 +966,9 @@ def test_move_across_drives_copies_then_deletes(tmp_path, monkeypatch):
     (tmp_path / "a.txt").write_text("one")
     (tmp_path / "dir").mkdir()
     (tmp_path / "dir" / "b.txt").write_text("two")
+    # Read-only, like Git's object files: Windows won't delete those until the flag is cleared.
+    os.chmod(tmp_path / "a.txt", 0o444)
+    os.chmod(tmp_path / "dir" / "b.txt", 0o444)
 
     def other_drive(self, target):
         raise OSError(errno.EXDEV, "cross-device link")

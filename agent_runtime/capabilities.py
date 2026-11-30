@@ -1601,7 +1601,11 @@ class Capabilities:
                                 shutil.rmtree(target, **{_RMTREE_HOOK: _remove_read_only})
                             else:
                                 shutil.copy2(target, dest)
-                                target.unlink()
+                                try:
+                                    target.unlink()
+                                except OSError as e:
+                                    # Windows won't delete a read-only file: clear the flag and retry, as delete does.
+                                    _remove_read_only(os.unlink, target, e)
                 except OSError as e:
                     _fs_error("move", target, e)
             return {"source": str(target), "destination": str(dest)}
