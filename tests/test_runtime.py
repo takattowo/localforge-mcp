@@ -952,6 +952,12 @@ def test_process_wait_takes_timeout_as_seconds(tmp_path):
         began = time.monotonic()
         server.call("process", {"action": "wait", "process_id": pid, "timeout": 30, "wait_ms": 200})
         assert time.monotonic() - began < 5
+        # Quick sends an argument the schema doesn't name as text.
+        began = time.monotonic()
+        out = server.call("process", {"action": "wait", "process_id": pid, "timeout": "1"})
+        assert out["reason"] == "timeout" and 0.8 <= time.monotonic() - began < 10
+        with pytest.raises(RuntimeFault, match="Unknown argument 'timeout'"):
+            server.call("process", {"action": "wait", "process_id": pid, "timeout": "soon"})
     finally:
         server.processes.stop(pid, True)
 
