@@ -69,7 +69,12 @@ def held(item):
     return any(p.is_alive() for p in item.pumps)
 
 
+# Dropped ids remembered for process_not_found; the oldest go first.
+GONE_KEEP = 200
+
+
 def _ago(seconds):
+    seconds = max(0, seconds)
     return f"{int(seconds)} s" if seconds < 120 else f"{int(seconds // 60)} min"
 
 
@@ -78,7 +83,7 @@ class ProcessManager:
         self.cfg, self.paths, self.policy = cfg, paths, policy
         self.items = {}
         self.born = time.time()
-        # Ids _gc dropped, id -> (when, why), the newest 200: a later miss can say it was dropped.
+        # Ids _gc dropped, id -> (when, why), the newest GONE_KEEP: a later miss can say it was dropped.
         self.gone = {}
         self.lock = threading.RLock()
 
@@ -101,8 +106,9 @@ class ProcessManager:
         with self.lock:
             live = {k: v for k, v in self.items.items()
                     if v.proc.poll() is None or held(v) or (now - v.started) < ttl}
-            for key in self.items.keys() - live.keys():
-                self.gone[key] = (now, "its entry expired (process_ttl_seconds)")
+            for key in self.items:
+                if key not in live:
+                    self.gone[key] = (now, "its entry expired (process_ttl_seconds)")
             if len(live) > int(self.cfg.max_processes):
                 exited = sorted(((k, v) for k, v in live.items() if v.proc.poll() is not None and not held(v)),
                                 key=lambda kv: kv[1].started)
@@ -110,7 +116,7 @@ class ProcessManager:
                 for key, _ in exited[:drop]:
                     live.pop(key, None)
                     self.gone[key] = (now, "max_processes was reached")
-            while len(self.gone) > 200:
+            while len(self.gone) > GONE_KEEP:
                 del self.gone[next(iter(self.gone))]
             self.items = live
             active = sum(1 for v in self.items.values() if v.proc.poll() is None or held(v))
@@ -190,6 +196,8 @@ class ProcessManager:
             # After job_adopt, so this job nests inside that one.
             item = Managed(pid, proc, command, str(work), shell, env, time.time(), job=job_track(proc.pid))
             self.items[pid] = item
+            # A reused id is live again; a later drop records it as the newest.
+            self.gone.pop(pid, None)
         for stream, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
             pump = threading.Thread(target=self._pump, args=(item, pipe, stream), daemon=True)
             item.pumps.append(pump)

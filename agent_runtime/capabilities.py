@@ -69,6 +69,17 @@ def _remove_read_only(func, path, exc):
         raise
 
 _RMTREE_HOOK = "onexc" if sys.version_info >= (3, 12) else "onerror"
+_JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+
+
+def _first_link(folder):
+    """The first symlink or junction inside folder, else None: copying a folder follows them."""
+    for root, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            info = os.lstat(os.path.join(root, name))
+            if stat.S_ISLNK(info.st_mode) or (_JUNCTION and getattr(info, "st_reparse_tag", 0) == _JUNCTION):
+                return os.path.join(root, name)
+    return None
 
 
 def _lf(text: str):
@@ -1594,22 +1605,59 @@ class Capabilities:
                         except OSError as e:
                             if e.errno != errno.EXDEV:
                                 raise
-                            # replace can't cross drives: copy, then delete the source.
-                            # shortcut: a failed delete leaves both copies; the error names the source.
-                            if target.is_dir():
-                                shutil.copytree(target, dest)
-                                shutil.rmtree(target, **{_RMTREE_HOOK: _remove_read_only})
-                            else:
-                                shutil.copy2(target, dest)
-                                try:
-                                    target.unlink()
-                                except OSError as e:
-                                    # Windows won't delete a read-only file: clear the flag and retry, as delete does.
-                                    _remove_read_only(os.unlink, target, e)
+                            return self._move_across_drives(target, dest)
                 except OSError as e:
                     _fs_error("move", target, e)
             return {"source": str(target), "destination": str(dest)}
         raise RuntimeFault("invalid_action", f"Unknown filesystem action: {action}")
+
+    @staticmethod
+    def _move_across_drives(target, dest):
+        """Move target to dest on another drive, which replace can't do.
+
+        A folder holding a symlink or junction is refused: the copy would
+        follow it. The copy goes to a temporary name beside dest and is put in
+        place in one step, so a failed copy leaves nothing at dest and the
+        move can be retried. A source that can't be fully deleted afterwards
+        (a file in use) still counts as moved; the reply says where it stopped.
+        """
+        link = _first_link(target) if target.is_dir() else None
+        if link:
+            raise RuntimeFault("invalid_arguments",
+                               f"{target} holds a link ({link}), and a move to another drive would copy what it "
+                               "points to. Remove or move the link first, or copy the folder with execute.")
+        temp = dest.with_name(f".localforge-{uuid.uuid4().hex[:8]}-{dest.name}")
+        try:
+            if target.is_dir():
+                shutil.copytree(target, temp)
+            else:
+                shutil.copy2(target, temp)
+            os.replace(temp, dest)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                if temp.is_dir():
+                    shutil.rmtree(temp, **{_RMTREE_HOOK: _remove_read_only})
+                elif temp.exists():
+                    try:
+                        temp.unlink()
+                    except OSError as e:
+                        _remove_read_only(os.unlink, temp, e)
+            raise
+        try:
+            if target.is_dir():
+                shutil.rmtree(target, **{_RMTREE_HOOK: _remove_read_only})
+            else:
+                try:
+                    target.unlink()
+                except OSError as e:
+                    # Windows won't delete a read-only file: clear the flag and retry, as delete does.
+                    _remove_read_only(os.unlink, target, e)
+        except OSError as e:
+            return {"source": str(target), "destination": str(dest), "source_left": True,
+                    "note": f"Moved: {dest} is complete. Deleting the source stopped at {e.filename or target} "
+                            f"({e.strerror or e}), so some of {target} is still there; delete it once nothing "
+                            "uses it."}
+        return {"source": str(target), "destination": str(dest)}
 
     @staticmethod
     def _check_destination(action, src, dest, overwrite):

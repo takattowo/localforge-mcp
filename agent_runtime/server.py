@@ -566,11 +566,8 @@ class Server:
 
     @classmethod
     def _apply_aliases(cls, name, arguments):
-        aliases = cls.ALIASES.get(name)
-        if not aliases:
-            return arguments
         renamed = dict(arguments)
-        for alias, canonical in aliases.items():
+        for alias, canonical in cls.ALIASES.get(name, {}).items():
             if alias not in renamed:
                 continue
             if canonical in renamed:

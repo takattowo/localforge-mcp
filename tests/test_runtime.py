@@ -941,6 +941,28 @@ def test_process_not_found_says_whether_it_was_dropped(tmp_path):
     assert "never-1" in unknown.value.message and "dropped" not in unknown.value.message
     assert "This server has run for" in unknown.value.message
 
+def test_process_not_found_names_a_max_processes_eviction(tmp_path):
+    server = make(tmp_path, process_ttl_seconds=1000, max_processes=1)
+    for pid in ("ev-a", "ev-b"):
+        server.processes.start([sys.executable, "-c", "print('done')"], process_id=pid)
+        _wait_exit(server, pid)
+    server.processes.list()
+    with pytest.raises(RuntimeFault, match="ev-a exited and was dropped .*max_processes"):
+        server.processes.read("ev-a")
+
+def test_process_not_found_forgets_the_oldest_drops(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.processes.GONE_KEEP", 1)
+    server = make(tmp_path, process_ttl_seconds=1, max_processes=10)
+    for pid in ("g-1", "g-2"):
+        server.processes.start([sys.executable, "-c", "print('done')"], process_id=pid)
+        _wait_exit(server, pid)
+        time.sleep(1.2)
+        server.processes.list()
+    with pytest.raises(RuntimeFault, match="Unknown process: g-1"):
+        server.processes.read("g-1")
+    with pytest.raises(RuntimeFault, match="g-2 exited and was dropped"):
+        server.processes.read("g-2")
+
 def test_process_wait_takes_timeout_as_seconds(tmp_path):
     server = make(tmp_path)
     pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", "import time; time.sleep(30)"]})["process_id"]
@@ -958,8 +980,16 @@ def test_process_wait_takes_timeout_as_seconds(tmp_path):
         assert out["reason"] == "timeout" and 0.8 <= time.monotonic() - began < 10
         with pytest.raises(RuntimeFault, match="Unknown argument 'timeout'"):
             server.call("process", {"action": "wait", "process_id": pid, "timeout": "soon"})
+        # read takes it too: it waits that long for new output.
+        began = time.monotonic()
+        out = server.call("process", {"action": "read", "process_id": pid, "timeout": "0.5"})
+        assert out["stdout"] == "" and 0.3 <= time.monotonic() - began < 5
     finally:
         server.processes.stop(pid, True)
+
+def _other_drive(self, target):
+    # What Path.replace raises between drives on Windows (WinError 17).
+    raise OSError(errno.EXDEV, "cross-device link")
 
 def test_move_across_drives_copies_then_deletes(tmp_path, monkeypatch):
     server = make(tmp_path)
@@ -970,9 +1000,7 @@ def test_move_across_drives_copies_then_deletes(tmp_path, monkeypatch):
     os.chmod(tmp_path / "a.txt", 0o444)
     os.chmod(tmp_path / "dir" / "b.txt", 0o444)
 
-    def other_drive(self, target):
-        raise OSError(errno.EXDEV, "cross-device link")
-    monkeypatch.setattr(Path, "replace", other_drive)
+    monkeypatch.setattr(Path, "replace", _other_drive)
     server.cap.filesystem("move", "a.txt", destination="out/a.txt")
     server.cap.filesystem("move", "dir", destination="out/dir")
     assert (tmp_path / "out" / "a.txt").read_text() == "one" and not (tmp_path / "a.txt").exists()
@@ -986,6 +1014,67 @@ def test_move_across_drives_copies_then_deletes(tmp_path, monkeypatch):
     with pytest.raises(RuntimeFault) as fault:
         server.cap.filesystem("move", "c.txt", destination="out/c.txt")
     assert fault.value.code == "permission_denied" and (tmp_path / "c.txt").exists()
+
+def test_move_across_drives_refuses_a_folder_holding_a_link(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "big.bin").write_text("not part of proj")
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "keep.txt").write_text("mine")
+    link = tmp_path / "proj" / "link"
+    if os.name == "nt":
+        import _winapi
+        # A junction, as npm and pnpm make in node_modules; unlike a symlink it needs no privilege.
+        _winapi.CreateJunction(str(tmp_path / "elsewhere"), str(link))
+    else:
+        link.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    with pytest.raises(RuntimeFault, match="holds a link") as fault:
+        server.cap.filesystem("move", "proj", destination="out/proj")
+    assert fault.value.code == "invalid_arguments" and str(link) in fault.value.message
+    assert (tmp_path / "proj" / "keep.txt").exists() and not (tmp_path / "out" / "proj").exists()
+
+@pytest.mark.skipif(os.name != "nt", reason="a file opened without sharing blocks its copy only on Windows")
+def test_move_across_drives_leaves_nothing_behind_when_the_copy_fails(tmp_path, monkeypatch):
+    import _winapi
+    server = make(tmp_path)
+    (tmp_path / "proj").mkdir()
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / "proj" / name).write_text(name)
+    (tmp_path / "solo.txt").write_text("solo")
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    # Opened with no sharing, as some programs hold their files: the copy fails partway.
+    locks = [_winapi.CreateFile(str(p), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+             for p in (tmp_path / "proj" / "b.txt", tmp_path / "solo.txt")]
+    try:
+        for name in ("proj", "solo.txt"):
+            with pytest.raises(RuntimeFault) as fault:
+                server.cap.filesystem("move", name, destination=f"out/{name}")
+            assert fault.value.code in ("io_error", "permission_denied") and (tmp_path / name).exists()
+    finally:
+        for handle in locks:
+            _winapi.CloseHandle(handle)
+    # Nothing is left at the destination, so a retry goes through.
+    assert os.listdir(tmp_path / "out") == []
+    server.cap.filesystem("move", "proj", destination="out/proj")
+    assert (tmp_path / "out" / "proj" / "b.txt").read_text() == "b.txt" and not (tmp_path / "proj").exists()
+
+@pytest.mark.skipif(os.name != "nt", reason="an open file blocks its delete only on Windows")
+def test_move_across_drives_reports_a_source_it_could_not_delete(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "a.txt").write_text("one")
+    (tmp_path / "proj" / "busy.log").write_text("two")
+    (tmp_path / "solo.log").write_text("three")
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    # Open, as a running server's log is: the copy works, the delete doesn't.
+    with open(tmp_path / "proj" / "busy.log", "rb"), open(tmp_path / "solo.log", "rb"):
+        folder = server.cap.filesystem("move", "proj", destination="out/proj")
+        solo = server.cap.filesystem("move", "solo.log", destination="out/solo.log")
+    assert folder["source_left"] is True and "busy.log" in folder["note"]
+    assert sorted(os.listdir(tmp_path / "out" / "proj")) == ["a.txt", "busy.log"]
+    assert (tmp_path / "proj" / "busy.log").exists()
+    assert solo["source_left"] is True and (tmp_path / "out" / "solo.log").read_text() == "three"
 
 def test_process_string_auto_enables_shell(tmp_path): server = make(tmp_path); p = server.processes.start("echo proc-shell-ok")["process_id"]; out = server.processes.read(p, wait_ms=5000); assert "proc-shell-ok" in out["stdout"]; server.processes.stop(p, True)
 def test_cwd_persists_across_restart(tmp_path):
