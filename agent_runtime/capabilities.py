@@ -902,6 +902,11 @@ def _did_you_mean(paths):
     return "\nDid you mean one of these?\n" + "\n".join(paths) if paths else ""
 
 
+def _search_timed_out():
+    return RuntimeFault("timeout", f"Search timed out after {RG_TIMEOUT_SECONDS} s. Narrow it: a smaller "
+                        "path, a glob such as [\"*.py\"], or excludes for big folders.")
+
+
 def _cap_line(text, length=None):
     """text cut to MAX_LINE_CHARS, marked with the line's full length."""
     length = len(text) if length is None else length
@@ -2193,8 +2198,7 @@ class Capabilities:
                                   errors="replace", timeout=RG_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL,
                                   env=safe_environment(self.cfg))
         except subprocess.TimeoutExpired:
-            raise RuntimeFault("timeout", f"Search timed out after {RG_TIMEOUT_SECONDS} s. Narrow it: a smaller "
-                               "path, a glob such as [\"*.py\"], or excludes for big folders.") from None
+            raise _search_timed_out() from None
 
     def _run_rg_regex(self, command, out_note, cwd=None):
         """Run a content search; a regex ripgrep's default engine rejects
@@ -2387,8 +2391,12 @@ class Capabilities:
         # Files: one extra marks a cut page.
         limit = maximum + 1 if files_only else maximum * SEARCH_SPREAD_FACTOR
         counted, stopped = 0, False
+        # Same limit as ripgrep: an unbounded walk outlives Quick's 300 s cutoff.
+        deadline = time.monotonic() + RG_TIMEOUT_SECONDS
         # root is a file for a single-file search: read only that file.
         for item in ([root] if root.is_file() else root.rglob("*")):
+            if time.monotonic() > deadline:
+                raise _search_timed_out()
             if not item.is_file():
                 continue
             rel = item.name if item == root else item.relative_to(root).as_posix()

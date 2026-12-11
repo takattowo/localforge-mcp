@@ -342,6 +342,16 @@ def test_search_timeout_says_what_to_do(tmp_path, monkeypatch):
             server.cap.search(**kwargs)
         assert exc.value.code == "timeout" and "timed out" in exc.value.message and "glob" in exc.value.message
 
+def test_python_search_timeout_says_what_to_do(tmp_path, monkeypatch, no_rg):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("x\n")
+    # A deadline already past: the walk stops at the first file.
+    monkeypatch.setattr("agent_runtime.capabilities.RG_TIMEOUT_SECONDS", -1)
+    for kwargs in ({"query": "x"}, {"files_only": True}, {"query": "x", "path": "a.txt"}):
+        with pytest.raises(RuntimeFault) as exc:
+            server.cap.search(**kwargs)
+        assert exc.value.code == "timeout" and "timed out" in exc.value.message and "glob" in exc.value.message
+
 def test_read_lines_negative_start_reads_from_the_end(tmp_path):
     server = make(tmp_path)
     (tmp_path / "f.txt").write_text("".join(f"row {n}\n" for n in range(1, 201)))
