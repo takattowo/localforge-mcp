@@ -2393,8 +2393,23 @@ class Capabilities:
         counted, stopped = 0, False
         # Same limit as ripgrep: an unbounded walk outlives Quick's 300 s cutoff.
         deadline = time.monotonic() + RG_TIMEOUT_SECONDS
-        # root is a file for a single-file search: read only that file.
-        for item in ([root] if root.is_file() else root.rglob("*")):
+        def walk():
+            # root is a file for a single-file search: read only that file.
+            if root.is_file():
+                yield root
+                return
+            # Prune skipped folders instead of walking all of node_modules or
+            # .git only to drop every file there. Files are still checked below.
+            for folder, dirs, files in os.walk(root):
+                base = Path(folder)
+                rel = base.relative_to(root).as_posix()
+                prefix = "" if rel == "." else rel + "/"
+                dirs[:] = [d for d in dirs if (include_hidden or not d.startswith(".")) and not (
+                    exclude_re is not None and (exclude_re.fullmatch(prefix + d) or exclude_re.fullmatch(prefix + d + "/")))]
+                for name in files:
+                    yield base / name
+
+        for item in walk():
             if time.monotonic() > deadline:
                 raise _search_timed_out()
             if not item.is_file():
