@@ -9,7 +9,7 @@ Local Windows coding runtime for AWS Quick and other MCP clients. It gives an ag
 - Windows 10 or 11 (POSIX works for most tools; see [Limitations](#limitations)).
 - Python 3.11 or newer, preferably from python.org (not the Microsoft Store; see [Limitations](#limitations)).
 - Git, for the `git` tool.
-- ripgrep (optional, recommended): faster `search`; a Python fallback is used without it.
+- ripgrep (optional, recommended): faster `search`; a Python fallback is used without it. On Windows, the `rg.exe` that AWS Quick ships counts when none is on `PATH`.
 - PowerShell 7 (optional, recommended): `&&`/`||` anywhere in string commands (Windows PowerShell 5.1 gets the usual cases rewritten). `winget install --id Microsoft.PowerShell --source winget`.
 - Whatever your projects need (Node.js, .NET SDK, Java, Docker, ...).
 

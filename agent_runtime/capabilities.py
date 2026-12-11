@@ -25,7 +25,7 @@ from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .processes import held
-from .security import coerce_command, find_program, git_environment, redact, safe_environment
+from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
 def _fs_error(action, target, exc):
     if isinstance(exc, FileNotFoundError):
@@ -2073,7 +2073,7 @@ class Capabilities:
         base = self._call_cwd(cwd)
         root, note = self._resolve_existing(path, "read", retry=True, cwd=base)
         maximum = max(1, min(int(max_results), MAX_SEARCH_RESULTS))
-        rg = find_program("rg")
+        rg = find_rg()
         if root.is_file():
             if rg:
                 out = self._search_rg_file(rg, root, query, case_sensitive, maximum, names_only, fixed_string, context, applied,

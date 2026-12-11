@@ -232,6 +232,21 @@ def find_pwsh():
 
 
 @functools.lru_cache(maxsize=None)
+def find_rg():
+    """Path to ripgrep (rg.exe), or None when there is none.
+
+    Checks the PATH entries (never the current folder), then on Windows
+    the copy AWS Quick ships with its desktop app. Cached; restart the
+    server to pick up a new install.
+    """
+    found = find_program("rg")
+    if found or os.name != "nt" or not os.environ.get("LOCALAPPDATA"):
+        return found
+    bundled = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "quickwork" / "resources" / "bin" / "rg.exe"
+    return str(bundled) if bundled.is_file() else None
+
+
+@functools.lru_cache(maxsize=None)
 def find_program(name):
     """Absolute path to program name from the PATH entries only, or None.
 

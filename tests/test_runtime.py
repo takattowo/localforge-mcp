@@ -26,8 +26,8 @@ def make(tmp, mode="DEVELOPMENT", network="unrestricted", **kwargs):
 
 @pytest.fixture
 def no_rg(monkeypatch):
-    # find_program finds nothing, so search takes its Python fallback.
-    monkeypatch.setattr("agent_runtime.capabilities.find_program", lambda name: None)
+    # find_rg finds nothing, so search takes its Python fallback.
+    monkeypatch.setattr("agent_runtime.capabilities.find_rg", lambda: None)
 
 def test_mcp_protocol(tmp_path):
     server = make(tmp_path)
@@ -1644,7 +1644,7 @@ def test_search_surfaces_rg_errors(tmp_path, monkeypatch):
     import subprocess
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("hello\n")
-    monkeypatch.setattr("agent_runtime.capabilities.find_program", lambda name: "rg" if name == "rg" else None)
+    monkeypatch.setattr("agent_runtime.capabilities.find_rg", lambda: "rg")
     real_run = subprocess.run
     stderr = {}
     def fake_error(*args, **kwargs):
@@ -3354,7 +3354,7 @@ def test_internal_git_and_rg_ignore_programs_in_the_cwd(tmp_path, monkeypatch):
     for name in ("git.exe", "rg.exe"):
         shutil.copy(whoami, plant / name)
     me = subprocess.run([str(whoami)], capture_output=True, text=True).stdout.strip().lower()
-    has_rg = sec.find_program("rg") is not None
+    has_rg = sec.find_rg() is not None
     monkeypatch.chdir(plant)
     server = make(repo)
     info = server.cap.workspace("get")
@@ -3563,6 +3563,34 @@ def test_find_pwsh_checks_install_folders(tmp_path, monkeypatch):
         (path_dir / "pwsh.exe").write_text("")
         clear()
         assert sec.find_pwsh() == str(path_dir / "pwsh.exe")
+    finally:
+        clear()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Quick's install folder")
+def test_find_rg_falls_back_to_quicks_copy(tmp_path, monkeypatch):
+    import agent_runtime.security as sec
+    path_dir = tmp_path / "bin"
+    path_dir.mkdir()
+    monkeypatch.setenv("PATH", str(path_dir))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    bundled = tmp_path / "local" / "Programs" / "quickwork" / "resources" / "bin" / "rg.exe"
+
+    def clear():
+        sec.find_rg.cache_clear()
+        sec.find_program.cache_clear()
+
+    try:
+        clear()
+        assert sec.find_rg() is None
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text("")
+        clear()
+        assert sec.find_rg() == str(bundled)
+        # One on PATH wins over Quick's copy.
+        (path_dir / "rg.exe").write_text("")
+        clear()
+        assert sec.find_rg() == str(path_dir / "rg.exe")
     finally:
         clear()
 
@@ -5305,7 +5333,7 @@ def test_per_call_cwd_reaches_every_change_and_keeps_the_path_policy(tmp_path):
 @pytest.mark.parametrize("python_engine", [False, True])
 def test_files_only_with_a_query_lists_the_files_that_match(tmp_path, monkeypatch, python_engine):
     if python_engine:
-        monkeypatch.setattr("agent_runtime.capabilities.find_program", lambda name: None)
+        monkeypatch.setattr("agent_runtime.capabilities.find_rg", lambda: None)
     (tmp_path / "a.py").write_text("x = 1\nTODO one\nTODO two\n")
     (tmp_path / "b.py").write_text("nothing here\n")
     (tmp_path / "c.txt").write_text("TODO three\n")
