@@ -2274,6 +2274,31 @@ def test_call_log_names_the_action_and_git_subcommand_only(tmp_path):
     assert "secret" not in text and "x.y" not in text and "nope" not in text
 
 
+def test_call_log_errors_adds_the_start_of_what_went_wrong(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log), call_log_errors=True)
+    server.call("workspace", {"action": "get"})
+    with pytest.raises(RuntimeFault) as refused_call:
+        server.call("filesystem", {"action": "read", "path": "missing.txt"})
+    server.call("execute", {"command": [sys.executable, "-c",
+                                        "import sys; sys.stderr.write('bad\\nthing ' + 'x' * 300); raise SystemExit(3)"]})
+    server.call("program", {"code": "raise ValueError('boom')"})
+    def boom(name, arguments):
+        raise RuntimeError("boom")
+    server._dispatch = boom
+    with pytest.raises(RuntimeError):
+        server.call("workspace", {"action": "get"})
+    ok, refused, failed, program, internal = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert "error" not in ok
+    # A refusal: its message.
+    assert refused["error"] == refused_call.value.message and "missing.txt" in refused["error"]
+    # A failed command: its error_type and exit code, then the start of its stderr, on one line, cut at 200 characters.
+    assert failed["error"] == ("process_exit (exit 3): bad thing " + "x" * 300)[:200]
+    # A failed program: its error's kind and message; an unexpected exception: its type and text.
+    assert program["error"] == "ExecutionFailure: ValueError: boom (line 1)"
+    assert internal["error"] == "RuntimeError: boom"
+
+
 def test_call_log_that_cannot_be_written_warns_once_and_stops(tmp_path, capsys):
     # A folder where the file should be: every open fails.
     blocked = tmp_path.parent / (tmp_path.name + "-blocked")

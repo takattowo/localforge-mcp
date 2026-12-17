@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New config `call_log_errors` (off by default): with `call_log` on, a call that doesn't end `ok` also logs `error`, the first 200 characters of what went wrong on one line: a refused call's message, a failed command's `error_type`, exit code and stderr (else stdout), a failed `program`'s `kind: message`, or an unexpected server error's exception. It can hold paths and command output, which the rest of the line never does.
 - `search` on Windows uses the `rg.exe` that AWS Quick ships (`%LOCALAPPDATA%\Programs\quickwork\resources\bin`) when no `rg.exe` is on `PATH`, instead of the slower Python search. One on `PATH` still wins.
 - `search` without ripgrep stops after 60 s with the same `timeout` error ripgrep gives (narrow the path, glob or excludes). The Python walk had no limit: one search over a big folder ran 415 s, past Quick's 300 s cutoff.
 - `search` without ripgrep skips excluded and hidden folders (`node_modules`, `.git`, `.venv`, ...) while walking instead of listing every file in them first: a search over a repo with `node_modules` went from 1.6 s to 0.03 s.

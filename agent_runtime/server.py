@@ -622,7 +622,7 @@ class Server:
     def call(self, name, arguments, images=False):
         start = time.monotonic()
         fault = "ok"
-        value = None
+        value = failure = None
         try:
             value = self._dispatch(name, arguments)
             if not images and isinstance(value, dict) and IMAGE_KEY in value:
@@ -630,15 +630,15 @@ class Server:
                 self.cap._noted(value, NESTED_IMAGE_NOTE)
             return value
         except RuntimeFault as e:
-            fault = e.code
+            fault, failure = e.code, e
             raise
         except TypeError as e:
             enriched = self._unknown_arg_fault(name, e)
-            fault = enriched.code
+            fault, failure = enriched.code, enriched
             raise enriched from e
-        except Exception:
+        except Exception as e:
             # The client gets a JSON-RPC internal error; call_log must not say ok.
-            fault = "internal_error"
+            fault, failure = "internal_error", e
             raise
         finally:
             elapsed = int((time.monotonic() - start) * 1000)
@@ -647,10 +647,11 @@ class Server:
             if self.cfg.log_to_client:
                 self._log_to_client("info", f"tool={name} ms={elapsed} {fault}")
             if self.cfg.call_log and not self._call_log_off:
-                self._log_call(name, elapsed, fault, value, arguments)
+                self._log_call(name, elapsed, fault, value, arguments, failure)
 
-    def _log_call(self, name, ms, fault, value, arguments=None):
-        # Tool, action, outcome, time and size only: arguments can hold paths, commands and secrets.
+    def _log_call(self, name, ms, fault, value, arguments=None, failure=None):
+        # Tool, action, outcome, time and size only: arguments can hold paths, commands and secrets. call_log_errors
+        # adds the start of what went wrong, which can hold them too, so it is off by default.
         failed = fault == "ok" and isinstance(value, dict) and (
             value.get("success") is False or (name == "program" and value.get("ok") is False))
         entry = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -661,6 +662,8 @@ class Server:
         try:
             if value is not None:
                 entry["chars"] = len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
+            if self.cfg.call_log_errors and entry["result"] != "ok":
+                entry["error"] = self._log_error(failure, value)
             line = json.dumps(entry, ensure_ascii=False) + "\n"
             # shortcut: LocalForge servers of different clients can append to one file with no shared lock, and on Windows
             # two writes at the same instant can overwrite each other (a lost or broken line, never a failed call);
@@ -694,6 +697,19 @@ class Server:
             if isinstance(args[0], str) and not args[0].startswith("-"):
                 logged["git_command"] = word(args[0])
         return logged
+
+    @staticmethod
+    def _log_error(failure, value):
+        # The first 200 characters of what went wrong, on one line. Only for a result that isn't ok: a fault, or a
+        # value with success false (a command) or ok false (a program).
+        if failure is not None:
+            text = failure.message if isinstance(failure, RuntimeFault) else f"{type(failure).__name__}: {failure}"
+        elif isinstance(value.get("error"), dict):
+            text = f"{value['error'].get('kind')}: {value['error'].get('message')}"
+        else:
+            output = value.get("stderr") or value.get("stdout") or ""
+            text = f"{value.get('error_type')} (exit {value.get('exit_code')}): {output}"
+        return " ".join(str(text).split())[:200]
 
     def _dispatch(self, name, arguments):
         if name not in self.schemas:

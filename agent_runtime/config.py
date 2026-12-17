@@ -54,6 +54,7 @@ class Config:
     log_to_client: bool = False
     # File that gets one JSON line per tool call (tool, outcome, time, size, never arguments); unset logs nothing.
     call_log: str | None = None
+    call_log_errors: bool = False
     structured_content: bool = False
     kill_children_on_exit: bool = True
     max_inline_output_bytes: int = 30_000
@@ -127,6 +128,8 @@ class Config:
             raise ValueError("advanced_features must be true or false")
         if not isinstance(cfg.require_absolute_paths, bool):
             raise ValueError("require_absolute_paths must be true or false")
+        if not isinstance(cfg.call_log_errors, bool):
+            raise ValueError("call_log_errors must be true or false")
         if not isinstance(cfg.edit_checks, dict) or not all(
                 isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
                 for argv in cfg.edit_checks.values()):
