@@ -4553,6 +4553,18 @@ def test_batch_and_program_reads_of_a_big_image_skip_the_shrink(tmp_path, monkey
     assert shrunk == []
 
 
+@pytest.mark.parametrize("sequential", [False, True])
+def test_a_batch_leaves_the_image_flag_as_it_found_it(tmp_path, sequential):
+    from agent_runtime.capabilities import IMAGE_KEY
+    server = make(tmp_path)
+    path = tmp_path / "a.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(100))
+    read = {"action": "read", "path": str(path)}
+    server.call("batch", {"calls": [{"tool": "filesystem", "arguments": read}], "sequential": sequential})
+    # Pool threads are reused: a flag left set would strip the image from a later direct read on this one.
+    assert IMAGE_KEY in server.call("filesystem", read, images=True)
+
+
 def test_a_read_records_the_stat_from_before_it_read(tmp_path, monkeypatch):
     import agent_runtime.capabilities as capabilities
     server = make(tmp_path)
@@ -4578,8 +4590,8 @@ def test_batch_and_program_edits_note_a_file_changed_since_read(tmp_path):
     f = tmp_path / "f.txt"
     f.write_text("a\n")
     server.cap.filesystem("read", "f.txt", line_start=1)
-    f.write_text("b\n")
-    edit = {"tool": "filesystem", "arguments": {"action": "replace_text", "path": str(f), "old_text": "b", "new_text": "c"}}
+    f.write_text("bb\n")
+    edit = {"tool": "filesystem", "arguments": {"action": "replace_text", "path": str(f), "old_text": "bb", "new_text": "c"}}
     assert server.call("batch", {"calls": [edit]})["results"][0]["result"]["changed_since_read"] is True
     f.write_text("dd\n")
     body = server.call("program", {"code": f"return lf.filesystem(action='replace_text', path={str(f)!r}, "

@@ -233,6 +233,7 @@ def _shrink_image(path, limit=IMAGE_MAX_BYTES):
             image = ImageOps.exif_transpose(image)
             if image.mode in ("I", "F") or image.mode.startswith("I;16"):
                 # convert would clip high-bit-depth values to white, so scale them to 8 bits first.
+                # Only a 16-bit PNG (I;16) gets here today; the I and F cases are defensive.
                 image = image if image.mode == "F" else image.convert("I")
                 low, high = image.getextrema()
                 if image.mode == "I" and low >= 0 and high <= 65535:
