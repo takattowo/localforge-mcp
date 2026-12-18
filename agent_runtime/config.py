@@ -143,8 +143,10 @@ class Config:
         servers = Path(cfg.mcp_servers_file or "localforge.mcp.json").expanduser()
         cfg.mcp_servers_file = str(servers if servers.is_absolute() else Path(cfg.config_path).parent / servers)
         interval = cfg.progress_interval_seconds
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not 0 <= interval <= 86400:
-            raise ValueError("progress_interval_seconds must be 0 (off) or a number of seconds, at most 86400")
+        # Below 0.05 s the timer would flood the client.
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not (
+                interval == 0 or 0.05 <= interval <= 86400):
+            raise ValueError("progress_interval_seconds must be 0 (off) or a number of seconds from 0.05 to 86400")
         if not isinstance(cfg.edit_checks, dict) or not all(
                 isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
                 for argv in cfg.edit_checks.values()):

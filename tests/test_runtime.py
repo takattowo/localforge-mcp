@@ -2602,7 +2602,7 @@ def test_progress_interval_must_not_be_negative(tmp_path):
         Config.load(str(config))
 
 
-@pytest.mark.parametrize("value", ["true", "NaN", "Infinity", "-Infinity", "1e400", "100000"])
+@pytest.mark.parametrize("value", ["true", "NaN", "Infinity", "-Infinity", "1e400", "100000", "5e-324", "0.01"])
 def test_progress_interval_must_be_a_sane_number(tmp_path, value):
     config = tmp_path / "localforge.json"
     config.write_text('{"workspace_root": %s, "progress_interval_seconds": %s}' % (json.dumps(str(tmp_path)), value))
