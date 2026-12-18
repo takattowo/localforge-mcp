@@ -3,6 +3,7 @@
 Writes one non-JSON line to stdout first, as some real servers do. Lists its
 tools three to a page. FAKE_LOG, when set, names a file that gets one line per
 message received (its method, or "reply" for a reply to one of its own requests).
+FAKE_LINGER keeps it running for 30 s after its stdin ends.
 """
 import base64
 import json
@@ -146,6 +147,8 @@ def main():
         log(message["method"] + (" " + json.dumps(message.get("params"), sort_keys=True)
                                   if message["method"] == "notifications/cancelled" else ""))
         threading.Thread(target=handle, args=(message,), daemon=True).start()
+    if os.environ.get("FAKE_LINGER"):
+        time.sleep(30)
 
 
 if __name__ == "__main__":

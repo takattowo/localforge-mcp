@@ -469,6 +469,22 @@ def test_cleanup_stops_every_server_it_started(tmp_path):
     assert until(lambda: not alive(pid))
 
 
+def test_a_call_during_a_reload_gets_a_server_started_from_the_new_entry(tmp_path):
+    import threading
+    server = hub(tmp_path, {"lingers": fake(env={"FAKE_LINGER": "1"}), "fake": fake()})
+    mcp(server, action="call", server="lingers", tool="whoami")
+    first = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
+    (tmp_path / "localforge.mcp.json").write_text(json.dumps({"mcpServers": {
+        "lingers": fake(env={"FAKE_LINGER": "1"}, timeout_seconds=30), "fake": fake(timeout_seconds=30)}}))
+    # This reload stops lingers first, which takes 2 s (it ignores the end of its stdin), then fake.
+    reloading = threading.Thread(target=server.hub.reload)
+    reloading.start()
+    assert until(lambda: ("lingers", "default") not in server.hub.instances)
+    second = mcp(server, action="call", server="fake", tool="whoami")
+    reloading.join(10)
+    assert second["success"] is True and second["content"][0] != first
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})

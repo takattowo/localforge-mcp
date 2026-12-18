@@ -673,7 +673,8 @@ class Hub:
         session = session if spec["per_session"] else "default"
         with self._lock:
             inst = self.instances.get((name, session))
-            if inst is not None and (inst.state in ("starting", "running") or not retry):
+            # One whose entry a reload changed is being stopped by that reload: start one from the new entry.
+            if inst is not None and inst.key == key_of(spec) and (inst.state in ("starting", "running") or not retry):
                 inst.last_used = time.monotonic()
                 return inst
             live = expand(name, spec)
