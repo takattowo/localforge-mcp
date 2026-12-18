@@ -117,6 +117,40 @@ class CheckpointStore:
         self._index = self.root / "index.jsonl"
         self._blobs = self.root / "blobs"
         self._blobs.mkdir(parents=True, exist_ok=True)
+        self._needs_newline = False
+        self._load()
+
+    def _load(self):
+        """Read the index once. Unreadable lines are skipped and counted in stats()["bad_lines"]."""
+        try:
+            raw = self._index.read_bytes()
+        except FileNotFoundError:
+            return
+        # A crash mid-append leaves a partial last line: the next record must not join it.
+        self._needs_newline = bool(raw) and not raw.endswith(b"\n")
+        for line in raw.decode("utf-8", "replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                if "entry" in record:
+                    entry = record["entry"]
+                    if not all(k in entry for k in _REQUIRED):
+                        raise ValueError("entry without its fields")
+                    entry = {"size": None, "sha256": None, "mode": None, "after_sha256": None,
+                             "settled": False, "undone": None, **entry}
+                    entry["_ts"] = datetime.fromisoformat(entry["time"]).timestamp()
+                    self._entries[entry["id"]] = entry
+                elif "settle" in record:
+                    if record["settle"] in self._entries:
+                        self._entries[record["settle"]].update(after_sha256=record["after_sha256"], settled=True)
+                elif "undone" in record:
+                    if record["undone"] in self._entries:
+                        self._entries[record["undone"]]["undone"] = record["by"]
+                else:
+                    raise ValueError("unknown record")
+            except (ValueError, TypeError, KeyError, AttributeError):
+                self._bad_lines += 1
 
     # ids -------------------------------------------------------------
 
@@ -141,7 +175,12 @@ class CheckpointStore:
 
     def _append(self, record):
         with open(self._index, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+            handle.write(("\n" if self._needs_newline else "") + json.dumps(record, separators=(",", ":")) + "\n")
+        self._needs_newline = False
+
+    def _mark(self, entry, by):
+        entry["undone"] = by
+        self._append({"undone": entry["id"], "by": by})
 
     def save(self, path, *, group, action):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
@@ -277,7 +316,24 @@ class CheckpointStore:
                     done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
                     raise CheckpointError("restore_failed", f"{entry['path']}: {_one_line(e)}. Restored before it: "
                                           f"{done}; restore group {undo_group} puts those back.") from e
+            if group is not None:
+                # Reverting an undo: the edits it undid can be undone again.
+                for entry in self._entries.values():
+                    if entry["undone"] == group:
+                        self._mark(entry, None)
             return {"restored": restored, "undo_group": undo_group}
+
+    def undo(self, path):
+        """Restore the newest edit of path not yet undone; again steps further back."""
+        key = _key(path)
+        with self._lock:
+            entry = next((e for e in reversed(self._entries.values()) if e["key"] == key
+                          and e["action"] != "restore" and e["undone"] is None), None)
+            if entry is None:
+                raise CheckpointError("not_found", f"No edit of {path} left to undo")
+            result = self.restore(entry_id=entry["id"])
+            self._mark(entry, result["undo_group"])
+            return {**result, "undone": entry["id"]}
 
     def _restore_one(self, entry, undo_group):
         path = entry["path"]

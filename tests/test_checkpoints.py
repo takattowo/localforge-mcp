@@ -124,3 +124,119 @@ def test_bad_arguments_are_refused(store, work):
     with pytest.raises(CheckpointError) as caught:
         store.restore(entry_id="nope")
     assert caught.value.code == "not_found"
+
+
+def edit(store, path, data, group=None, action="write"):
+    """What an edit tool does: save, change the file, settle."""
+    entry = store.save(path, group=group or store.begin(), action=action)
+    if data is None:
+        os.unlink(path)
+    else:
+        path.write_bytes(data)
+    store.settle(entry["id"])
+    return entry
+
+
+def test_group_restore_puts_back_every_file_of_one_call(store, work):
+    a, b, c = work / "a.txt", work / "b.txt", work / "c.txt"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b0")
+    group = store.begin("apply_patch")
+    edit(store, a, b"a1", group, "apply_patch")
+    edit(store, b, None, group, "apply_patch")
+    edit(store, c, b"c1", group, "apply_patch")
+    edit(store, a, b"a2", group, "apply_patch")  # the earliest entry for a wins
+    result = store.restore(group=group)
+    assert (a.read_bytes(), b.read_bytes(), c.exists()) == (b"a0", b"b0", False)
+    assert sorted((r["path"], r["result"]) for r in result["restored"]) == [
+        (str(a), "written"), (str(b), "written"), (str(c), "deleted")]
+    assert store.list(group=group)[0]["label"] == "apply_patch"
+
+
+def test_a_restore_can_itself_be_undone(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"old")
+    entry = edit(store, f, b"new")
+    undo_group = store.restore(entry_id=entry["id"])["undo_group"]
+    assert [e["action"] for e in store.list(group=undo_group)] == ["restore"]
+    store.restore(group=undo_group)
+    assert f.read_bytes() == b"new"
+
+
+def test_undo_steps_back_one_edit_per_call_and_survives_a_restart(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    first = edit(store, f, b"v1")
+    second = edit(store, f, b"v2")
+    undone = store.undo(f)
+    assert f.read_bytes() == b"v1" and undone["undone"] == second["id"]
+    # Reverting the undo makes that edit undoable again.
+    store.restore(group=undone["undo_group"])
+    assert f.read_bytes() == b"v2"
+    assert store.undo(f)["undone"] == second["id"] and f.read_bytes() == b"v1"
+    again = CheckpointStore(tmp_path / "ck")
+    assert again.undo(f)["undone"] == first["id"] and f.read_bytes() == b"v0"
+    assert [e["undone"] for e in again.list(path=f) if e["action"] != "restore"] == [True, True]
+    with pytest.raises(CheckpointError) as caught:
+        again.undo(f)
+    assert caught.value.code == "not_found"
+
+
+def test_restore_flags_a_file_changed_after_its_edit(store, work):
+    later, kept, unsettled = work / "later.txt", work / "kept.txt", work / "unsettled.txt"
+    for f in (later, kept, unsettled):
+        f.write_bytes(b"0")
+    group = store.begin()
+    edit(store, later, b"1", group)
+    edit(store, kept, b"1", group)
+    store.save(unsettled, group=group, action="write")
+    unsettled.write_bytes(b"1")
+    later.write_bytes(b"someone else")
+    flags = {r["path"]: r.get("overwrote_later_changes") for r in store.restore(group=group)["restored"]}
+    assert flags == {str(later): True, str(kept): None, str(unsettled): None}
+    assert later.read_bytes() == b"0"
+
+
+def test_restore_refuses_when_a_needed_backup_is_gone(store, work):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b0")
+    group = store.begin()
+    lost = edit(store, a, b"a1", group)
+    edit(store, b, b"b1", group)
+    os.unlink(store.root / "blobs" / lost["sha256"][:2] / lost["sha256"])
+    assert store.list(path=a)[0]["blob"] is False
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(group=group)
+    assert caught.value.code == "blob_missing"
+    assert (a.read_bytes(), b.read_bytes()) == (b"a1", b"b1")
+
+
+def test_read_only_files_are_restored_and_deleted(store, work):
+    f, made = work / "ro.txt", work / "made.txt"
+    f.write_bytes(b"before")
+    entry = edit(store, f, b"after")
+    os.chmod(f, 0o444)
+    created = edit(store, made, b"new")
+    os.chmod(made, 0o444)
+    try:
+        store.restore(entry_id=entry["id"])
+        store.restore(entry_id=created["id"])
+        assert f.read_bytes() == b"before" and not made.exists()
+    finally:
+        for p in (f, made):
+            if p.exists():
+                os.chmod(p, 0o666)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows paths are case-insensitive")
+def test_keys_ignore_case_on_windows(store, work):
+    f = work / "File.TXT"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    lower = str(f).lower()
+    assert entry["key"] == entry["key"].lower() and entry["path"] == str(f)
+    assert [e["id"] for e in store.list(path=lower)] == [entry["id"]]
+    store.undo(str(f).upper())
+    assert f.read_bytes() == b"v0"
