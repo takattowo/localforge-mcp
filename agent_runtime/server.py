@@ -503,7 +503,7 @@ DESCRIPTIONS = {
         "instructions; else describe (server, tool) gives the schema. servers lists every server with its state and "
         "last error. Servers start on first use and stop when idle; stop frees one (a browser, say). A per_session "
         "server runs one instance per session: pass the same unique session (your task name) on every call. call "
-        "returns success, content (text blocks) or value (one JSON block, parsed), structuredContent and resources; "
+        "returns success, content (text blocks) or value (one JSON object or array, parsed), structuredContent and resources; "
         "images come back on direct calls only, not in batch or program. add (name, server: the entry object) and "
         "remove (name) change the servers file. Configured servers: {mcp_servers}"),
 }

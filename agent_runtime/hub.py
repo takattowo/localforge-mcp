@@ -1039,8 +1039,11 @@ class Hub:
         if len(texts) == 1:
             try:
                 parsed = json.loads(texts[0])
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
+            # Only an object or array: a lone 1.10, NaN or true would come back as another number or a bool.
+            if not isinstance(parsed, (dict, list)):
+                parsed = _NONE
         # One copy only: every byte the model reads costs tokens.
         if "structuredContent" in result:
             out["structuredContent"] = result["structuredContent"]

@@ -103,6 +103,15 @@ def test_call_returns_text_json_and_errors(tmp_path):
     assert "audio" in mixed["note"]
 
 
+def test_only_an_object_or_array_text_comes_back_parsed(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    # A lone scalar would come back changed: 1.10 as 1.1, NaN as invalid JSON, true as a bool.
+    for text in ("1.10", "NaN", "1e999", "true", "null", '"quoted"', "12345678901234567890.5"):
+        assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": text}) == {
+            "success": True, "content": [text]}
+    assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "[1, 2]"})["value"] == [1, 2]
+
+
 def test_an_unknown_server_names_the_known_ones(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     with pytest.raises(RuntimeFault, match="Known servers: fake"):
