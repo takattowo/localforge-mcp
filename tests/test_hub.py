@@ -253,6 +253,9 @@ class FakeHttp:
                               "inputSchema": {"type": "object", "properties": {"who": {"type": "string"}}}},
                              {"name": "stream", "description": "Answer over an SSE stream.",
                               "inputSchema": {"type": "object", "properties": {}}}]
+                    tools += [{"name": edge, "description": "An SSE edge case.",
+                               "inputSchema": {"type": "object", "properties": {}}}
+                              for edge in ("noreply", "unterminated", "multiline", "empty")]
                     body = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
                     return self._send(200, json.dumps(body).encode())
                 name = message["params"]["name"]
@@ -261,12 +264,20 @@ class FakeHttp:
                     body = {"jsonrpc": "2.0", "id": request_id,
                             "result": {"content": [{"type": "text", "text": f"hello {who}"}]}}
                     return self._send(200, json.dumps(body).encode())
+                if name == "empty":
+                    return self._send(202)
                 events = [{"jsonrpc": "2.0", "method": "notifications/progress",
                            "params": {"progressToken": 1, "progress": 1}},
                           {"jsonrpc": "2.0", "id": request_id,
                            "result": {"content": [{"type": "text", "text": "streamed"}]}}]
-                body = "".join(f"event: message\ndata: {json.dumps(event)}\n\n" for event in events).encode()
-                return self._send(200, body, kind="text/event-stream")
+                if name == "noreply":
+                    events.pop()
+                body = "".join(f"event: message\ndata: {json.dumps(event)}\n\n" for event in events)
+                if name == "unterminated":
+                    body = body[:-1]  # no blank line after the last event
+                if name == "multiline":
+                    body = "".join(f"data: {line}\n" for line in json.dumps(events[-1], indent=1).splitlines()) + "\n"
+                return self._send(200, body.encode(), kind="text/event-stream")
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -320,6 +331,22 @@ def test_an_http_server_without_its_token_says_how_to_set_one(tmp_path, web):
     failed = mcp(server, action="call", server="web", tool="hello")
     assert failed["success"] is False and "Authorization: Bearer ${NAME}" in failed["error"]
     assert "needs a token" in entry(server, "web")["last_error"]
+
+
+def test_an_http_request_that_gets_no_reply_fails_at_once(tmp_path, web):
+    server = hub(tmp_path, {"web": {"url": web().url}})
+    # An SSE stream with no reply in it, and an empty 202.
+    for tool in ("noreply", "empty"):
+        started = time.monotonic()
+        failed = mcp(server, action="call", server="web", tool=tool, timeout_seconds=5)
+        assert failed["error_type"] == "transport" and "without a reply" in failed["error"]
+        assert time.monotonic() - started < 3
+
+
+def test_sse_replies_over_several_data_lines_or_without_a_last_blank_line_are_read(tmp_path, web):
+    server = hub(tmp_path, {"web": {"url": web().url}})
+    for tool in ("multiline", "unterminated"):
+        assert mcp(server, action="call", server="web", tool=tool, timeout_seconds=5)["content"] == ["streamed"]
 
 
 def test_http_servers_need_the_network(tmp_path, web):

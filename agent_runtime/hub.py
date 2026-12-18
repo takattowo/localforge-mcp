@@ -352,7 +352,8 @@ class Connection:
     def _fail(self, request_id, failure):
         with self._lock:
             slot = self._pending.get(request_id)
-        if slot is not None:
+            if slot is None or slot.event.is_set():
+                return  # answered already
             slot.reply = {"_failure": failure}
             slot.event.set()
 
@@ -519,6 +520,9 @@ class Http(Connection):
                         self.session_id = None
                         self.open(LIST_SECONDS)
                 self._post(message, MAX_CALL_SECONDS + 10)
+            # An SSE stream that ended, or an empty 202: nothing else will answer it.
+            self._fail(message["id"], Failure("transport", f"{self.name} closed the {message['method']} request "
+                                                           "without a reply"))
         except _Expired:
             self._fail(message["id"], Failure("transport", f"{self.name} ended the session again"))
         except Failure as e:
@@ -561,7 +565,8 @@ class Http(Connection):
     def _events(self, response, wanted):
         """Read an SSE stream until the reply to request wanted; what comes before it is routed too."""
         data = []
-        for raw in response:
+        # The blank line at the end ends a last event the server sent without one.
+        for raw in itertools.chain(response, [b""]):
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
                 data.append(line[5:][1:] if line[5:].startswith(" ") else line[5:])
