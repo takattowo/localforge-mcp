@@ -176,6 +176,23 @@ def masked(raw):
     return shown
 
 
+def _summary(specs, names, most=20, room=1500):
+    """The servers the mcp tool description lists: the first ones, up to most of them in about room characters."""
+    parts, size = [], 0
+    for name in names:
+        spec = specs.get(name)
+        text = f"{name}: {spec['description']}" if spec and spec["description"] else name
+        if spec is None or not spec["enabled"]:
+            text += " (disabled)" if spec else " (invalid)"
+        if len(parts) == most or size + len(text) > room:
+            break
+        parts.append(text)
+        size += len(text) + 2
+    if len(parts) < len(names):
+        parts.append(f"… {len(names) - len(parts)} more, see `servers`")
+    return "; ".join(parts) or "none yet (add one with action add)"
+
+
 def _script(name):
     """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows), or None."""
     if os.name != "nt":
@@ -624,9 +641,7 @@ class Hub:
         self.cache = self._load_cache()
         self.reload()
         # Fixed until restart: Quick reads tool descriptions once.
-        self.summary = "; ".join(f"{name}: {self.specs[name]['description']}"
-                                 if name in self.specs and self.specs[name]["description"] else name
-                                 for name in self.names) or "none yet (add one with action add)"
+        self.summary = _summary(self.specs, self.names)
 
     # Config
 

@@ -201,6 +201,21 @@ def test_the_config_file_sets_where_the_servers_file_is(tmp_path):
     assert [item["name"] for item in mcp(server, action="servers")["servers"]] == ["fake"]
 
 
+def test_the_description_lists_at_most_20_servers_in_1500_characters(tmp_path):
+    def listed(servers):
+        server = hub(tmp_path, servers)
+        text = next(item for item in server.tools() if item["name"] == "mcp")["description"]
+        assert "need a mode that writes" in text
+        return text.split("Configured at startup (`servers` shows the current ones): ")[1]
+    servers = {f"s{n:02}": fake(description="Some tools.") for n in range(30)}
+    servers["s00"]["enabled"] = False
+    shown = listed(servers)
+    assert shown.startswith("s00: Some tools. (disabled); s01: Some tools.")
+    assert shown.endswith("; s19: Some tools.; … 10 more, see `servers`")
+    shown = listed({f"l{n}": fake(description="x" * 200) for n in range(10)})
+    assert shown.endswith("… 3 more, see `servers`") and len(shown) <= 1600
+
+
 class FakeHttp:
     """A Streamable HTTP MCP server on 127.0.0.1, in a thread."""
 
