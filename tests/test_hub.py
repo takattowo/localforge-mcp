@@ -1,4 +1,5 @@
 """The mcp tool: other MCP servers' tools behind one LocalForge tool."""
+import base64
 import json
 import sys
 import time
@@ -392,3 +393,90 @@ def test_cleanup_stops_every_server_it_started(tmp_path):
     pid = int(mcp(server, action="call", server="fake", tool="whoami")["value"])
     server.cleanup()
     assert until(lambda: not alive(pid))
+
+
+def direct(lf, request_id, **arguments):
+    return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                          "params": {"name": "mcp", "arguments": arguments}})
+
+
+def test_images_come_back_as_image_content_after_the_text_on_direct_calls(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    content = direct(server, 1, action="call", server="fake", tool="screenshot")["result"]["content"]
+    assert json.loads(content[0]["text"])["content"] == ["took it"]
+    assert content[1]["type"] == "image" and content[1]["mimeType"] == "image/png"
+    assert content[1]["data"].startswith("iVBORw0KGgo")
+
+
+def test_a_big_image_is_shrunk_like_a_read_one(tmp_path):
+    pytest.importorskip("PIL")
+    server = hub(tmp_path, {"fake": fake()})
+    content = direct(server, 1, action="call", server="fake", tool="screenshot",
+                     arguments={"size": 1_600_000})["result"]["content"]
+    body = json.loads(content[0]["text"])
+    assert "scaled down" in body["note"] and body["resized"][0]["original"]["bytes"] > 1_600_000
+    assert len(base64.b64decode(content[1]["data"])) <= 1_500_000
+
+
+def test_batch_and_program_leave_images_out_with_a_note(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    call = {"action": "call", "server": "fake", "tool": "screenshot"}
+    result = server.call("batch", {"calls": [{"tool": "mcp", "arguments": call}]})["results"][0]["result"]
+    assert result["success"] is True and "_image" not in result and "mcp call directly" in result["note"]
+    body = server.call("program", {"code": f"return lf.mcp(**{call!r})"})
+    assert body["ok"] is True and "_image" not in body["value"] and "mcp call directly" in body["value"]["note"]
+
+
+def test_a_timeout_cancels_the_request_downstream(tmp_path):
+    log = tmp_path / "fake.log"
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
+    started = time.monotonic()
+    slow = mcp(server, action="call", server="fake", tool="slow", arguments={"seconds": 5}, timeout_seconds=0.5)
+    assert slow["success"] is False and slow["error_type"] == "timeout" and time.monotonic() - started < 4
+    assert until(lambda: "notifications/cancelled" in log.read_text())
+
+
+def test_cancelling_the_localforge_call_cancels_downstream(tmp_path):
+    import threading
+    log = tmp_path / "fake.log"
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
+    mcp(server, action="call", server="fake", tool="whoami")
+    replies = []
+    worker = threading.Thread(target=lambda: replies.append(
+        direct(server, 7, action="call", server="fake", tool="slow", arguments={"seconds": 5})))
+    worker.start()
+    assert until(lambda: log.exists() and log.read_text().count("tools/call") == 2)
+    server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+    worker.join(5)
+    assert replies == [None]
+    assert until(lambda: "notifications/cancelled" in log.read_text())
+
+
+def test_a_slow_start_ends_at_the_call_timeout(tmp_path):
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_HANG_START": "1"})})
+    started = time.monotonic()
+    slow = mcp(server, action="call", server="fake", tool="echo", timeout_seconds=1)
+    assert slow["error_type"] == "timeout" and "still starting" in slow["error"]
+    assert time.monotonic() - started < 4
+
+
+def test_starting_a_stdio_server_needs_a_mode_that_runs_commands(tmp_path):
+    server = hub(tmp_path, {"fake": fake()}, mode="WORKSPACE")
+    with pytest.raises(RuntimeFault, match="does not allow process execution"):
+        mcp(server, action="call", server="fake", tool="echo")
+
+
+def test_tool_lists_are_cached_on_disk_so_search_needs_no_start(tmp_path):
+    first = hub(tmp_path, {"fake": fake()})
+    mcp(first, action="search", query="echo")
+    first.cleanup()
+    second = hub(tmp_path, {"fake": fake()})
+    assert mcp(second, action="search", query="echo")["hits"][0]["tool"] == "echo"
+    assert entry(second, "fake")["state"] == "stopped" and entry(second, "fake")["tools"] == 10
+
+
+def test_the_call_log_names_the_server(tmp_path):
+    server = hub(tmp_path, {"fake": fake()}, call_log=str(tmp_path / "calls.jsonl"))
+    mcp(server, action="call", server="fake", tool="echo")
+    line = json.loads((tmp_path / "calls.jsonl").read_text().splitlines()[-1])
+    assert (line["tool"], line["action"], line["server"]) == ("mcp", "call", "fake")

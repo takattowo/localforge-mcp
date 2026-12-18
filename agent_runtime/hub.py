@@ -24,6 +24,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from . import __version__
+from .capabilities import IMAGE_KEY, IMAGE_MAX_BYTES, _shrink_image
 from .errors import RuntimeFault
 from .job import adopt as job_adopt
 from .job import track as job_track
@@ -1053,6 +1054,38 @@ class Hub:
             out["content"] = texts
         if resources:
             out["resources"] = resources
+        if images:
+            self._images(out, images, notes)
         if notes:
             out["note"] = " ".join(notes)
         return out
+
+    def _images(self, out, images, notes):
+        """Images under IMAGE_KEY, for the reply's own image blocks; ones over IMAGE_MAX_BYTES shrunk as
+        filesystem read shrinks them."""
+        if getattr(self.images, "dropped", False):
+            # batch or program: Server.call drops the key with a note, so nothing is decoded or shrunk.
+            out[IMAGE_KEY] = None
+            return
+        kept = []
+        for block in images:
+            data, mime = block.get("data"), block.get("mimeType")
+            if not isinstance(data, str) or not isinstance(mime, str):
+                continue
+            if len(data) * 3 // 4 > IMAGE_MAX_BYTES:
+                try:
+                    shrunk = _shrink_image(base64.b64decode(data))
+                except ValueError as e:
+                    shrunk = f"Its data is not base64 ({e})."
+                if isinstance(shrunk, str):
+                    notes.append(f"An image over the {IMAGE_MAX_BYTES}-byte limit was left out. {shrunk}")
+                    continue
+                raw, mime, resized = shrunk
+                data = base64.b64encode(raw).decode("ascii")
+                out.setdefault("resized", []).append(resized)
+                notes.append(f"An image over the {IMAGE_MAX_BYTES}-byte limit came back re-encoded and scaled "
+                              "down (first frame only).")
+            kept.append({"data": data, "mimeType": mime})
+        if kept:
+            out["images"] = len(kept)
+            out[IMAGE_KEY] = kept

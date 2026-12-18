@@ -219,7 +219,7 @@ IMAGE_SHRINK_TRIES = 6
 
 
 def _shrink_image(path, limit=IMAGE_MAX_BYTES):
-    """A copy of the image at path that fits in limit bytes, as (data, mime,
+    """A copy of the image at path (or in path, the image's bytes) that fits in limit bytes, as (data, mime,
     resized): the first frame, re-encoded (JPEG at quality 85, PNG when it
     has transparency) and scaled down until it fits. A str saying why not
     when Pillow (the images extra) is missing or can't do it."""
@@ -228,7 +228,7 @@ def _shrink_image(path, limit=IMAGE_MAX_BYTES):
     except ImportError:
         return "Installing the images extra (Pillow) lets LocalForge shrink such files."
     try:
-        with Image.open(path) as image:
+        with Image.open(io.BytesIO(path) if isinstance(path, bytes) else path) as image:
             # A phone photo's pixels may be stored sideways: the re-encode drops the EXIF tag that turns them.
             image = ImageOps.exif_transpose(image)
             if image.mode in ("I", "F") or image.mode.startswith("I;16"):
@@ -254,7 +254,8 @@ def _shrink_image(path, limit=IMAGE_MAX_BYTES):
             data = buffer.getvalue()
             if len(data) <= limit:
                 return data, "image/png" if alpha else "image/jpeg", {
-                    "original": {"width": width, "height": height, "bytes": os.path.getsize(path)},
+                    "original": {"width": width, "height": height,
+                                 "bytes": len(path) if isinstance(path, bytes) else os.path.getsize(path)},
                     "returned": {"width": frame.width, "height": frame.height, "bytes": len(data)}}
             frame = frame.resize((max(1, round(frame.width * 0.75)), max(1, round(frame.height * 0.75))),
                                  Image.LANCZOS)
