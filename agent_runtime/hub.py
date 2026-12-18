@@ -17,6 +17,9 @@ import subprocess
 import threading
 import time
 import types
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -256,6 +259,8 @@ class Connection:
         with self._lock:
             self._pending.pop(request_id, None)
         reply = slot.reply
+        if isinstance(reply.get("_failure"), Failure):
+            raise reply["_failure"]
         if "error" in reply:
             error = reply["error"] if isinstance(reply["error"], dict) else {}
             raise Failure("server_error", f"{error.get('message')} (JSON-RPC error {error.get('code')})")
@@ -321,6 +326,13 @@ class Connection:
             self.dead = why
         if self.on_exit:
             self.on_exit(why)
+
+    def _fail(self, request_id, failure):
+        with self._lock:
+            slot = self._pending.get(request_id)
+        if slot is not None:
+            slot.reply = {"_failure": failure}
+            slot.event.set()
 
     def notify(self, method, params=None):
         message = {"jsonrpc": "2.0", "method": method}
@@ -405,6 +417,124 @@ class Stdio(Connection):
         self.processes._terminate_tree(types.SimpleNamespace(proc=self.proc, job=self.job, pumps=[]), force=True)
         if self.job is not None:
             self.job.terminate()
+
+
+class _Expired(Exception):
+    """HTTP 404 for a request that carried a session id: the session ended."""
+
+
+class Http(Connection):
+    """Streamable HTTP: each message is a POST; a request's reply is JSON or an SSE stream.
+    shortcut: no GET stream, so a remote server's list_changed only shows after a restart; add it if one needs it."""
+
+    def __init__(self, name, live):
+        super().__init__(name)
+        self.url, self.headers = live["url"], live["headers"]
+        self.session_id = None
+        self._renew = threading.Lock()
+        # A system proxy must not swallow a server on this machine.
+        local = urllib.parse.urlsplit(self.url).hostname in ("127.0.0.1", "localhost", "::1")
+        self._opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if local else []))
+
+    def _headers(self):
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **self.headers}
+        if self.protocol:
+            headers["MCP-Protocol-Version"] = self.protocol
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        return headers
+
+    def _send(self, message):
+        if "method" in message and "id" in message:
+            threading.Thread(target=self._exchange, args=(message,), daemon=True).start()
+            return
+        # Notifications, and answers to the server's requests, go out at once, in order.
+        try:
+            self._post(message, 15)
+        except _Expired:
+            raise Failure("transport", f"{self.name} ended the session")
+
+    def _exchange(self, message):
+        try:
+            sent_with = self.session_id
+            try:
+                self._post(message, MAX_CALL_SECONDS + 10)
+            except _Expired:
+                if message["method"] == "initialize":
+                    raise Failure("transport", f"{self.name} answered initialize with HTTP 404")
+                # The server forgot the session (a restart, say): one new one, then the same request again.
+                with self._renew:
+                    if self.session_id == sent_with:
+                        self.session_id = None
+                        self.open(LIST_SECONDS)
+                self._post(message, MAX_CALL_SECONDS + 10)
+        except _Expired:
+            self._fail(message["id"], Failure("transport", f"{self.name} ended the session again"))
+        except Failure as e:
+            self._fail(message["id"], e)
+        except Exception as e:
+            self._fail(message["id"], Failure("transport", f"{self.name}: {type(e).__name__}: {e}"))
+
+    def _post(self, message, timeout):
+        body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request = urllib.request.Request(self.url, data=body, headers=self._headers(), method="POST")
+        try:
+            response = self._opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            detail = _line(e.read(300).decode("utf-8", "replace"), 200)
+            e.close()
+            if e.code == 404 and self.session_id:
+                raise _Expired()
+            if e.code in (401, 403):
+                raise Failure("auth", f"{self.name} answered HTTP {e.code}: the server needs a token: set "
+                                      "headers, for example Authorization: Bearer ${NAME}")
+            raise Failure("transport", f"{self.name} answered HTTP {e.code}" + (f": {detail}" if detail else ""))
+        except (urllib.error.URLError, OSError) as e:
+            raise Failure("transport", f"cannot reach {self.name} at {self.url}: {getattr(e, 'reason', e)}")
+        with response:
+            session = response.headers.get("Mcp-Session-Id")
+            if session:
+                self.session_id = session
+            if response.headers.get_content_type() == "text/event-stream":
+                self._events(response, message.get("id"))
+                return
+            data = response.read()
+        if data.strip():
+            try:
+                parsed = json.loads(data)
+            except ValueError:
+                raise Failure("transport", f"{self.name} sent a reply that is not JSON: {_line(data[:200])}")
+            for item in parsed if isinstance(parsed, list) else [parsed]:
+                self.route(item)
+
+    def _events(self, response, wanted):
+        """Read an SSE stream until the reply to request wanted; what comes before it is routed too."""
+        data = []
+        for raw in response:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line.startswith("data:"):
+                data.append(line[5:][1:] if line[5:].startswith(" ") else line[5:])
+            elif not line and data:
+                try:
+                    message = json.loads("\n".join(data))
+                except ValueError:
+                    message = None
+                data = []
+                self.route(message)
+                if isinstance(message, dict) and "method" not in message and message.get("id") == wanted:
+                    return
+
+    def close(self):
+        with self._lock:
+            self.dead = self.dead or "stopped"
+        if self.session_id:
+            headers = {**self.headers, "Mcp-Session-Id": self.session_id}
+            if self.protocol:
+                headers["MCP-Protocol-Version"] = self.protocol
+            try:
+                self._opener.open(urllib.request.Request(self.url, headers=headers, method="DELETE"), timeout=5).close()
+            except Exception:
+                pass  # a server may not support DELETE (405), or be gone
 
 
 class _Instance:

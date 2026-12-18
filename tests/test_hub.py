@@ -159,3 +159,130 @@ def test_mcp_is_listed_with_the_configured_servers_and_can_be_turned_off(tmp_pat
     assert "search" in tool["description"] and tool["description"].endswith("fake: A fake server.")
     off = make(tmp_path, mcp_hub=False)
     assert "mcp" not in [item["name"] for item in off.tools()]
+
+
+class FakeHttp:
+    """A Streamable HTTP MCP server on 127.0.0.1, in a thread."""
+
+    def __init__(self, token=None):
+        import http.server
+        import threading
+        self.token, self.seen, self.sessions, self.count = token, [], set(), 0
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, body=b"", kind="application/json", headers=()):
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                if body:
+                    self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_DELETE(self):
+                fake.seen.append(("DELETE", self.headers))
+                fake.sessions.discard(self.headers.get("Mcp-Session-Id"))
+                self._send(200)
+
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                # The headers object, which looks names up in any case (urllib sends Mcp-protocol-version).
+                fake.seen.append((message.get("method"), self.headers))
+                if fake.token and self.headers.get("Authorization") != f"Bearer {fake.token}":
+                    return self._send(401, b'{"error": "unauthorized"}')
+                method, request_id = message.get("method"), message.get("id")
+                if method == "initialize":
+                    fake.count += 1
+                    session = f"session-{fake.count}"
+                    fake.sessions.add(session)
+                    body = {"jsonrpc": "2.0", "id": request_id, "result": {
+                        "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fake-http", "version": "1"}, "instructions": "Say hello."}}
+                    return self._send(200, json.dumps(body).encode(), headers=[("Mcp-Session-Id", session)])
+                if self.headers.get("Mcp-Session-Id") not in fake.sessions:
+                    return self._send(404)
+                if request_id is None:
+                    return self._send(202)
+                if method == "tools/list":
+                    tools = [{"name": "hello", "description": "Greet someone.",
+                              "inputSchema": {"type": "object", "properties": {"who": {"type": "string"}}}},
+                             {"name": "stream", "description": "Answer over an SSE stream.",
+                              "inputSchema": {"type": "object", "properties": {}}}]
+                    body = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+                    return self._send(200, json.dumps(body).encode())
+                name = message["params"]["name"]
+                if name == "hello":
+                    who = message["params"]["arguments"].get("who")
+                    body = {"jsonrpc": "2.0", "id": request_id,
+                            "result": {"content": [{"type": "text", "text": f"hello {who}"}]}}
+                    return self._send(200, json.dumps(body).encode())
+                events = [{"jsonrpc": "2.0", "method": "notifications/progress",
+                           "params": {"progressToken": 1, "progress": 1}},
+                          {"jsonrpc": "2.0", "id": request_id,
+                           "result": {"content": [{"type": "text", "text": "streamed"}]}}]
+                body = "".join(f"event: message\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+                return self._send(200, body, kind="text/event-stream")
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/mcp"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def web():
+    servers = []
+
+    def start(token=None):
+        servers.append(FakeHttp(token))
+        return servers[-1]
+    yield start
+    for item in servers:
+        item.close()
+
+
+def test_http_servers_answer_in_json_and_sse_with_the_session_and_version_headers(tmp_path, web, monkeypatch):
+    fake_web = web(token="abc")
+    monkeypatch.setenv("HUB_TEST_TOKEN", "abc")
+    server = hub(tmp_path, {"web": {"url": fake_web.url, "headers": {"Authorization": "Bearer ${HUB_TEST_TOKEN}"}}})
+    assert entry(server, "web")["type"] == "http"
+    assert mcp(server, action="call", server="web", tool="hello", arguments={"who": "you"})["content"] == ["hello you"]
+    assert mcp(server, action="call", server="web", tool="stream")["content"] == ["streamed"]
+    found = mcp(server, action="search", query="greet")
+    assert found["hits"][0]["tool"] == "hello" and found["instructions"] == {"web": "Say hello."}
+    calls = [headers for method, headers in fake_web.seen if method == "tools/call"]
+    assert all(h["MCP-Protocol-Version"] == "2025-06-18" and h["Mcp-Session-Id"] == "session-1" for h in calls)
+    assert all("text/event-stream" in h["Accept"] for h in calls)
+    server.cleanup()
+    assert fake_web.seen[-1][0] == "DELETE" and fake_web.seen[-1][1]["Mcp-Session-Id"] == "session-1"
+
+
+def test_an_ended_http_session_is_started_again_once(tmp_path, web):
+    fake_web = web()
+    server = hub(tmp_path, {"web": {"url": fake_web.url}})
+    mcp(server, action="call", server="web", tool="hello", arguments={"who": "a"})
+    fake_web.sessions.clear()
+    assert mcp(server, action="call", server="web", tool="hello", arguments={"who": "b"})["content"] == ["hello b"]
+    assert fake_web.count == 2
+
+
+def test_an_http_server_without_its_token_says_how_to_set_one(tmp_path, web):
+    fake_web = web(token="abc")
+    server = hub(tmp_path, {"web": {"url": fake_web.url}})
+    failed = mcp(server, action="call", server="web", tool="hello")
+    assert failed["success"] is False and "Authorization: Bearer ${NAME}" in failed["error"]
+    assert "needs a token" in entry(server, "web")["last_error"]
+
+
+def test_http_servers_need_the_network(tmp_path, web):
+    server = hub(tmp_path, {"web": {"url": web().url}}, network="disabled")
+    with pytest.raises(RuntimeFault, match="network"):
+        mcp(server, action="call", server="web", tool="hello")
