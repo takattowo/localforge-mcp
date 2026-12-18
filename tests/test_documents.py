@@ -235,4 +235,106 @@ def test_zip_member_over_50mb_refused(tmp_path):
         extract(path)
     assert e.value.code == "unsupported" and "50 MB" in e.value.message
 
+
+# ---- pptx fixtures ----
+
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+RELS = "http://schemas.openxmlformats.org/package/2006/relationships"
+NS = f'xmlns:a="{A}" xmlns:p="{P}" xmlns:r="{R}"'
+
+
+def off(x, y):
+    return f'<a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="1" cy="1"/></a:xfrm>' if x is not None else ""
+
+
+def sp(*paras, x=None, y=None, ph=None):
+    nv = f'<p:nvPr><p:ph type="{ph}"/></p:nvPr>' if ph else "<p:nvPr/>"
+    ps = "".join(f"<a:p><a:r><a:t>{t}</a:t></a:r></a:p>" for t in paras)
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="1" name="s"/><p:cNvSpPr/>{nv}</p:nvSpPr>'
+            f"<p:spPr>{off(x, y)}</p:spPr><p:txBody><a:bodyPr/>{ps}</p:txBody></p:sp>")
+
+
+def grp(*children, x, y):
+    return (f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="2" name="g"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            f"<p:grpSpPr>{off(x, y)}</p:grpSpPr>{''.join(children)}</p:grpSp>")
+
+
+def tbl(*rows, x, y):
+    trs = "".join("<a:tr>" + "".join(f"<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>{c}</a:t></a:r></a:p></a:txBody></a:tc>"
+                                     for c in row) + "</a:tr>" for row in rows)
+    return (f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="t"/><p:cNvGraphicFramePr/><p:nvPr/>'
+            f'</p:nvGraphicFramePr><p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="1" cy="1"/></p:xfrm>'
+            f"<a:graphic><a:graphicData><a:tbl>{trs}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
+
+
+def make_pptx(tmp_path, slides, order=None, name="d.pptx"):
+    """slides: list of dicts with shapes (str), hidden (bool) and notes (str or None)."""
+    order = order or list(range(1, len(slides) + 1))
+    members = {"[Content_Types].xml": CONTENT_TYPES}
+    ids = "".join(f'<p:sldId id="{256 + k}" r:id="rId{k + 10}"/>' for k in order)
+    members["ppt/presentation.xml"] = f"<p:presentation {NS}><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+    rels = "".join(f'<Relationship Id="rId{k + 10}" Type="{R}/slide" Target="slides/slide{k}.xml"/>'
+                   for k in range(1, len(slides) + 1))
+    rels += f'<Relationship Id="rId1" Type="{R}/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
+    members["ppt/_rels/presentation.xml.rels"] = f'<Relationships xmlns="{RELS}">{rels}</Relationships>'
+    for k, s in enumerate(slides, 1):
+        show = ' show="0"' if s.get("hidden") else ""
+        members[f"ppt/slides/slide{k}.xml"] = (f"<p:sld {NS}{show}><p:cSld><p:spTree>{s.get('shapes', '')}</p:spTree></p:cSld></p:sld>")
+        srels = f'<Relationship Id="rId1" Type="{R}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        if s.get("notes"):
+            srels += f'<Relationship Id="rId2" Type="{R}/notesSlide" Target="../notesSlides/notesSlide{k}.xml"/>'
+            shapes = sp(ph="sldImg") + sp(s["notes"], ph="body") + sp("NUMBERPLACE", ph="sldNum")
+            members[f"ppt/notesSlides/notesSlide{k}.xml"] = (
+                f"<p:notes {NS}><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:notes>")
+        members[f"ppt/slides/_rels/slide{k}.xml.rels"] = f'<Relationships xmlns="{RELS}">{srels}</Relationships>'
+    return zipped(tmp_path / name, members)
+
+
+# ---- pptx ----
+
+def test_detect_pptx(tmp_path):
+    assert detect(make_pptx(tmp_path, [{"shapes": sp("hi")}], name="x.dat")) == "pptx"
+
+
+def test_pptx_slides_follow_presentation_order_not_file_order(tmp_path):
+    path = make_pptx(tmp_path, [{"shapes": sp("from file one")}, {"shapes": sp("from file two")}], order=[2, 1])
+    r = extract(path)
+    assert r["format"] == "pptx" and r["pages_total"] == 2
+    assert r["text"] == "--- slide 1 ---\nfrom file two\n\n--- slide 2 ---\nfrom file one"
+
+
+def test_pptx_title_first_then_top_to_bottom_left_to_right(tmp_path):
+    shapes = (sp("right", x=500, y=100) + sp("left", x=100, y=100) + sp("top", x=900, y=50)
+              + sp("Big title", x=0, y=9000, ph="title") + sp("two", "lines", x=0, y=200))
+    r = extract(make_pptx(tmp_path, [{"shapes": shapes}]))
+    assert r["text"] == "--- slide 1 ---\n# Big title\ntop\nleft\nright\ntwo\nlines"
+
+
+def test_pptx_groups_are_recursed_and_tables_are_pipe_rows(tmp_path):
+    shapes = (sp("after group", x=0, y=500)
+              + grp(sp("inner b", x=50, y=20), sp("inner a", x=10, y=20), x=0, y=100)
+              + tbl(["h1", "h2"], ["c1", "c2"], x=0, y=300))
+    r = extract(make_pptx(tmp_path, [{"shapes": shapes}]))
+    assert r["text"] == "--- slide 1 ---\ninner a\ninner b\n| h1 | h2 |\n| c1 | c2 |\nafter group"
+
+
+def test_pptx_notes_and_hidden_slide(tmp_path):
+    slides = [{"shapes": sp("shown"), "notes": "say this aloud"}, {"shapes": sp("secret"), "hidden": True}]
+    r = extract(make_pptx(tmp_path, slides))
+    assert r["text"] == "--- slide 1 ---\nshown\n\nNotes:\nsay this aloud\n\n--- slide 2 (hidden) ---\nsecret"
+    assert "NUMBERPLACE" not in r["text"]
+    assert extract(make_pptx(tmp_path, slides), pages="2")["pages"] == [2]
+
+
+def test_pptx_slide_past_the_end(tmp_path):
+    with pytest.raises(DocumentError) as e:
+        extract(make_pptx(tmp_path, [{"shapes": sp("a")}]), pages="2")
+    assert e.value.code == "invalid_arguments" and "slides" in e.value.message
+
+def test_pptx_slide_without_text_gets_a_note(tmp_path):
+    r = extract(make_pptx(tmp_path, [{"shapes": ""}, {"shapes": sp("words")}]))
+    assert r["notes"] == ["slide 1 has no text (pictures only?)"]
+
 # --- more tests below ---

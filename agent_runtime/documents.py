@@ -16,6 +16,7 @@ path). detect() sorts files by content; extract() returns one result dict:
 Errors raise DocumentError(code, message) with code unsupported,
 missing_extra, encrypted, invalid_arguments or corrupt.
 """
+import posixpath
 import re
 import zipfile
 import xml.etree.ElementTree as ET
@@ -269,9 +270,136 @@ def _open_zip(path):
         raise DocumentError("corrupt", f"Not a valid zip file: {e}") from None
 
 
+# ---- pptx ----
+
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _rels(zf, part):
+    """{relationship id: (type, target part)} for a part; targets are resolved to zip names."""
+    folder, base = posixpath.split(part)
+    name = f"{folder}/_rels/{base}.rels"
+    if name not in zf.namelist():
+        return {}
+    out = {}
+    for rel in _xml(zf, name):
+        target = rel.get("Target") or ""
+        if rel.get("TargetMode") == "External":
+            continue
+        full = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(folder, target))
+        out[rel.get("Id")] = ((rel.get("Type") or "").rsplit("/", 1)[-1], full)
+    return out
+
+
+def _xy(el):
+    """(y, x) of a shape from its a:off; (0, 0) when it has none (it inherits from the layout).
+    shortcut: layout positions are not resolved, so such a shape sorts first."""
+    for c in el:
+        if _local(c) in ("spPr", "grpSpPr", "xfrm"):
+            xfrm = c if _local(c) == "xfrm" else next((i for i in c if _local(i) == "xfrm"), None)
+            o = next((i for i in xfrm if _local(i) == "off"), None) if xfrm is not None else None
+            if o is not None:
+                try:
+                    return int(o.get("y")), int(o.get("x"))
+                except (TypeError, ValueError):
+                    return 0, 0
+    return 0, 0
+
+
+def _paragraph_lines(txbody):
+    lines = []
+    for p in txbody:
+        if _local(p) != "p":
+            continue
+        text = ""
+        for c in p:
+            t = _local(c)
+            if t == "r" or (t == "fld" and not (c.get("type") or "").startswith("slidenum")):
+                text += "".join(x.text or "" for x in c if _local(x) == "t")
+            elif t == "br":
+                text += "\n"
+        if text.strip():
+            lines.append(text.strip())
+    return lines
+
+
+def _tc_text(tc):
+    tb = next((c for c in tc if _local(c) == "txBody"), None)
+    return _cell(" ".join(_paragraph_lines(tb))) if tb is not None else ""
+
+
+def _placeholder(sp):
+    for el in sp.iter():
+        if _local(el) == "ph":
+            return el.get("type") or "body"
+    return None
+
+
+def _shape_items(tree):
+    """[(position, lines, is_title)] for the shapes under tree, groups flattened into one item."""
+    items = []
+    for el in tree:
+        tag = _local(el)
+        title = False
+        if tag == "sp":
+            body = next((c for c in el if _local(c) == "txBody"), None)
+            lines = _paragraph_lines(body) if body is not None else []
+            title = _placeholder(el) in ("title", "ctrTitle")
+        elif tag == "grpSp":
+            lines = [line for _, ls, _ in sorted(_shape_items(el), key=lambda i: i[0]) for line in ls]
+        elif tag == "graphicFrame":
+            lines = []
+            for t in el.iter():
+                if _local(t) == "tbl":
+                    for tr in t:
+                        if _local(tr) == "tr":
+                            cells = [_tc_text(tc) for tc in tr if _local(tc) == "tc"]
+                            lines.append("| " + " | ".join(cells) + " |")
+        else:
+            continue
+        if lines:
+            items.append((_xy(el), lines, title))
+    return items
+
+
+def _slide_text(zf, part):
+    root = _xml(zf, part)
+    tree = next((c for c in root.iter() if _local(c) == "spTree"), None)
+    items = _shape_items(tree) if tree is not None else []
+    lines = ["# " + " ".join(ls) for _, ls, title in items if title]
+    lines += [line for _, ls, title in sorted((i for i in items if not i[2]), key=lambda i: i[0]) for line in ls]
+    body = "\n".join(lines)
+    notes_part = next((t for kind, t in _rels(zf, part).values() if kind == "notesSlide"), None)
+    if notes_part and notes_part in zf.namelist():
+        notes_tree = next((c for c in _xml(zf, notes_part).iter() if _local(c) == "spTree"), [])
+        notes = [line for sp in notes_tree if _local(sp) == "sp" and _placeholder(sp) == "body"
+                 for tb in sp if _local(tb) == "txBody" for line in _paragraph_lines(tb)]
+        if notes:
+            body = (body + "\n\n" if body else "") + "Notes:\n" + "\n".join(notes)
+    return body, root.get("show") == "0"
+
+
+def _pptx(path, stack):
+    zf = stack.enter_context(_open_zip(path))
+    rels = _rels(zf, "ppt/presentation.xml")
+    ids = [i for i in _xml(zf, "ppt/presentation.xml").iter() if _local(i) == "sldId"]
+    slides = []
+    for i in ids:
+        rel = rels.get(i.get(f"{{{R_NS}}}id"))
+        if rel is None or rel[0] != "slide":
+            raise DocumentError("corrupt", "A slide in ppt/presentation.xml has no matching relationship")
+        slides.append(rel[1])
+
+    def get(n):
+        body, hidden = _slide_text(zf, slides[n - 1])
+        note = None if body else f"slide {n} has no text (pictures only?)"
+        return f"--- slide {n}{' (hidden)' if hidden else ''} ---", body, note
+    return len(slides), get
+
+
 # ---- assembling the result ----
 
-_FORMATS = {"docx": _docx}
+_FORMATS = {"docx": _docx, "pptx": _pptx}
 
 
 def extract(path, *, pages=None, max_chars=100_000, offset=0):
