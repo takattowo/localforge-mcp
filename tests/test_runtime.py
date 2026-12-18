@@ -1,6 +1,7 @@
 import base64
 import codecs
 import errno
+import io
 import json
 import os
 import re
@@ -4182,6 +4183,55 @@ def test_read_refuses_an_image_over_1_5_mb(tmp_path):
     with pytest.raises(RuntimeFault, match="big.png is a 1500001-byte image") as fault:
         server.cap.filesystem("read", "big.png")
     assert fault.value.code == "image_too_large"
+
+
+def _read_reply(server, path):
+    reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "filesystem", "arguments": {"action": "read", "path": path}}})["result"]
+    text, image = reply["content"]
+    return json.loads(text["text"]), image["mimeType"], base64.b64decode(image["data"])
+
+
+@pytest.mark.parametrize("mode, mime, magic", [("RGB", "image/jpeg", b"\xff\xd8"), ("RGBA", "image/png", b"\x89PNG")])
+def test_read_shrinks_an_image_over_1_5_mb(tmp_path, mode, mime, magic):
+    image_module = pytest.importorskip("PIL.Image")
+    server = make(tmp_path)
+    path = tmp_path / "big.png"
+    # Noise does not compress, so the PNG is 3-4 MB.
+    image_module.frombytes(mode, (1000, 1000), os.urandom(1000 * 1000 * len(mode))).save(path)
+    original = path.read_bytes()
+    assert len(original) > 1_500_000
+    meta, sent_mime, data = _read_reply(server, "big.png")
+    assert path.read_bytes() == original
+    assert (meta["path"], meta["size"], meta["mime_type"], sent_mime) == (str(path), len(original), mime, mime)
+    assert data.startswith(magic) and len(data) <= 1_500_000
+    with image_module.open(io.BytesIO(data)) as sent:
+        assert sent.mode == mode
+        returned = {"width": sent.width, "height": sent.height, "bytes": len(data)}
+    assert meta["resized"] == {"original": {"width": 1000, "height": 1000, "bytes": len(original)},
+                               "returned": returned}
+    assert "unchanged" in meta["note"]
+    # An image that big must lose size, not just be re-encoded.
+    if mode == "RGBA":
+        assert returned["width"] < 1000
+
+
+def test_read_of_a_big_image_pillow_cannot_decode_still_fails(tmp_path):
+    pytest.importorskip("PIL.Image")
+    server = make(tmp_path)
+    (tmp_path / "big.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1_500_001))
+    with pytest.raises(RuntimeFault, match="could not shrink it") as fault:
+        server.cap.filesystem("read", "big.png")
+    assert fault.value.code == "image_too_large"
+
+
+def test_read_of_a_big_image_without_pillow_names_the_extra(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "PIL", None)  # import PIL now raises ImportError
+    server = make(tmp_path)
+    (tmp_path / "big.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1_500_001))
+    with pytest.raises(RuntimeFault, match="images extra") as fault:
+        server.cap.filesystem("read", "big.png")
+    assert fault.value.code == "image_too_large" and "big.png is a 1500009-byte image" in fault.value.message
 
 
 def test_batch_and_program_reads_of_an_image_carry_no_image(tmp_path):

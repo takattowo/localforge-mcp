@@ -25,6 +25,7 @@ localforge-mcp = "agent_runtime.server:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+images = ["pillow>=10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

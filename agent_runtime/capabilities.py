@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -213,6 +214,40 @@ IMAGE_KEY = "_image"
 # shortcut: one fixed cap, from Quick's device relay, which carried a 1.64 MB image and dropped
 # a 1.95 MB one; make it a config key if a client without that relay needs bigger images.
 IMAGE_MAX_BYTES = 1_500_000
+# Encodes tried by _shrink_image: the image as is, then each 0.75 times the size of the last.
+IMAGE_SHRINK_TRIES = 6
+
+
+def _shrink_image(path, limit=IMAGE_MAX_BYTES):
+    """A copy of the image at path that fits in limit bytes, as (data, mime,
+    resized): the first frame, re-encoded (JPEG at quality 85, PNG when it
+    has transparency) and scaled down until it fits. A str saying why not
+    when Pillow (the images extra) is missing or can't do it."""
+    try:
+        from PIL import Image  # optional: the images extra
+    except ImportError:
+        return "Installing the images extra (Pillow) lets LocalForge shrink such files."
+    try:
+        with Image.open(path) as image:
+            alpha = image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info
+            frame = image.convert("RGBA" if alpha else "RGB")
+        width, height = frame.size
+        for _ in range(IMAGE_SHRINK_TRIES):
+            buffer = io.BytesIO()
+            if alpha:
+                frame.save(buffer, "PNG", optimize=True)
+            else:
+                frame.save(buffer, "JPEG", quality=85)
+            data = buffer.getvalue()
+            if len(data) <= limit:
+                return data, "image/png" if alpha else "image/jpeg", {
+                    "original": {"width": width, "height": height, "bytes": os.path.getsize(path)},
+                    "returned": {"width": frame.width, "height": frame.height, "bytes": len(data)}}
+            frame = frame.resize((max(1, round(frame.width * 0.75)), max(1, round(frame.height * 0.75))),
+                                 Image.LANCZOS)
+    except Exception as e:  # Pillow raises many kinds for a bad file
+        return f"LocalForge could not shrink it ({type(e).__name__}: {e})."
+    return f"LocalForge could not shrink it under the limit in {IMAGE_SHRINK_TRIES} tries."
 
 
 def _image_type(head: bytes):
@@ -1862,7 +1897,8 @@ class Capabilities:
 
     def _read_image(self, target):
         """A PNG, JPEG, GIF or WebP file as path, mime_type and size, with its
-        bytes under IMAGE_KEY; None for any other file."""
+        bytes under IMAGE_KEY; a shrunken copy, with resized and a note, for
+        one over IMAGE_MAX_BYTES; None for any other file."""
         with target.open("rb") as handle:
             head = handle.read(12)
             mime = _image_type(head)
@@ -1870,10 +1906,17 @@ class Capabilities:
                 return None
             data = head + handle.read(IMAGE_MAX_BYTES + 1 - len(head))
         if len(data) > IMAGE_MAX_BYTES:
-            raise RuntimeFault("image_too_large",
-                               f"{target} is a {target.stat().st_size}-byte image, over the {IMAGE_MAX_BYTES}-byte "
-                               "limit for images read returns. Copy it to a folder your client opens itself "
-                               "to look at it.")
+            shrunk = _shrink_image(target)
+            if isinstance(shrunk, str):
+                raise RuntimeFault("image_too_large",
+                                   f"{target} is a {target.stat().st_size}-byte image, over the {IMAGE_MAX_BYTES}-byte "
+                                   "limit for images read returns. Copy it to a folder your client opens itself "
+                                   f"to look at it. {shrunk}")
+            data, mime, resized = shrunk
+            return {"path": str(target), "mime_type": mime, "size": resized["original"]["bytes"], "resized": resized,
+                    "note": f"The file is over the {IMAGE_MAX_BYTES}-byte limit for images read returns, so this is "
+                            "a smaller re-encoded copy (first frame only); the file on disk is unchanged.",
+                    IMAGE_KEY: {"data": base64.b64encode(data).decode("ascii"), "mimeType": mime}}
         return {"path": str(target), "mime_type": mime, "size": len(data),
                 IMAGE_KEY: {"data": base64.b64encode(data).decode("ascii"), "mimeType": mime}}
 
