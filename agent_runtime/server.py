@@ -623,7 +623,10 @@ class Server:
         start = time.monotonic()
         fault = "ok"
         value = failure = None
+        dropped = getattr(self.cap.images, "dropped", False)
         try:
+            # Calls on this thread now (batch and program run theirs here) know their image would be dropped.
+            self.cap.images.dropped = not images
             value = self._dispatch(name, arguments)
             if not images and isinstance(value, dict) and IMAGE_KEY in value:
                 del value[IMAGE_KEY]
@@ -641,6 +644,7 @@ class Server:
             fault, failure = "internal_error", e
             raise
         finally:
+            self.cap.images.dropped = dropped
             elapsed = int((time.monotonic() - start) * 1000)
             if os.environ.get("LOCALFORGE_LOG") == "1":
                 print(f"localforge tool={name} ms={elapsed} {fault}", file=sys.stderr)

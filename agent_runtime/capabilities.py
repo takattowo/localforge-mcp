@@ -1007,6 +1007,8 @@ class Capabilities:
         self.cfg, self.paths, self.policy, self.processes = cfg, paths, policy, processes
         self._cwd_lock = threading.Lock()
         self._seen, self._seen_lock = {}, threading.Lock()
+        # images.dropped: set by Server.call while a batch or program call runs, whose result loses the image.
+        self.images = threading.local()
         self._cwd = paths.workspace
         # Striped path locks: a fixed-size table (bounded memory
         # over long sessions) where each path maps to one stripe
@@ -1290,10 +1292,10 @@ class Capabilities:
             result["note"] = f"{result['note']} {note}" if result.get("note") else note
         return result
 
-    def _remember(self, path):
-        """Record a file's stat as what LocalForge last read or wrote."""
+    def _remember(self, path, info=None):
+        """Record a file's stat (info, else taken now) as what LocalForge last read or wrote."""
         try:
-            info = os.stat(path)
+            info = info or os.stat(path)
         except OSError:
             return
         if not stat.S_ISREG(info.st_mode):
@@ -1316,7 +1318,6 @@ class Capabilities:
         if info is not None and (info.st_mtime_ns, info.st_size) != seen:
             result["changed_since_read"] = True
             self._noted(result, CHANGED_NOTE)
-        return result
 
     def _missing_hint(self, path, cwd=None):
         """"Did you mean" text for a missing path, or "".
@@ -1421,15 +1422,17 @@ class Capabilities:
             if not target.is_file():
                 raise RuntimeFault("not_file", f"Not a file: {target}")
             try:
+                # Taken first: a change made while the read runs (an image shrink takes seconds) is not seen.
+                seen = os.stat(target)
                 image = self._read_image(target)
             except OSError as e:
                 _fs_error("read", target, e)
             if image:
-                self._remember(target)
+                self._remember(target, seen)
                 return self._noted(image, note)
             if line_start is not None or line_end is not None:
                 result = self._read_lines(target, encoding, line_start, line_end)
-                self._remember(target)
+                self._remember(target, seen)
                 return self._noted(result, note)
             cap = min(int(max_bytes or self.cfg.max_file_read_bytes), self.cfg.max_file_read_bytes)
             offset = max(0, int(offset))
@@ -1452,7 +1455,7 @@ class Capabilities:
             content = data.decode(codec, "replace")
             if offset == 0:
                 content, _ = _split_bom(content)
-            self._remember(target)
+            self._remember(target, seen)
             return self._noted({"path": str(target), "content": content, "offset": offset,
                                 "bytes_returned": len(data), "size": target.stat().st_size,
                                 "truncated": truncated}, note)
@@ -1916,6 +1919,10 @@ class Capabilities:
             mime = _image_type(head)
             if mime is None:
                 return None
+            if getattr(self.images, "dropped", False):
+                # The caller drops the image (IMAGE_KEY None says so), so it is not read, shrunk or encoded.
+                return {"path": str(target), "mime_type": mime, "size": os.fstat(handle.fileno()).st_size,
+                        IMAGE_KEY: None}
             data = head + handle.read(IMAGE_MAX_BYTES + 1 - len(head))
         if len(data) > IMAGE_MAX_BYTES:
             shrunk = _shrink_image(target)

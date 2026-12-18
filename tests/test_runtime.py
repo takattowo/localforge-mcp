@@ -4315,6 +4315,56 @@ def test_batch_and_program_reads_of_an_image_carry_no_image(tmp_path):
         assert value["note"].startswith("Call filesystem read directly to see the image")
 
 
+def test_batch_and_program_reads_of_a_big_image_skip_the_shrink(tmp_path, monkeypatch):
+    import agent_runtime.capabilities as capabilities
+    shrunk = []
+    monkeypatch.setattr(capabilities, "_shrink_image", lambda path: shrunk.append(path))
+    server = make(tmp_path)
+    path = tmp_path / "big.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1_500_001))
+    read = {"tool": "filesystem", "arguments": {"action": "read", "path": str(path)}}
+    entry = server.call("batch", {"calls": [read]})["results"][0]["result"]
+    body = server.call("program", {"code": f"return lf.filesystem(action='read', path={str(path)!r})"})
+    for value in (entry, body["value"]):
+        assert value["mime_type"] == "image/png" and value["size"] == 1_500_009
+        assert value["note"].startswith("Call filesystem read directly to see the image")
+    assert shrunk == []
+
+
+def test_a_read_records_the_stat_from_before_it_read(tmp_path, monkeypatch):
+    import agent_runtime.capabilities as capabilities
+    server = make(tmp_path)
+    small = tmp_path / "a.png"
+    small.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(100))
+    server.cap.filesystem("read", "a.png")
+    assert "changed_since_read" not in server.cap.filesystem("write", "a.png", "x")
+    big = tmp_path / "big.png"
+    big.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1_500_001))
+
+    def shrink_while_it_changes(target):
+        big.write_bytes(b"changed during the read")
+        return b"\xff\xd8\xff", "image/jpeg", {"original": {"width": 1, "height": 1, "bytes": 1},
+                                             "returned": {"width": 1, "height": 1, "bytes": 3}}
+
+    monkeypatch.setattr(capabilities, "_shrink_image", shrink_while_it_changes)
+    server.cap.filesystem("read", "big.png")
+    assert server.cap.filesystem("write", "big.png", "y")["changed_since_read"] is True
+
+
+def test_batch_and_program_edits_note_a_file_changed_since_read(tmp_path):
+    server = make(tmp_path)
+    f = tmp_path / "f.txt"
+    f.write_text("a\n")
+    server.cap.filesystem("read", "f.txt", line_start=1)
+    f.write_text("b\n")
+    edit = {"tool": "filesystem", "arguments": {"action": "replace_text", "path": str(f), "old_text": "b", "new_text": "c"}}
+    assert server.call("batch", {"calls": [edit]})["results"][0]["result"]["changed_since_read"] is True
+    f.write_text("dd\n")
+    body = server.call("program", {"code": f"return lf.filesystem(action='replace_text', path={str(f)!r}, "
+                                           "old_text='dd', new_text='e')"})
+    assert body["value"]["changed_since_read"] is True and f.read_text() == "e\n"
+
+
 def test_wide_byte_reads_page_by_whole_code_units(tmp_path):
     server = make(tmp_path)
     text = "one\ntwo\n"
