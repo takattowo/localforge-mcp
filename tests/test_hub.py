@@ -360,10 +360,10 @@ def test_add_needs_a_mode_that_writes(tmp_path):
 
 def test_stop_frees_a_running_server_and_the_next_call_starts_it_again(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
-    first = mcp(server, action="call", server="fake", tool="whoami")["value"]
+    first = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
     assert mcp(server, action="stop", server="fake")["stopped"] == ["default"]
     assert entry(server, "fake")["state"] == "stopped"
-    assert mcp(server, action="call", server="fake", tool="whoami")["value"] != first
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] != first
 
 
 def test_a_changed_servers_file_is_read_again_and_stops_what_changed(tmp_path):
@@ -375,6 +375,41 @@ def test_a_changed_servers_file_is_read_again_and_stops_what_changed(tmp_path):
     assert [item["name"] for item in mcp(server, action="servers")["servers"]] == ["fake", "new"]
     assert entry(server, "fake")["state"] == "stopped"
     assert not server.hub.instances
+
+
+def test_a_servers_file_that_cannot_be_read_keeps_the_last_config(tmp_path, monkeypatch):
+    server = hub(tmp_path, {"fake": fake()})
+    pid = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
+    path = tmp_path / "localforge.mcp.json"
+    path.write_text(json.dumps({"mcpServers": {"fake": fake(), "new": fake()}}))
+    read_text = Path.read_text
+
+    def locked(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "The process cannot access the file because another process has locked it")
+        return read_text(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", locked)
+    # An editor or a virus scan holds it: the running server stays.
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
+    monkeypatch.setattr(Path, "read_text", read_text)
+    # The next call reads it again.
+    assert [item["name"] for item in mcp(server, action="servers")["servers"]] == ["fake", "new"]
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
+
+
+def test_a_half_saved_servers_file_is_reported_and_keeps_its_servers_running(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    pid = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
+    path = tmp_path / "localforge.mcp.json"
+    good = path.read_text()
+    path.write_text(good[:-5])
+    assert "can't be used" in mcp(server, action="servers")["error"]
+    assert entry(server, "fake")["state"] == "running"
+    with pytest.raises(RuntimeFault, match="can't be used"):
+        mcp(server, action="call", server="fake", tool="whoami")
+    # Fixed (with another size, so it is read again): the same server answers.
+    path.write_text(good + " ")
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
 
 
 def alive(pid):
@@ -401,27 +436,27 @@ def until(check, seconds=5):
 
 def test_an_idle_server_stops_and_starts_again_on_the_next_call(tmp_path):
     server = hub(tmp_path, {"fake": fake(idle_seconds=0.5)})
-    pid = int(mcp(server, action="call", server="fake", tool="whoami")["value"])
+    pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
     assert until(lambda: entry(server, "fake")["state"] == "stopped")
     assert until(lambda: not alive(pid))
-    assert int(mcp(server, action="call", server="fake", tool="whoami")["value"]) != pid
+    assert int(mcp(server, action="call", server="fake", tool="whoami")["content"][0]) != pid
 
 
 def test_a_crash_fails_the_call_shows_stderr_and_the_next_call_restarts(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
-    first = mcp(server, action="call", server="fake", tool="whoami")["value"]
+    first = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
     crashed = mcp(server, action="call", server="fake", tool="crash")
     assert crashed["success"] is False and crashed["error_type"] == "server_exited"
     assert "crashing now" in crashed["error"]
     assert entry(server, "fake")["state"] == "failed" and "crashing now" in entry(server, "fake")["last_error"]
-    assert mcp(server, action="call", server="fake", tool="whoami")["value"] != first
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] != first
 
 
 def test_per_session_servers_run_one_instance_per_session(tmp_path):
     server = hub(tmp_path, {"fake": fake(per_session=True)})
-    a = mcp(server, action="call", server="fake", tool="whoami", session="a")["value"]
-    b = mcp(server, action="call", server="fake", tool="whoami", session="b")["value"]
-    assert a != b and mcp(server, action="call", server="fake", tool="whoami", session="a")["value"] == a
+    a = mcp(server, action="call", server="fake", tool="whoami", session="a")["content"][0]
+    b = mcp(server, action="call", server="fake", tool="whoami", session="b")["content"][0]
+    assert a != b and mcp(server, action="call", server="fake", tool="whoami", session="a")["content"][0] == a
     assert entry(server, "fake")["sessions"] == ["a", "b"]
     assert mcp(server, action="stop", server="fake", session="a")["stopped"] == ["a"]
     assert entry(server, "fake")["sessions"] == ["b"]
@@ -429,7 +464,7 @@ def test_per_session_servers_run_one_instance_per_session(tmp_path):
 
 def test_cleanup_stops_every_server_it_started(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
-    pid = int(mcp(server, action="call", server="fake", tool="whoami")["value"])
+    pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
     server.cleanup()
     assert until(lambda: not alive(pid))
 

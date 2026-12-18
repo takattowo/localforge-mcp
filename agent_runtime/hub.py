@@ -599,24 +599,28 @@ class Hub:
         with self._lock:
             if stamp == self._stamp:
                 return
-            self._stamp = stamp
-            specs, problems, names, self.file_error = {}, {}, [], None
+            specs, problems, names, servers = {}, {}, [], {}
             if stamp is not None:
                 try:
                     data = json.loads(self.path.read_text(encoding="utf-8-sig"))
                     servers = data.get("mcpServers", data.get("servers", {})) if isinstance(data, dict) else None
                     if not isinstance(servers, dict):
                         raise ValueError('expected {"mcpServers": {"name": {...}}}')
-                except (OSError, ValueError) as e:
-                    self.file_error = f"the servers file {self.path} can't be used: {e}"
-                    servers = {}
-                for name, raw in servers.items():
-                    names.append(name)
-                    try:
-                        specs[name] = entry(name, raw)
-                    except Exception as e:  # one bad entry must not stop LocalForge from starting
-                        problems[name] = (e.message if isinstance(e, RuntimeFault) else
-                                          f"mcp server {name}: {type(e).__name__}: {e}")
+                except OSError:
+                    # Held by an editor or a virus scan, say: the last config and stamp stay, so the next call reads it.
+                    return
+                except (ValueError, RecursionError) as e:
+                    # Half saved, say: refused until fixed, but what runs keeps running.
+                    self._stamp, self.file_error = stamp, f"the servers file {self.path} can't be used: {e}"
+                    return
+            self._stamp, self.file_error = stamp, None
+            for name, raw in servers.items():
+                names.append(name)
+                try:
+                    specs[name] = entry(name, raw)
+                except Exception as e:  # one bad entry must not stop LocalForge from starting
+                    problems[name] = (e.message if isinstance(e, RuntimeFault) else
+                                      f"mcp server {name}: {type(e).__name__}: {e}")
             self.specs, self.problems, self.names = specs, problems, names
             stale = [inst for inst in self.instances.values()
                      if key_of(specs.get(inst.name)) != inst.key or not specs[inst.name]["enabled"]]
