@@ -626,6 +626,52 @@ def test_a_server_that_stops_reading_blocks_neither_the_call_nor_the_stop(tmp_pa
     assert time.monotonic() - started < 5
 
 
+def test_parallel_calls_share_one_start_and_run_side_by_side(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    server = hub(tmp_path, {"fake": fake()})
+
+    def call(tool, **arguments):
+        return mcp(server, action="call", server="fake", tool=tool, arguments=arguments)
+    with ThreadPoolExecutor(8) as pool:
+        assert len({reply["content"][0] for reply in pool.map(lambda _: call("whoami"), range(8))}) == 1
+        started = time.monotonic()
+        replies = list(pool.map(lambda _: call("slow", seconds=1), range(8)))
+    assert all(reply["content"] == ["done"] for reply in replies) and time.monotonic() - started < 5
+
+
+def test_search_skips_a_server_that_just_failed_to_start_but_call_retries(tmp_path, monkeypatch):
+    import agent_runtime.hub as hub_module
+    starts = tmp_path / "starts.txt"
+    code = f"open({str(starts)!r}, 'a').write('x'); import sys; sys.exit(1)"
+    server = hub(tmp_path, {"broken": {"command": sys.executable, "args": ["-c", code]}})
+    for _ in range(2):
+        assert mcp(server, action="search", query="x")["pending"][0]["state"] == "failed"
+    assert starts.read_text() == "x"
+    assert mcp(server, action="call", server="broken", tool="x")["error_type"] == "start_failed"
+    assert starts.read_text() == "xx"
+    # After RETRY_SECONDS (60), search tries again too.
+    monkeypatch.setattr(hub_module, "RETRY_SECONDS", 0)
+    mcp(server, action="search", query="x")
+    assert starts.read_text() == "xxx"
+
+
+def test_arguments_that_do_not_fit_the_schema_are_refused_before_the_call(tmp_path):
+    log = tmp_path / "fake.log"
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
+    with pytest.raises(RuntimeFault, match="Invalid argument value"):
+        mcp(server, action="call", server="fake", tool="add_numbers", arguments={"a": "two", "b": 3})
+    assert "tools/call" not in log.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe runs .cmd shims on Windows only")
+def test_a_cmd_shim_refuses_arguments_cmd_exe_would_read_as_commands(tmp_path):
+    shim = tmp_path / "tool.cmd"
+    shim.write_text("@echo off\r\n")
+    server = hub(tmp_path, {"shim": {"command": str(shim), "args": ["a & calc"]}})
+    with pytest.raises(RuntimeFault, match="cmd.exe"):
+        mcp(server, action="call", server="shim", tool="x")
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})
