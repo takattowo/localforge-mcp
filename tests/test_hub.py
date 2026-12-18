@@ -119,7 +119,8 @@ def test_arguments_sent_as_text_are_fixed_to_the_tool_schema(tmp_path):
 def test_server_requests_get_answers(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     asked = mcp(server, action="call", server="fake", tool="ask_client")["value"]
-    assert asked["ping"] == {} and asked["roots"] == {"roots": []} and asked["sampling"]["code"] == -32601
+    # LocalForge declares no roots capability, so roots/list is a method it does not have.
+    assert asked["ping"] == {} and asked["roots"]["code"] == -32601 and asked["sampling"]["code"] == -32601
 
 
 def test_list_changed_refreshes_the_tool_list(tmp_path):

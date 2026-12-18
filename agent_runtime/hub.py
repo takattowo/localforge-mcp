@@ -320,8 +320,6 @@ class Connection:
         # LocalForge declares no client capabilities: no roots, sampling or elicitation.
         if message["method"] == "ping":
             reply = {"result": {}}
-        elif message["method"] == "roots/list":
-            reply = {"result": {"roots": []}}
         else:
             reply = {"error": {"code": -32601, "message": f"Method not found: {message['method']}"}}
         try:
