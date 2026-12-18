@@ -899,7 +899,8 @@ class Hub:
                 row.update(state="failed", last_error=self.problems[name])
                 rows.append(row)
                 continue
-            insts = [inst for (owner, _), inst in self.instances.items() if owner == name]
+            with self._lock:
+                insts = [inst for (owner, _), inst in self.instances.items() if owner == name]
             states = [inst.state for inst in insts]
             state = next((s for s in ("running", "starting", "failed") if s in states), "stopped")
             row.update(type=spec["type"], description=spec["description"], enabled=spec["enabled"],

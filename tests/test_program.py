@@ -116,7 +116,8 @@ except TypeError as e:
 return names, [r["index"] for r in both["results"] if "result" in r], len(found["results"]), positional
 """)
     names, ran, found, positional = body["value"]
-    assert names == ["batch", "execute", "filesystem", "git", "multi_search", "process", "search", "todo", "workspace"]
+    assert names == ["batch", "execute", "filesystem", "git", "mcp", "multi_search", "process", "search", "todo",
+                     "workspace"]
     assert ran == [0, 1] and found == 1
     assert "keyword arguments" in positional
     assert body["completed"] == {"batch": 1, "multi_search": 1}
