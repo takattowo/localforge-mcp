@@ -93,7 +93,11 @@ def entry(name, raw):
     unknown = sorted(set(raw) - FIELDS)
     if unknown:
         raise _bad(name, f"unknown field(s) {', '.join(unknown)}; known: {', '.join(sorted(FIELDS))}")
-    kind = raw.get("type") or ("http" if "url" in raw and "command" not in raw else "stdio")
+    kind = raw.get("type")
+    if kind is None:
+        kind = "http" if "url" in raw and "command" not in raw else "stdio"
+    if not isinstance(kind, str):
+        raise _bad(name, "type must be stdio or http, as a string")
     kind = {"streamable-http": "http", "streamableHttp": "http"}.get(kind, kind)
     if kind == "sse":
         raise _bad(name, "the old SSE transport (type sse) is not supported; use the server's Streamable HTTP "
@@ -610,8 +614,9 @@ class Hub:
                     names.append(name)
                     try:
                         specs[name] = entry(name, raw)
-                    except RuntimeFault as e:
-                        problems[name] = e.message
+                    except Exception as e:  # one bad entry must not stop LocalForge from starting
+                        problems[name] = (e.message if isinstance(e, RuntimeFault) else
+                                          f"mcp server {name}: {type(e).__name__}: {e}")
             self.specs, self.problems, self.names = specs, problems, names
             stale = [inst for inst in self.instances.values()
                      if key_of(specs.get(inst.name)) != inst.key or not specs[inst.name]["enabled"]]

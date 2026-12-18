@@ -164,6 +164,15 @@ def test_bad_entries_are_refused_with_a_clear_message(tmp_path, monkeypatch):
         mcp(server, action="call", server="unset", tool="echo")
 
 
+@pytest.mark.parametrize("kind", [["stdio"], {"a": 1}])
+def test_a_malformed_type_is_reported_and_does_not_stop_startup(tmp_path, kind):
+    server = hub(tmp_path, {"bad": {"type": kind, "command": "x"}, "fake": fake()})
+    assert "type must be stdio or http" in entry(server, "bad")["last_error"]
+    assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "hi"})["content"] == ["hi"]
+    with pytest.raises(RuntimeFault, match="type must be stdio or http"):
+        mcp(server, action="add", name="worse", server={"type": kind, "command": "x"})
+
+
 def test_mcp_is_listed_with_the_configured_servers_and_can_be_turned_off(tmp_path):
     server = hub(tmp_path, {"fake": fake(description="A fake server.")})
     tool = next(item for item in server.tools() if item["name"] == "mcp")
