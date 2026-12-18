@@ -62,19 +62,19 @@ def test_search_starts_the_server_lists_every_page_and_ranks_by_name_first(tmp_p
     assert found["hits"][0]["server"] == "fake" and found["hits"][0]["tool"] == "screenshot"
     assert "inputSchema" in found["hits"][0]
     assert found["instructions"] == {"fake": "Fake server: use echo to test."}
-    assert entry(server, "fake")["state"] == "running" and entry(server, "fake")["tools"] == 10
+    assert entry(server, "fake")["state"] == "running" and entry(server, "fake")["tools"] == 13
     # A word in the name beats the same word in a description; an exact name comes first.
     assert mcp(server, action="search", query="add numbers")["hits"][0]["tool"] == "add_numbers"
     assert mcp(server, action="search", query="echo")["hits"][0]["tool"] == "echo"
     assert mcp(server, action="search", query="nothing-like-this")["hits"] == []
-    # An empty query lists the server's tools, across all three pages.
-    assert len(mcp(server, action="search", query="", server="fake", limit=50)["hits"]) == 10
+    # An empty query lists the server's tools, across every page.
+    assert len(mcp(server, action="search", query="", server="fake", limit=50)["hits"]) == 13
 
 
 def test_schemas_come_inline_only_for_ten_hits_or_fewer(tmp_path):
     server = hub(tmp_path, {"one": fake(), "two": fake()})
     hits = mcp(server, action="search", query="", limit=50)["hits"]
-    assert len(hits) == 20 and not any("inputSchema" in hit for hit in hits)
+    assert len(hits) == 26 and not any("inputSchema" in hit for hit in hits)
     assert all(len(hit["description"]) <= 300 for hit in hits)
     hits = mcp(server, action="search", query="", server="one")["hits"]
     assert len(hits) == 10 and all("inputSchema" in hit for hit in hits)
@@ -541,6 +541,21 @@ def test_a_start_that_fails_after_the_process_began_ends_it(tmp_path, monkeypatc
     assert until(lambda: not alive(pids[0]))
 
 
+def test_a_malformed_message_does_not_stop_the_reader(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    assert mcp(server, action="call", server="fake", tool="bad_id", timeout_seconds=5)["content"] == ["fine"]
+    assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "x"})["content"] == ["x"]
+
+
+def test_a_server_that_exits_while_its_child_holds_stdout_fails_the_call(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    mcp(server, action="call", server="fake", tool="whoami")
+    started = time.monotonic()
+    gone = mcp(server, action="call", server="fake", tool="orphan", timeout_seconds=20)
+    assert gone["error_type"] == "server_exited" and time.monotonic() - started < 10
+    assert entry(server, "fake")["state"] == "failed"
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})
@@ -620,7 +635,7 @@ def test_tool_lists_are_cached_on_disk_so_search_needs_no_start(tmp_path):
     first.cleanup()
     second = hub(tmp_path, {"fake": fake()})
     assert mcp(second, action="search", query="echo")["hits"][0]["tool"] == "echo"
-    assert entry(second, "fake")["state"] == "stopped" and entry(second, "fake")["tools"] == 10
+    assert entry(second, "fake")["state"] == "stopped" and entry(second, "fake")["tools"] == 13
 
 
 def test_the_call_log_names_the_server(tmp_path):

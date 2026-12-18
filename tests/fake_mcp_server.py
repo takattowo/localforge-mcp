@@ -8,6 +8,7 @@ FAKE_LINGER keeps it running for 30 s after its stdin ends.
 import base64
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -56,6 +57,10 @@ TOOLS = [
      "inputSchema": schema()},
     {"name": "grow", "description": "Add a tool named late and send tools/list_changed.", "inputSchema": schema()},
     {"name": "mixed", "description": "Return a resource link, an embedded resource and audio.", "inputSchema": schema()},
+    {"name": "bad_id", "description": "Send a message with an id of [1] first, then answer.", "inputSchema": schema()},
+    {"name": "orphan", "description": "Start a child that keeps stdout open, then exit without answering.",
+     "inputSchema": schema()},
+    {"name": "deaf", "description": "Stop reading stdin for seconds.", "inputSchema": schema(seconds={"type": "number"})},
 ]
 
 
@@ -101,6 +106,14 @@ def call(name, args):
                             {"type": "resource", "resource": {"uri": "mem://a", "text": "hi"}},
                             {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}],
                 "structuredContent": {"n": 1}}
+    if name == "bad_id":
+        send({"jsonrpc": "2.0", "id": [1], "result": {}})
+        return text("fine")
+    if name == "orphan":
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], stdout=sys.stdout)
+        os._exit(0)
+    if name == "deaf":
+        return text("deaf")
     return None
 
 
@@ -147,6 +160,9 @@ def main():
         log(message["method"] + (" " + json.dumps(message.get("params"), sort_keys=True)
                                   if message["method"] == "notifications/cancelled" else ""))
         threading.Thread(target=handle, args=(message,), daemon=True).start()
+        params = message.get("params") or {}
+        if message["method"] == "tools/call" and params.get("name") == "deaf":
+            time.sleep(float((params.get("arguments") or {}).get("seconds", 8)))
     if os.environ.get("FAKE_LINGER"):
         time.sleep(30)
 

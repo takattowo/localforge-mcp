@@ -253,6 +253,7 @@ class Connection:
         try:
             self._send(message)
             while not slot.event.wait(max(0.0, min(0.1, deadline - time.monotonic()))):
+                self._check()
                 if self.dead:
                     raise Failure("server_exited", self.dead)
                 if cancel is not None and cancel.is_set():
@@ -303,8 +304,17 @@ class Connection:
                 break
         return tools
 
+    def _check(self):
+        """Called while a request waits (Stdio: a server that exited without closing stdout)."""
+
     def route(self, message):
         """One message from the server: a reply to us, a request to answer, or a notification."""
+        try:
+            self._route(message)
+        except Exception:
+            pass  # a malformed one (an id of [1], say) is dropped: it must not stop the reader
+
+    def _route(self, message):
         if not isinstance(message, dict):
             return
         method = message.get("method")
@@ -360,6 +370,7 @@ class Stdio(Connection):
         self.noise = deque(maxlen=5)  # stdout lines that weren't JSON, for a failed start's error
         self._write_lock = threading.Lock()
         self.processes, self.job = processes, None
+        self._exited_at = None
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, **ProcessManager._creation())
         try:
@@ -382,19 +393,30 @@ class Stdio(Connection):
                     continue
                 try:
                     message = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     self.noise.append(_line(line.decode("utf-8", "replace"), 200))
                     continue
                 self.route(message)
         except (OSError, ValueError):
             pass
-        try:
-            code = self.proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            code = None
-        # Its last stderr lines say why it exited.
-        self._drainer.join(1)
-        self._die(f"the server exited (exit code {code})" + self.tail())
+        finally:
+            try:
+                code = self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = None
+            # Its last stderr lines say why it exited.
+            self._drainer.join(1)
+            self._die(f"the server exited (exit code {code})" + self.tail())
+
+    def _check(self):
+        # The server exited, but something it started (a browser, say) still holds stdout, so the reader sees
+        # no end: 2 s after the exit, the connection counts as gone.
+        if self.proc.poll() is None:
+            return
+        if self._exited_at is None:
+            self._exited_at = time.monotonic()
+        elif time.monotonic() - self._exited_at > 2:
+            self._die(f"the server exited (exit code {self.proc.returncode})" + self.tail())
 
     def _drain(self):
         try:
