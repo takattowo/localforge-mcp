@@ -133,8 +133,8 @@ class Config:
         if not isinstance(cfg.call_log_errors, bool):
             raise ValueError("call_log_errors must be true or false")
         interval = cfg.progress_interval_seconds
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval < 0:
-            raise ValueError("progress_interval_seconds must be 0 (off) or a positive number of seconds")
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not 0 <= interval <= 86400:
+            raise ValueError("progress_interval_seconds must be 0 (off) or a number of seconds, at most 86400")
         if not isinstance(cfg.edit_checks, dict) or not all(
                 isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
                 for argv in cfg.edit_checks.values()):

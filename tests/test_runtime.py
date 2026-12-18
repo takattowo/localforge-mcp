@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 import pytest
@@ -2526,6 +2527,55 @@ def test_progress_interval_must_not_be_negative(tmp_path):
     config.write_text(json.dumps({"workspace_root": str(tmp_path), "progress_interval_seconds": -1}))
     with pytest.raises(ValueError, match="progress_interval_seconds"):
         Config.load(str(config))
+
+
+@pytest.mark.parametrize("value", ["true", "NaN", "Infinity", "-Infinity", "1e400", "100000"])
+def test_progress_interval_must_be_a_sane_number(tmp_path, value):
+    config = tmp_path / "localforge.json"
+    config.write_text('{"workspace_root": %s, "progress_interval_seconds": %s}' % (json.dumps(str(tmp_path)), value))
+    with pytest.raises(ValueError, match="progress_interval_seconds"):
+        Config.load(str(config))
+
+
+@pytest.mark.parametrize("token, logged", [("t", True), (7, True), (1.5, True), (True, None),
+                                           (float("nan"), None), (float("inf"), None), (None, None)])
+def test_only_a_string_or_a_finite_number_is_a_progress_token(tmp_path, token, logged):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "todo", "arguments": {"action": "get"}, "_meta": {"progressToken": token}}})
+    assert json.loads(log.read_text(encoding="utf-8"))["progress"] if logged else "progress" not in log.read_text()
+
+
+def test_stdio_sends_progress_for_a_float_token_but_not_a_bool_one(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.5)
+    calls = [_sleep_call(1, 1.5, token=1.5), _sleep_call(2, 1.5, token=True)]
+    _, lines = _stdio_run(server, monkeypatch, calls)
+    progress = _progress(lines)
+    assert progress and all(p["progressToken"] == 1.5 and type(p["progressToken"]) is float for _, p in progress)
+
+
+def test_the_progress_timer_starts_again_after_a_failed_write(capsys):
+    from agent_runtime.server import _Progress
+    sent, failures = [], [1]
+
+    def write(message):
+        if failures:
+            failures.pop()
+            raise RuntimeError("boom")
+        sent.append(message)
+
+    progress, cancel = _Progress(write, 0.05), threading.Event()
+    key = progress.start("a", cancel)
+    progress._thread.join(10)
+    assert progress._thread is None and capsys.readouterr().err.count("boom") == 1
+    progress.stop(key)
+    key = progress.start("b", cancel)
+    deadline = time.monotonic() + 10
+    while not sent and time.monotonic() < deadline:
+        time.sleep(0.01)
+    progress.stop(key)
+    assert [m["params"]["progressToken"] for m in sent[:1]] == ["b"]
 
 
 def test_process_write_times_out_on_full_stdin(tmp_path, monkeypatch):

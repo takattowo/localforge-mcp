@@ -5,6 +5,7 @@ import copy
 import difflib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -120,10 +121,12 @@ def _guarded_write(emit, timeout):
     return ok
 
 def _progress_token(params):
-    """The progressToken (a string or an integer) in a tools/call request's params._meta, else None."""
+    """The progressToken (a string or a finite number) in a tools/call request's params._meta, else None."""
     meta = params.get("_meta") if isinstance(params, dict) else None
     token = meta.get("progressToken") if isinstance(meta, dict) else None
-    return token if isinstance(token, (str, int)) and not isinstance(token, bool) else None
+    if isinstance(token, float) and not math.isfinite(token):
+        return None
+    return token if isinstance(token, (str, int, float)) and not isinstance(token, bool) else None
 
 class _Progress:
     """notifications/progress every interval seconds, from one timer thread, for the stdio calls in
@@ -150,6 +153,17 @@ class _Progress:
             self._calls.pop(key, None)
 
     def _run(self):
+        try:
+            self._loop()
+        except Exception as e:
+            print(f"localforge: progress timer stopped: {e!r}", file=sys.stderr)
+        finally:
+            # A dead timer must not stay registered, or no later call would start a new one.
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+
+    def _loop(self):
         while True:
             with self._lock:
                 if not self._calls:
