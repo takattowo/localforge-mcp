@@ -2522,6 +2522,19 @@ def test_call_log_says_when_a_request_asked_for_progress(tmp_path):
     assert list(entries[1]) == ["at", "tool", "progress", "result", "ms", "chars"]
 
 
+def test_stdio_sends_progress_to_a_call_that_still_waits_for_a_worker(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.4, max_concurrency=1)
+    # The one worker is busy with call 1, so call 2 queues behind it.
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 2.5), _sleep_call(2, 0, token="q")])
+    progress = _progress(lines)
+    first_reply = next(at for at, m in lines if m.get("id") == 1)
+    # Some arrive while call 1 still holds the worker; the later ones come as call 2 runs.
+    assert all(p["progressToken"] == "q" for _, p in progress) and any(at < first_reply for at, _ in progress)
+    values = [p["progress"] for _, p in progress]
+    assert all(a < b for a, b in zip(values, values[1:]))
+    assert lines[-1][1]["id"] == 2
+
+
 def test_progress_interval_must_not_be_negative(tmp_path):
     config = tmp_path / "localforge.json"
     config.write_text(json.dumps({"workspace_root": str(tmp_path), "progress_interval_seconds": -1}))

@@ -1193,13 +1193,12 @@ class Server:
         pending_lock = threading.Lock()
         pending = 0
 
-        def _handle(raw, token=None, request_id=None):
+        def _handle(raw, key=None):
             nonlocal pending
-            # Only a request that sent a token gets progress (MCP forbids it otherwise), and none after its reply.
-            key = progress.start(token, self._cancel_event(request_id)) if progress and token is not None else None
             try:
                 response = self.respond(raw)
             finally:
+                # Before the reply is written, so no notification can follow it.
                 if key is not None:
                     progress.stop(key)
             if response is not None:
@@ -1244,14 +1243,20 @@ class Server:
                                       f"Server overloaded: more than {MAX_PENDING_REQUESTS} "
                                       "requests pending. Slow down or raise max_concurrency."}})
                 return
-            token = None
+            key = None
             if method == "tools/call" and not is_notification and request.get("jsonrpc") == "2.0":
                 # Known from now on, so a cancel that comes before the call starts still stops it.
-                self._cancel_event(request_id)
+                cancel = self._cancel_event(request_id)
                 token = _progress_token(request.get("params"))
+                # Only a request that sent a token gets progress (MCP forbids it otherwise). It starts now,
+                # so a call waiting for a free worker gets it too, and it ends before the reply.
+                if progress and token is not None:
+                    key = progress.start(token, cancel)
             try:
-                self.pool.submit(_handle, raw, token, request_id)
+                self.pool.submit(_handle, raw, key)
             except RuntimeError:
+                if key is not None:
+                    progress.stop(key)
                 with pending_lock:
                     pending -= 1
 
