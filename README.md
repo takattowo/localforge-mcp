@@ -125,13 +125,15 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `project_instruction_files` | `["AGENTS.md", "CLAUDE.md"]` | Instruction file names. |
 | `max_project_instruction_bytes` | `8000` | Total budget for them. |
 | `log_to_client` | `false` | MCP log notification per tool call (`LOCALFORGE_LOG=1` writes it to stderr). |
-| `call_log` | off | File that gets one JSON line per tool call: `at` (UTC), `client` (the name from `initialize`), `tool`, `action` (only for a tool called with a string `action`: filesystem, git, process, workspace, todo), `git_command` (only for `git` with action `run`: the first argument, e.g. `commit`, if it doesn't start with `-`), `progress` (`true`, only when the `tools/call` request carried a `progressToken`; not on the calls inside a `batch` or `program`), `result` (`ok`, `failed` for a result with `success: false` or a `program` with `ok: false`, or the error code), `ms` and `chars` (result size). Never any other argument (no paths, commands or contents); `action` and `git_command` are logged only as plain identifiers (letters, digits, `_`, `-`, at most 32 characters), else as `other`. A relative path is next to the config; environment variables expand: `${NAME}` and `%NAME%` must be set (an unset one is a config error), a bare `$NAME` expands if set and otherwise stays as written, as do `$$`, `%%` and a lone `$` or `%` (`\\nas\d$`). A `batch` or `program` logs each call inside it, then itself. A file that can't be written turns the log off until restart, with one stderr line; calls are never failed for it. Servers sharing one file (two clients' LocalForge) can rarely lose or break a line written at the same instant, so readers should skip lines that don't parse. |
+| `call_log` | off | File that gets one JSON line per tool call: `at` (UTC), `client` (the name from `initialize`), `tool`, `action` (only for a tool called with a string `action`: filesystem, git, process, workspace, todo, mcp), `server` (only for `mcp`: the server name, or `other` when it isn't a short identifier), `git_command` (only for `git` with action `run`: the first argument, e.g. `commit`, if it doesn't start with `-`), `progress` (`true`, only when the `tools/call` request carried a `progressToken`; not on the calls inside a `batch` or `program`), `result` (`ok`, `failed` for a result with `success: false` or a `program` with `ok: false`, or the error code), `ms` and `chars` (result size). Never any other argument (no paths, commands or contents); `action`, `server` and `git_command` are logged only as plain identifiers (letters, digits, `_`, `-`, at most 32 characters), else as `other`. A relative path is next to the config; environment variables expand: `${NAME}` and `%NAME%` must be set (an unset one is a config error), a bare `$NAME` expands if set and otherwise stays as written, as do `$$`, `%%` and a lone `$` or `%` (`\\nas\d$`). A `batch` or `program` logs each call inside it, then itself. A file that can't be written turns the log off until restart, with one stderr line; calls are never failed for it. Servers sharing one file (two clients' LocalForge) can rarely lose or break a line written at the same instant, so readers should skip lines that don't parse. |
 | `call_log_errors` | `false` | With `call_log`, a call that doesn't end `ok` also gets `error`: the first 200 characters of what went wrong, on one line. A refused call logs its message, a failed command its `error_type`, exit code and stderr (else stdout), a failed `program` its error's `kind: message`, an unexpected server error its exception. Unlike the rest of the line it can hold paths, command output and secrets, so it is off by default. |
 | `progress_interval_seconds` | `10` | On stdio, a `tools/call` request whose `params._meta` carries a `progressToken` gets a `notifications/progress` every this many seconds while it runs, from the moment the request is read (so also while it waits for a free worker): `progress` is the seconds elapsed (always increasing), `message` reads `running 20 s`. The token is a string or a finite number. They stop before the reply is written, when the call fails, or once it is cancelled; a request without a token gets none, as MCP requires, and so do the calls inside a `batch` or `program`. `0` sends none; the most allowed is 86400. HTTP mode never sends them: its replies are plain JSON with no stream. |
 | `structured_content` | `false` | Add `structuredContent` to tool results. |
 | `advanced_features` | `false` | See [Advanced features](#advanced-features). |
 | `require_absolute_paths` | `true` | Every call names its location: `filesystem` and `search` (and each `multi_search` entry) an absolute `path`/`destination` or an absolute `cwd`; `git`, `execute` and `process start` an absolute `cwd`. Otherwise `relative_path`, since the runtime cwd is shared by every chat and task of the client. Search hits are then absolute. `false` lets calls use the runtime cwd. |
 | `http_token` | `""` | Secret path for `--http`: MCP is served at `/mcp/<http_token>` only. 16 or more letters, digits, `-` or `_`; required with `--http`. See [Remote access](#remote-access-http). |
+| `mcp_hub` | `true` | `false` turns the `mcp` tool off (not listed). See [MCP hub](#mcp-hub). |
+| `mcp_servers_file` | `localforge.mcp.json` | The hub's servers file; a relative path is relative to this config's folder. |
 
 `edit_checks` example (keep checks as argv arrays: wrapping one in `cmd /c` or `powershell -Command` lets a crafted file name inject shell syntax):
 
@@ -209,6 +211,67 @@ Actions `start` (`command`, optional `process_id`, `cwd`, `env`, `shell`), `read
 
 Persistent task list: `get`, `add` (`title`), `update` (`id`, `title`, `status`: `pending`, `in_progress`, `completed`), `delete`, `clear`. Stored in `state_file`, so it survives restarts.
 
+## MCP hub
+
+The `mcp` tool lets an agent use the tools of other MCP servers without adding each one to Quick. Quick fixes a connector's tool list when it registers, shows the agent only tool names, descriptions and input schemas (never server instructions or prompts), caps a connection at 100 tools and ends a call at 300 s. Behind the one fixed `mcp` tool, servers are added, searched and called at run time, their instructions reach the agent in search results, and `program` can chain their tools with file work (`lf.mcp(...)`). It is listed in every mode; `"mcp_hub": false` turns it off.
+
+Servers live in their own file, `mcp_servers_file` (default `localforge.mcp.json` next to `localforge.json`, git-ignored here; see [`localforge.mcp.example.json`](localforge.mcp.example.json)). The shape is the usual `mcpServers` one; VS Code's top-level `servers` works too:
+
+```json
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--browser", "msedge", "--headless", "--isolated",
+               "--output-dir", "${TEMP}\\playwright-mcp"],
+      "description": "Browser automation (Edge, headless).",
+      "per_session": true
+    },
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "headers": {"Authorization": "Bearer ${CONTEXT7_API_KEY}"},
+      "description": "Up-to-date library docs."
+    }
+  }
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `command`, `args`, `env`, `cwd` | | A stdio server: the program (found as `execute` finds one, plus `.cmd`/`.bat` shims such as `npx` on Windows), its arguments, variables added to LocalForge's environment (minus `deny_environment` names), and its folder (default `workspace_root`). |
+| `url`, `headers` | | A Streamable HTTP server and the headers each request carries (a token, say). No OAuth. |
+| `type` | from `command`/`url` | `stdio` or `http` (`streamable-http` and `streamableHttp` too). The old `sse` transport is refused. |
+| `description` | `""` | One line, shown in `servers`, `search` and the `mcp` tool description. |
+| `enabled` | `true` | `false` keeps the entry but refuses its use. |
+| `per_session` | `false` | One instance per `session` argument (for a browser per chat), each with its own idle timer. |
+| `timeout_seconds` | `120` | Default per `call` (max 280; Quick ends a call at 300 s). |
+| `startup_timeout_seconds` | `60` | Time for `initialize` (a first `npx` run downloads the package). |
+| `idle_seconds` | `600` | Stop after this long without calls; `0` never stops. |
+
+`${NAME}` in `args`, `env`, `cwd`, `url` and `headers` comes from LocalForge's environment when the server starts; an unset name is an error that names it. The file is read again when it changes, and a server whose entry changed or went is stopped.
+
+Actions (every one names a server by its config name; an unknown name lists the known ones):
+
+- `servers`: each server's type, description, `enabled`, `per_session`, `state` (`stopped`, `starting`, `running`, `failed`), `pid`, `sessions`, `last_error` (with the end of its stderr), tool count, `listed_at` and `instructions` (about 500 characters).
+- `search` (`query`, optional `server`, `limit` default 10, max 50): tools ranked by the query's words (in the tool name 3, the server name 2, description, title or annotations 1; an exact tool name first; an empty query lists every tool). Each hit has `server`, `tool`, `title` and the description cut to 300 characters, plus `inputSchema` when 10 or fewer come back; `instructions` holds each hit server's instructions once (about 2000 characters). A server with no known tool list is started to list it, all in parallel for up to 20 s; those still starting, or failed, come back under `pending`.
+- `describe` (`server`, `tool`): the whole definition: `description`, `inputSchema`, `outputSchema`, `annotations`, `title`.
+- `call` (`server`, `tool`, `arguments`, optional `timeout_seconds`, `session`): `success` (false for a result with `isError`, or a failed call, with `error_type`: `timeout`, `cancelled`, `server_exited`, `start_failed`, `server_error`, `transport` or `auth`, and `error`), `content` (text blocks as strings), or `value` instead when it is one block of JSON, `structuredContent`, `resources` (resource links and embedded resources, as JSON) and images. `arguments` may come as a JSON string, and values are fixed to the tool's `inputSchema` as for LocalForge's own tools (`"2"` for an integer, `"true"` for a boolean, a JSON string for an array or object).
+- `add` (`name`, `server`: the entry object, or a JSON string of one): checked (an unset `${NAME}` too), then written to the servers file, replacing one of that name; the reply shows the entry with `env` and `headers` values masked except `${NAME}` references. `remove` (`name`) deletes it and stops it. Both need a mode that writes.
+- `stop` (`server`, optional `session`): stop a running server, to free a browser, say.
+
+Lifecycle: a server starts on first use and its tool list is cached in memory and in `.localforge-mcp-cache.json` beside the state file (keyed by a hash of the entry), so later `search` calls need no start. It stops after `idle_seconds`, on `stop`, and when LocalForge exits, its process tree with it (the same job and `taskkill /T` stop as `process`). One that exits is marked `failed` with the end of its stderr; the call it was running fails (it is not retried) and the next use starts it again. Parallel calls to one server share it. A call's timeout (its own, else the server's, at most 280 s) covers a slow start too; at the timeout, or when LocalForge's own call is cancelled, the request is cancelled downstream (`notifications/cancelled`). Long calls get LocalForge's progress notifications like any other. stdio servers' own requests are answered: `ping`, `roots/list` (no roots), anything else -32601. A `tools/list_changed` notification refreshes the cache. On HTTP, a 404 for the session starts a new one once; a 401 or 403 says to set a token header; `stop` sends `DELETE` for the session.
+
+Images: a direct `call` returns each image block as MCP image content after the text (`images` counts them); one over 1.5 MB is shrunk as `filesystem` `read` shrinks one (needs the `images` extra), or left out with a note. `batch` and `program` results leave images out, undecoded, with a note. Audio is left out with a note.
+
+Windows notes:
+
+- `npx` resolves to `npx.cmd`, which runs through `cmd.exe`, so its arguments may not hold `& | < > ^ %` or quotes (refused); for those, point `command` at `node.exe` and the package's script.
+- Use `npx -y`: stdin is the MCP channel, so an install prompt would hang the start.
+- Playwright writes screenshots, snapshots and console logs to `.playwright-mcp` in its `cwd` (default `workspace_root`) unless it gets `--output-dir`; `--headless` keeps the browser hidden and `--isolated` keeps each instance's profile in memory, which `per_session` needs.
+- Tip: list the hub's servers (with a few words each) in the Quick connector's Description, so the agent knows to reach for `mcp` search.
+
+Permissions: starting a stdio server needs a mode that runs commands, as `execute` does (with the same network classification of the command); an http server needs `network` other than `disabled`. Hub servers run with your permissions, outside LocalForge's path policy: see [`SECURITY.md`](SECURITY.md).
+
 ## Advanced features
 
 `batch`, `multi_search`, `program` and `filesystem` `multi_edit` need `"advanced_features": true` in `localforge.json` (default false). Off, they are not listed, and a call to them fails like any unknown tool, action or argument.
@@ -257,6 +320,7 @@ Any tool result over `max_result_bytes` is saved whole as JSON in `spill_dir` an
 - `AGENTS.md`/`CLAUDE.md` from a repository steer the agent; set `project_instruction_files` to `[]` (or `load_project_instructions` to `false`) for untrusted code.
 - There is no approval tool: approving calls is the MCP host's job.
 - `program` (with `advanced_features`) runs agent-written Python inside the server, with your permissions: only its `lf.*` calls go through LocalForge's checks. `open()`, `os`, `shutil`, `subprocess`, sockets and `ctypes` skip roots, `denied_paths`, `mode` and `network`, so give `program` the host approval rule you give `execute`, or leave `advanced_features` off.
+- `mcp` hub servers run with your permissions and outside the path policy, and `mcp` `add` lets the agent register a command, as `execute` lets it run one; set `mcp_hub` to `false` where that is too much.
 
 ## Limitations
 

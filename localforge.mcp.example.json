@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--browser", "msedge", "--headless", "--isolated",
+               "--output-dir", "${TEMP}\\playwright-mcp"],
+      "description": "Browser automation in a headless Edge: navigate, click, type, snapshot, screenshot.",
+      "per_session": true,
+      "startup_timeout_seconds": 120
+    },
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "description": "Up-to-date library and API docs: resolve-library-id, then query-docs."
+    }
+  }
+}
