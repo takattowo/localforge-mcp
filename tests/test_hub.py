@@ -430,6 +430,8 @@ def test_batch_and_program_leave_images_out_with_a_note(tmp_path):
 def test_a_timeout_cancels_the_request_downstream(tmp_path):
     log = tmp_path / "fake.log"
     server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
+    # Started first: the timeout also covers a start, and this test is about a request in flight.
+    mcp(server, action="call", server="fake", tool="whoami")
     started = time.monotonic()
     slow = mcp(server, action="call", server="fake", tool="slow", arguments={"seconds": 5}, timeout_seconds=0.5)
     assert slow["success"] is False and slow["error_type"] == "timeout" and time.monotonic() - started < 4
