@@ -2651,6 +2651,37 @@ def test_the_progress_timer_starts_again_after_a_failed_write(capsys):
     assert [m["params"]["progressToken"] for m in sent[:1]] == ["b"]
 
 
+def test_a_progress_timer_that_cannot_start_leaves_nothing_behind(monkeypatch):
+    import types
+    import agent_runtime.server as server_module
+    from agent_runtime.server import _Progress
+    sent = []
+    progress = _Progress(sent.append, 0.05)
+
+    class NoThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(server_module, "threading", types.SimpleNamespace(Thread=NoThread))
+    assert progress.start("a", threading.Event()) is None
+    monkeypatch.undo()
+    key = progress.start("b", threading.Event())
+    deadline = time.monotonic() + 10
+    while not sent and time.monotonic() < deadline:
+        time.sleep(0.01)
+    progress.stop(key)
+    assert sent and {m["params"]["progressToken"] for m in sent} == {"b"}
+
+
+def test_a_call_the_pool_refuses_gets_no_progress(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.05)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+    monkeypatch.setattr(server.pool, "submit", refuse)
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 0, token="r")], wait_after=0.5)
+    assert _progress(lines) == []
+
+
 def test_an_abnormal_exit_stops_progress_for_the_calls_it_dropped(tmp_path, monkeypatch):
     server = make(tmp_path, progress_interval_seconds=0.2, max_concurrency=1)
     lines = []

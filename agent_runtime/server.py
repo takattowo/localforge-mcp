@@ -146,12 +146,19 @@ class _Progress:
         self._thread = None
 
     def start(self, token, cancel):
+        """A key for stop(), or None when no timer thread could start (the call then gets no progress)."""
         key = object()
         with self._lock:
             self._calls[key] = _Watched(token, cancel)
             if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="localforge-progress", daemon=True)
-                self._thread.start()
+                thread = threading.Thread(target=self._run, name="localforge-progress", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError as e:  # no thread to spare
+                    del self._calls[key]
+                    print(f"localforge: progress timer did not start: {e!r}", file=sys.stderr)
+                    return None
+                self._thread = thread
         return key
 
     def stop(self, key):
