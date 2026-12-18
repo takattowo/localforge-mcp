@@ -397,9 +397,41 @@ def _pptx(path, stack):
     return len(slides), get
 
 
+# ---- pdf ----
+
+def _pdf(path, stack):
+    try:
+        import pypdf
+        from pypdf import errors
+    except ImportError:
+        raise DocumentError("missing_extra", "install the pdf extra (pypdf) to read PDF text") from None
+    # A file handle, so pypdf reads pages on demand and not the whole file.
+    handle = stack.enter_context(open(path, "rb"))
+    try:
+        reader = pypdf.PdfReader(handle)
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise DocumentError("encrypted", "The PDF is password protected")
+        total = len(reader.pages)
+    except DocumentError:
+        raise
+    except errors.DependencyError as e:
+        raise DocumentError("missing_extra", f"This PDF's encryption needs another package: {e}") from None
+    except Exception as e:
+        raise DocumentError("corrupt", f"Cannot read the PDF: {e}") from None
+
+    def get(n):
+        marker = f"--- page {n} ---"
+        try:
+            text = (reader.pages[n - 1].extract_text() or "").strip()
+        except Exception as e:
+            return marker, "", f"page {n} could not be read: {e}"
+        return marker, text, None if text else f"page {n} has no text layer (scanned image?)"
+    return total, get
+
+
 # ---- assembling the result ----
 
-_FORMATS = {"docx": _docx, "pptx": _pptx}
+_FORMATS = {"docx": _docx, "pptx": _pptx, "pdf": _pdf}
 
 
 def extract(path, *, pages=None, max_chars=100_000, offset=0):

@@ -337,4 +337,130 @@ def test_pptx_slide_without_text_gets_a_note(tmp_path):
     r = extract(make_pptx(tmp_path, [{"shapes": ""}, {"shapes": sp("words")}]))
     assert r["notes"] == ["slide 1 has no text (pictures only?)"]
 
+
+# ---- pdf ----
+
+def make_pdf(path, texts):
+    """A minimal PDF, one page per string; an empty string is a page with no text."""
+    n = len(texts)
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(n))
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {n} >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for i, t in enumerate(texts):
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {5 + 2 * i} 0 R "
+                    "/Resources << /Font << /F1 3 0 R >> >> >>")
+        stream = f"BT /F1 12 Tf 72 700 Td ({t}) Tj ET" if t else ""
+        objs.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+    out, offsets = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n".encode()
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += "".join(f"{o:010d} 00000 n \n" for o in offsets).encode()
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    path.write_bytes(out)
+    return str(path)
+
+
+@pytest.fixture
+def pypdf_mod():
+    return pytest.importorskip("pypdf")
+
+
+def pdf_of(tmp_path, count):
+    return make_pdf(tmp_path / "n.pdf", [f"Text of page {i}" for i in range(1, count + 1)])
+
+
+def test_pdf_page_range_and_next_page(tmp_path, pypdf_mod):
+    path = pdf_of(tmp_path, 25)
+    r = extract(path)
+    assert r["format"] == "pdf" and r["pages_total"] == 25
+    assert r["pages"] == list(range(1, 21)) and r["next_page"] == 21 and r["truncated"] is False
+    assert r["text"].startswith("--- page 1 ---\nText of page 1\n\n--- page 2 ---")
+    r = extract(path, pages="3")
+    assert r["text"] == "--- page 3 ---\nText of page 3" and "next_page" not in r
+    assert extract(path, pages="2,4-5")["pages"] == [2, 4, 5]
+    r = extract(path, pages="21-25")
+    assert r["pages"] == [21, 22, 23, 24, 25] and "next_page" not in r
+
+
+def test_pdf_reads_only_the_requested_pages(tmp_path, pypdf_mod, monkeypatch):
+    path = pdf_of(tmp_path, 25)
+    calls = []
+    real = pypdf_mod.PageObject.extract_text
+    monkeypatch.setattr(pypdf_mod.PageObject, "extract_text", lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+    extract(path, pages="7")
+    assert len(calls) == 1
+
+
+def test_pdf_page_past_the_end(tmp_path, pypdf_mod):
+    with pytest.raises(DocumentError) as e:
+        extract(pdf_of(tmp_path, 3), pages="4")
+    assert e.value.code == "invalid_arguments"
+
+
+def test_pdf_page_without_text_layer_gets_a_note(tmp_path, pypdf_mod):
+    path = make_pdf(tmp_path / "s.pdf", ["first", "", "third"])
+    r = extract(path)
+    assert r["notes"] == ["page 2 has no text layer (scanned image?)"]
+    assert r["text"] == "--- page 1 ---\nfirst\n\n--- page 2 ---\n\n\n--- page 3 ---\nthird"
+    assert extract(path, pages="1,3")["notes"] == []  # only pages returned are reported
+
+
+def test_pdf_max_chars_cut_gives_next_page(tmp_path, pypdf_mod):
+    path = make_pdf(tmp_path / "w.pdf", [f"Text of page {i} " + "x" * 30 for i in range(1, 11)])
+    r = extract(path, max_chars=130)  # each page block is 60 characters
+    assert len(r["text"]) <= 130 and r["truncated"] is True
+    assert r["pages"] == [1, 2] and r["next_page"] == 3
+    again = extract(path, pages="3-4", max_chars=130)
+    assert again["pages"] == [3, 4]
+
+
+def test_pdf_unreadable_page_becomes_a_note(tmp_path, pypdf_mod, monkeypatch):
+    def boom(self, *a, **k):
+        raise ValueError("bad stream")
+    monkeypatch.setattr(pypdf_mod.PageObject, "extract_text", boom)
+    r = extract(pdf_of(tmp_path, 2))
+    assert r["notes"] == ["page 1 could not be read: bad stream", "page 2 could not be read: bad stream"]
+
+
+def test_pdf_without_pypdf_is_missing_extra(tmp_path, monkeypatch):
+    path = make_pdf(tmp_path / "a.pdf", ["x"])
+    monkeypatch.setitem(sys.modules, "pypdf", None)  # makes `import pypdf` fail
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "missing_extra" and "pypdf" in e.value.message
+
+
+def encrypted_copy(src, dest, user_password):
+    from pypdf import PdfReader, PdfWriter
+    w = PdfWriter()
+    for page in PdfReader(src).pages:
+        w.add_page(page)
+    w.encrypt(user_password, owner_password="owner-secret")
+    with open(dest, "wb") as f:
+        w.write(f)
+    return str(dest)
+
+
+def test_pdf_encrypted_needs_password(tmp_path, pypdf_mod):
+    src = pdf_of(tmp_path, 2)
+    with pytest.raises(DocumentError) as e:
+        extract(encrypted_copy(src, tmp_path / "e.pdf", "pw"))
+    assert e.value.code == "encrypted"
+
+
+def test_pdf_encrypted_with_empty_user_password_opens(tmp_path, pypdf_mod):
+    src = pdf_of(tmp_path, 2)
+    assert "Text of page 2" in extract(encrypted_copy(src, tmp_path / "e.pdf", ""))["text"]
+
+
+def test_pdf_garbage_is_corrupt(tmp_path, pypdf_mod):
+    p = tmp_path / "bad.pdf"
+    p.write_bytes(b"%PDF-1.4\nthis is not a pdf at all\n")
+    with pytest.raises(DocumentError) as e:
+        extract(str(p))
+    assert e.value.code == "corrupt"
+
 # --- more tests below ---
