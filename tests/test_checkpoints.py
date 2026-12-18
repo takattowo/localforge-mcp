@@ -2,6 +2,7 @@
 import hashlib
 import os
 import shutil
+import threading
 
 import pytest
 from agent_runtime.checkpoints import CheckpointError, CheckpointStore
@@ -240,3 +241,123 @@ def test_keys_ignore_case_on_windows(store, work):
     assert [e["id"] for e in store.list(path=lower)] == [entry["id"]]
     store.undo(str(f).upper())
     assert f.read_bytes() == b"v0"
+
+
+class Clock:
+    def __init__(self, now=1_800_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+DAY = 86400
+
+
+def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    old, shared, new = work / "old.txt", work / "shared.txt", work / "new.txt"
+    old.write_bytes(b"old only")
+    shared.write_bytes(b"both")
+    new.write_bytes(b"new only")
+    store.save(old, group=store.begin(), action="write")
+    store.save(shared, group=store.begin(), action="write")
+    clock.now += 8 * DAY
+    keep_shared = store.save(shared, group=store.begin(), action="write")
+    keep_new = store.save(new, group=store.begin(), action="write")
+    assert store.prune() == {"entries_removed": 2, "blobs_removed": 1, "entries": 2, "bytes": 12}
+    assert [e["id"] for e in store.list()] == [keep_new["id"], keep_shared["id"]]
+    assert blob_files(store) == sorted([sha(b"both"), sha(b"new only")])
+    # The rewritten index holds just the kept entries, settled state and undo marks included.
+    store.settle(keep_new["id"])
+    store.undo(new)
+    clock.now += DAY
+    store.prune()
+    again = CheckpointStore(tmp_path / "ck", clock=clock)
+    assert [e["undone"] for e in again.list(path=new) if e["action"] != "restore"] == [True]
+    assert again.list(path=shared)[0]["id"] == keep_shared["id"]
+
+
+def test_prune_drops_the_oldest_entries_past_the_size_limit(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    saved = []
+    for name in ("a", "b", "c"):
+        (work / name).write_bytes(name.encode() * 6)
+        saved.append(store.save(work / name, group=store.begin(), action="write"))
+        clock.now += 1
+    assert store.prune()["entries_removed"] == 2
+    assert [e["id"] for e in store.list()] == [saved[2]["id"]]
+    assert blob_files(store) == [sha(b"cccccc")]
+
+
+def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    (work / "a").write_bytes(b"a")
+    store.save(work / "a", group=store.begin(), action="write")
+    clock.now += 8 * DAY
+    assert CheckpointStore(tmp_path / "ck", clock=clock).list() == []
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1, clock=clock)
+    for i in range(199):
+        (work / "a").write_bytes(b"x%d" % i)
+        store.save(work / "a", group=store.begin(), action="write")
+    assert len(store.list(limit=500)) == 199
+    newest = store.save(work / "a", group=store.begin(), action="write")
+    # Every blob is over the 1-byte limit; the prune runs before the 200th entry is added.
+    assert [e["id"] for e in store.list(limit=500)] == [newest["id"]]
+
+
+def test_the_index_survives_a_restart_and_skips_a_corrupt_line(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    with open(store.root / "index.jsonl", "ab") as handle:
+        handle.write(b'not json\n{"entry": {"id": "x"}}\n{"entry": {"id": "cut off')
+    again = CheckpointStore(tmp_path / "ck")
+    assert again.stats()["bad_lines"] == 3
+    assert [e["id"] for e in again.list()] == [entry["id"]]
+    assert again.list()[0]["after_sha256"] == sha(b"v1")
+    # A save after the partial line starts on a line of its own.
+    later = again.save(f, group=again.begin(), action="write")
+    third = CheckpointStore(tmp_path / "ck")
+    assert [e["id"] for e in third.list()] == [later["id"], entry["id"]]
+    third.restore(entry_id=entry["id"])
+    assert f.read_bytes() == b"v0"
+
+
+def test_parallel_saves_from_8_threads_are_all_kept(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck")
+    shared = work / "shared.txt"
+    shared.write_bytes(b"shared")
+    errors, ids = [], []
+
+    def worker(n):
+        try:
+            own = work / f"own{n}.txt"
+            for i in range(25):
+                own.write_bytes(b"%d-%d" % (n, i))
+                group = store.begin()
+                for path in (own, shared):
+                    entry = store.save(path, group=group, action="write")
+                    assert "id" in entry, entry
+                    store.settle(entry["id"])
+                    ids.append(entry["id"])
+                store.list(limit=5)
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(set(ids)) == 400 and sorted(ids) == sorted(e["id"] for e in store.list(limit=1000))
+    again = CheckpointStore(tmp_path / "ck")
+    assert again.stats()["bad_lines"] == 0 and again.stats()["entries"] == 400
+    assert again.stats()["blobs"] == 8 * 25 + 1
+    assert not list((store.root / "blobs").glob(".tmp-*"))
+

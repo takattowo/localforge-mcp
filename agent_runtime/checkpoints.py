@@ -21,6 +21,8 @@ from pathlib import Path
 ACTIONS = frozenset({"write", "replace_text", "multi_edit", "apply_patch", "delete", "move_source",
                      "move_destination", "copy_destination", "restore"})
 CHUNK = 1 << 20
+# Saves between automatic prunes.
+PRUNE_EVERY = 200
 # Fields an index entry record must have.
 _REQUIRED = ("id", "group", "time", "path", "key", "action", "existed")
 
@@ -118,7 +120,13 @@ class CheckpointStore:
         self._blobs = self.root / "blobs"
         self._blobs.mkdir(parents=True, exist_ok=True)
         self._needs_newline = False
+        self._saves = 0
+        self._rewrite_due = False
         self._load()
+        try:
+            self.prune()
+        except OSError:
+            pass  # the next prune tries again
 
     def _load(self):
         """Read the index once. Unreadable lines are skipped and counted in stats()["bad_lines"]."""
@@ -128,6 +136,7 @@ class CheckpointStore:
             return
         # A crash mid-append leaves a partial last line: the next record must not join it.
         self._needs_newline = bool(raw) and not raw.endswith(b"\n")
+        self._rewrite_due = self._needs_newline
         for line in raw.decode("utf-8", "replace").splitlines():
             if not line.strip():
                 continue
@@ -151,6 +160,7 @@ class CheckpointStore:
                     raise ValueError("unknown record")
             except (ValueError, TypeError, KeyError, AttributeError):
                 self._bad_lines += 1
+                self._rewrite_due = True
 
     # ids -------------------------------------------------------------
 
@@ -212,6 +222,14 @@ class CheckpointStore:
                         size += len(chunk)
                 sha256, mode = digest.hexdigest(), stat.S_IMODE(info.st_mode)
             with self._lock:
+                self._saves += 1
+                if self._saves >= PRUNE_EVERY:
+                    # Before this save's blob is placed, so it is never taken for an orphan.
+                    self._saves = 0
+                    try:
+                        self.prune()
+                    except OSError:
+                        pass  # the next prune tries again; the save still counts
                 if temp is not None:
                     blob = self._blob(sha256)
                     if blob.exists():
@@ -382,3 +400,54 @@ class CheckpointStore:
             entry["after_sha256"], entry["settled"] = after, True
             self._append({"settle": entry_id, "after_sha256": after})
             return self._public(entry)
+
+    # pruning ---------------------------------------------------------
+
+    def prune(self):
+        """Drop entries past max_age_seconds, then the oldest while the blobs they
+        reference total over max_bytes, then delete blobs nothing references."""
+        with self._lock:
+            cutoff = self.clock() - self.max_age_seconds
+            kept = [e for e in self._entries.values() if e["_ts"] >= cutoff]
+            refs, sizes = {}, {}
+            for e in kept:
+                if e["existed"]:
+                    refs[e["sha256"]] = refs.get(e["sha256"], 0) + 1
+                    sizes[e["sha256"]] = e["size"] or 0
+            total = sum(sizes.values())
+            drop = 0
+            while total > self.max_bytes and drop < len(kept):
+                e = kept[drop]
+                drop += 1
+                if e["existed"]:
+                    refs[e["sha256"]] -= 1
+                    if not refs[e["sha256"]]:
+                        total -= sizes.pop(e["sha256"])
+            kept = kept[drop:]
+            removed = len(self._entries) - len(kept)
+            if removed or self._rewrite_due:
+                self._rewrite(kept)
+                self._entries = {e["id"]: e for e in kept}
+            blobs_removed = 0
+            for blob in self._blobs.glob("*/*"):
+                if blob.name not in sizes:
+                    try:
+                        os.unlink(blob)
+                        blobs_removed += 1
+                    except OSError:
+                        pass  # in use or gone: the next prune tries again
+            return {"entries_removed": removed, "blobs_removed": blobs_removed, "entries": len(kept), "bytes": total}
+
+    def _rewrite(self, entries):
+        """Replace the index with one entry record per kept entry, its state folded in."""
+        fd, temp = tempfile.mkstemp(prefix=".index-", dir=self.root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+                for e in entries:
+                    record = {k: v for k, v in e.items() if not k.startswith("_")}
+                    out.write(json.dumps({"entry": record}, separators=(",", ":")) + "\n")
+            os.replace(temp, self._index)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        self._needs_newline = self._rewrite_due = False
