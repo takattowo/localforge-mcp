@@ -35,9 +35,8 @@ TOOL_ALIASES = {"bash": "execute", "shell": "execute", "sh": "execute", "powersh
                 "pwsh": "execute", "cmd": "execute", "grep": "search", "rg": "search", "ripgrep": "search"}
 STDOUT_WRITE_TIMEOUT_SECONDS = 30
 MAX_PENDING_REQUESTS = 128
-# A read's image goes only in a tools/call reply's own content; batch and program results are JSON.
-NESTED_IMAGE_NOTE = "Call filesystem read directly to see the image: batch and program results carry no images."
-NESTED_MCP_IMAGE_NOTE = "Call mcp call directly to see the image(s): batch and program results carry no images."
+# An image goes only in a tools/call reply's own content; batch and program results are JSON.
+NESTED_IMAGE_NOTE = "Call {tool} directly to see the image(s): batch and program results carry no images."
 # Sent in the initialize result; MCP clients may show it to the model.
 INSTRUCTIONS = (
     "LocalForge rules: "
@@ -734,7 +733,8 @@ class Server:
             value = self._dispatch(name, arguments)
             if not images and isinstance(value, dict) and IMAGE_KEY in value:
                 del value[IMAGE_KEY]
-                self.cap._noted(value, NESTED_MCP_IMAGE_NOTE if name == "mcp" else NESTED_IMAGE_NOTE)
+                # filesystem read or mcp call: no alias renames action.
+                self.cap._noted(value, NESTED_IMAGE_NOTE.format(tool=f"{name} {arguments.get('action')}"))
             return value
         except RuntimeFault as e:
             fault, failure = e.code, e
