@@ -4216,6 +4216,36 @@ def test_read_shrinks_an_image_over_1_5_mb(tmp_path, mode, mime, magic):
         assert returned["width"] < 1000
 
 
+def test_read_shrink_turns_a_photo_upright_by_its_exif_orientation(tmp_path):
+    image_module = pytest.importorskip("PIL.Image")
+    server = make(tmp_path)
+    path = tmp_path / "phone.jpg"
+    exif = image_module.Exif()
+    exif[0x0112] = 6  # Orientation: stored landscape, shown rotated 90 degrees
+    image_module.frombytes("RGB", (2400, 1800), os.urandom(2400 * 1800 * 3)).save(path, quality=95, exif=exif)
+    assert path.stat().st_size > 1_500_000
+    meta, _, data = _read_reply(server, "phone.jpg")
+    with image_module.open(io.BytesIO(data)) as sent:
+        assert sent.height > sent.width
+        assert sent.getexif().get(0x0112) in (None, 1)
+    assert meta["resized"]["original"]["height"] > meta["resized"]["original"]["width"]
+
+
+def test_read_shrink_scales_a_16_bit_image_to_8_bits(tmp_path):
+    image_module = pytest.importorskip("PIL.Image")
+    stat_module = pytest.importorskip("PIL.ImageStat")
+    server = make(tmp_path)
+    path = tmp_path / "depth.png"
+    raw = os.urandom(1000 * 1000 * 2)
+    image_module.frombytes("I;16", (1000, 1000), raw).save(path)
+    assert path.stat().st_size > 1_500_000
+    source_mean = sum(memoryview(raw).cast("H")) / (1000 * 1000)
+    _, _, data = _read_reply(server, "depth.png")
+    with image_module.open(io.BytesIO(data)) as sent:
+        mean = stat_module.Stat(sent.convert("L")).mean[0]
+    assert abs(mean - source_mean / 256) < 5
+
+
 def test_read_of_a_big_image_pillow_cannot_decode_still_fails(tmp_path):
     pytest.importorskip("PIL.Image")
     server = make(tmp_path)

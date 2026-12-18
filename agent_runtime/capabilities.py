@@ -224,11 +224,23 @@ def _shrink_image(path, limit=IMAGE_MAX_BYTES):
     has transparency) and scaled down until it fits. A str saying why not
     when Pillow (the images extra) is missing or can't do it."""
     try:
-        from PIL import Image  # optional: the images extra
+        from PIL import Image, ImageOps  # optional: the images extra
     except ImportError:
         return "Installing the images extra (Pillow) lets LocalForge shrink such files."
     try:
         with Image.open(path) as image:
+            # A phone photo's pixels may be stored sideways: the re-encode drops the EXIF tag that turns them.
+            image = ImageOps.exif_transpose(image)
+            if image.mode in ("I", "F") or image.mode.startswith("I;16"):
+                # convert would clip high-bit-depth values to white, so scale them to 8 bits first.
+                image = image if image.mode == "F" else image.convert("I")
+                low, high = image.getextrema()
+                if image.mode == "I" and low >= 0 and high <= 65535:
+                    scale, offset = 1 / 256, 0
+                else:
+                    scale = 255 / (high - low) if high > low else 0
+                    offset = -low * scale
+                image = image.point(lambda v: v * scale + offset).convert("L")
             alpha = image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info
             frame = image.convert("RGBA" if alpha else "RGB")
         width, height = frame.size
