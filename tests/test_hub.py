@@ -485,6 +485,24 @@ def test_a_call_during_a_reload_gets_a_server_started_from_the_new_entry(tmp_pat
     assert second["success"] is True and second["content"][0] != first
 
 
+def test_the_idle_reaper_spares_a_server_a_call_just_picked_up(tmp_path, monkeypatch):
+    import threading
+    server = hub(tmp_path, {"fake": fake(idle_seconds=0.3)})
+    mcp(server, action="call", server="fake", tool="whoami")
+    stop, replies = server.hub._stop, []
+
+    def call_first(inst, *args, **kwargs):
+        # The reaper chose it as idle; a call picks it up before the stop goes through.
+        if threading.current_thread().name == "localforge-hub-idle" and not replies:
+            threading.Thread(target=lambda: replies.append(mcp(
+                server, action="call", server="fake", tool="slow", arguments={"seconds": 1}))).start()
+            until(lambda: inst.busy)
+        return stop(inst, *args, **kwargs)
+    monkeypatch.setattr(server.hub, "_stop", call_first)
+    assert until(lambda: replies, seconds=10)
+    assert replies[0]["success"] is True
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})

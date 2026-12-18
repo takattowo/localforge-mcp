@@ -667,8 +667,9 @@ class Hub:
 
     # Lifecycle
 
-    def _instance(self, name, session="default", retry=True):
-        """The server's instance for session, started if it isn't running; checks run here, the start in a thread."""
+    def _instance(self, name, session="default", retry=True, hold=False):
+        """The server's instance for session, started if it isn't running; checks run here, the start in a thread.
+        hold counts a call in busy under the same lock, so the idle reaper can't stop the instance in between."""
         spec = self._spec(name)
         session = session if spec["per_session"] else "default"
         with self._lock:
@@ -676,6 +677,7 @@ class Hub:
             # One whose entry a reload changed is being stopped by that reload: start one from the new entry.
             if inst is not None and inst.key == key_of(spec) and (inst.state in ("starting", "running") or not retry):
                 inst.last_used = time.monotonic()
+                inst.busy += hold
                 return inst
             live = expand(name, spec)
             if spec["type"] == "http":
@@ -696,6 +698,7 @@ class Hub:
                 env.update(live["env"])
                 plan = (argv, cwd, env)
             inst = _Instance(name, session, spec)
+            inst.busy += hold
             self.instances[(name, session)] = inst
             if self._reaper is None:
                 self._reaper = threading.Thread(target=self._reap, name="localforge-hub-idle", daemon=True)
@@ -743,8 +746,11 @@ class Hub:
         if inst.conn is not None:
             threading.Thread(target=inst.conn.close, daemon=True).start()
 
-    def _stop(self, inst):
+    def _stop(self, inst, idle=False):
         with self._lock:
+            # The reaper looks again under the lock: a call may have picked the instance up since it chose it.
+            if idle and (inst.busy or time.monotonic() - inst.last_used <= inst.spec["idle_seconds"]):
+                return
             if self.instances.get((inst.name, inst.session)) is inst:
                 del self.instances[(inst.name, inst.session)]
             inst.state = "stopped"
@@ -760,7 +766,7 @@ class Hub:
                         if inst.state == "running" and not inst.busy and inst.spec["idle_seconds"]
                         and now - inst.last_used > inst.spec["idle_seconds"]]
             for inst in idle:
-                self._stop(inst)
+                self._stop(inst, idle=True)
 
     def close_all(self):
         with self._lock:
@@ -1008,9 +1014,7 @@ class Hub:
             raise RuntimeFault("invalid_arguments", "timeout_seconds must be a positive number")
         limit = min(float(timeout_seconds or spec["timeout_seconds"]), MAX_CALL_SECONDS)
         deadline = time.monotonic() + limit
-        inst = self._instance(server, session)
-        with self._lock:
-            inst.busy += 1
+        inst = self._instance(server, session, hold=True)
         try:
             conn = self._ready(inst, limit, cancel)
             definition = self._find(server, self.cache[inst.key]["tools"], tool)
