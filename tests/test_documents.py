@@ -1,0 +1,238 @@
+import re
+import sys
+import zipfile
+
+import pytest
+
+from agent_runtime import documents
+from agent_runtime.documents import DocumentError, detect, extract
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+CONTENT_TYPES = '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'
+
+
+def zipped(path, members):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+    return str(path)
+
+
+# ---- docx fixtures ----
+
+def wr(text):
+    return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
+
+
+def wp(*runs, style=None, num=None, before=False):
+    ppr = ""
+    if style:
+        ppr += f'<w:pStyle w:val="{style}"/>'
+    if before:
+        ppr += "<w:pageBreakBefore/>"
+    if num is not None:
+        ppr += f'<w:numPr><w:ilvl w:val="{num}"/><w:numId w:val="1"/></w:numPr>'
+    runs = [wr(r) if not r.startswith("<") else r for r in runs]
+    return f"<w:p><w:pPr>{ppr}</w:pPr>{''.join(runs)}</w:p>"
+
+
+def wtable(*rows):
+    trs = "".join("<w:tr>" + "".join(f"<w:tc>{wp(c)}</w:tc>" for c in row) + "</w:tr>" for row in rows)
+    return f"<w:tbl>{trs}</w:tbl>"
+
+
+def notes_part(tag, items):
+    inner = '<w:{0} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:{0}>'.format(tag)
+    for i, text in items:
+        inner += f'<w:{tag} w:id="{i}">{wp(text)}</w:{tag}>'
+    return f'<w:{tag}s xmlns:w="{W}">{inner}</w:{tag}s>'
+
+
+def make_docx(tmp_path, body, footnotes=None, endnotes=None, name="d.docx"):
+    members = {
+        "[Content_Types].xml": CONTENT_TYPES,
+        "word/document.xml": f'<w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>',
+        "word/header1.xml": f'<w:hdr xmlns:w="{W}">{wp("HEADERTEXT")}</w:hdr>',
+        "word/footer1.xml": f'<w:ftr xmlns:w="{W}">{wp("FOOTERTEXT")}</w:ftr>',
+    }
+    if footnotes:
+        members["word/footnotes.xml"] = notes_part("footnote", footnotes)
+    if endnotes:
+        members["word/endnotes.xml"] = notes_part("endnote", endnotes)
+    return zipped(tmp_path / name, members)
+
+
+PAGE_BREAK = '<w:r><w:br w:type="page"/></w:r>'
+RENDERED_BREAK = "<w:r><w:lastRenderedPageBreak/><w:t>x</w:t></w:r>"
+
+
+def body_of(result):
+    """The text without its marker lines."""
+    return "\n".join(l for l in result["text"].split("\n") if not re.fullmatch(r"--- (page|slide) \d+.*---", l))
+
+
+# ---- detect ----
+
+def test_detect_docx_by_content_not_name(tmp_path):
+    path = make_docx(tmp_path, wp("hi"), name="renamed.bin")
+    assert detect(path) == "docx"
+
+
+def test_detect_pdf_header(tmp_path):
+    p = tmp_path / "a.dat"
+    p.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    assert detect(str(p)) == "pdf"
+
+
+def test_detect_none_for_plain_zip_xlsx_and_text(tmp_path):
+    assert detect(zipped(tmp_path / "a.zip", {"hello.txt": "hi"})) is None
+    xlsx = zipped(tmp_path / "b.xlsx", {"[Content_Types].xml": CONTENT_TYPES, "xl/workbook.xml": "<workbook/>"})
+    assert detect(xlsx) is None
+    t = tmp_path / "c.txt"
+    t.write_text("just text")
+    assert detect(str(t)) is None
+    # a zip with a docx part but no content types file is not a docx
+    assert detect(zipped(tmp_path / "d.zip", {"word/document.xml": "<x/>"})) is None
+
+
+def test_extract_unsupported_file(tmp_path):
+    t = tmp_path / "c.txt"
+    t.write_text("just text")
+    with pytest.raises(DocumentError) as e:
+        extract(str(t))
+    assert e.value.code == "unsupported"
+
+
+def test_corrupt_xml_is_corrupt(tmp_path):
+    path = zipped(tmp_path / "bad.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": "<w:document"})
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "corrupt"
+
+
+# ---- page selectors (through docx with three pages) ----
+
+@pytest.fixture
+def three_pages(tmp_path):
+    return make_docx(tmp_path, wp("one") + wp("two", before=True) + wp("three", before=True))
+
+
+@pytest.mark.parametrize("spec,expected", [("1", [1]), ("2-3", [2, 3]), ("1,3", [1, 3]), ("3,1-2", [1, 2, 3]), (" 2 , 3 ", [2, 3]), (2, [2])])
+def test_valid_selectors(three_pages, spec, expected):
+    assert extract(three_pages, pages=spec)["pages"] == expected
+
+
+@pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "1-", "1.5", "4", "2-9"])
+def test_invalid_selectors(three_pages, spec):
+    with pytest.raises(DocumentError) as e:
+        extract(three_pages, pages=spec)
+    assert e.value.code == "invalid_arguments"
+
+
+@pytest.mark.parametrize("spec", ["1-21", "1-10,11-21", "1-1000000000"])
+def test_more_than_20_pages_refused(three_pages, spec):
+    with pytest.raises(DocumentError) as e:
+        extract(three_pages, pages=spec)
+    assert e.value.code == "invalid_arguments"
+    assert "20" in e.value.message
+
+
+def test_bad_max_chars_and_offset(three_pages):
+    for kw in ({"max_chars": 5}, {"offset": -1}, {"offset": 10_000}):
+        with pytest.raises(DocumentError) as e:
+            extract(three_pages, **kw)
+        assert e.value.code == "invalid_arguments"
+
+
+# ---- docx ----
+
+def test_docx_headings_lists_tabs_and_breaks(tmp_path):
+    body = (wp("Doc title", style="Title") + wp("Intro", style="Heading1") + wp("Sub", style="Heading2")
+            + wp("plain text") + wp("first item", num=0) + wp("nested item", num=1)
+            + wp("a", "<w:r><w:tab/></w:r>", "b") + wp("line1", "<w:r><w:br/></w:r>", "line2"))
+    r = extract(make_docx(tmp_path, body))
+    assert r["format"] == "docx" and r["pages_total"] == 1 and r["pages"] == [1]
+    assert r["text"] == ("--- page 1 ---\n# Doc title\n# Intro\n## Sub\nplain text\n- first item\n  - nested item\n"
+                         "a\tb\nline1\nline2")
+    assert "truncated" in r and r["truncated"] is False and "next_page" not in r
+
+
+def test_docx_table_as_pipe_rows_and_skips_header_footer(tmp_path):
+    body = wp("before") + wtable(["a", "b"], ["c", "d|e"]) + wp("after")
+    r = extract(make_docx(tmp_path, body))
+    assert r["text"] == "--- page 1 ---\nbefore\n| a | b |\n| c | d\\|e |\nafter"
+    assert "HEADERTEXT" not in r["text"] and "FOOTERTEXT" not in r["text"]
+
+
+def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
+    p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
+         + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'
+         + '<w:moveFrom><w:r><w:t>moved away</w:t></w:r></w:moveFrom></w:p>')
+    r = extract(make_docx(tmp_path, p))
+    assert body_of(r) == "keep added"
+
+
+def test_docx_footnotes_and_endnotes_appended(tmp_path):
+    path = make_docx(tmp_path, wp("main text"), footnotes=[(1, "first foot"), (2, "second foot")], endnotes=[(1, "an end")])
+    r = extract(path)
+    assert r["text"] == ("--- page 1 ---\nmain text\n\n--- footnotes ---\n[1] first foot\n[2] second foot"
+                         "\n\n--- endnotes ---\n[1] an end")
+
+
+def test_docx_page_breaks_split_pages(tmp_path):
+    body = (wp("p1 a") + wp("p1 b", PAGE_BREAK, "p2 a")        # explicit break inside a paragraph
+            + wp("p3 a", before=True)                          # pageBreakBefore
+            + wp(RENDERED_BREAK, "rest of p4"))                # Word's own layout marker
+    r = extract(make_docx(tmp_path, body))
+    assert r["pages_total"] == 4
+    assert r["text"] == ("--- page 1 ---\np1 a\np1 b\n\n--- page 2 ---\np2 a\n\n--- page 3 ---\np3 a\n\n"
+                         "--- page 4 ---\nxrest of p4")
+    only = extract(make_docx(tmp_path, body), pages="3")
+    assert only["text"] == "--- page 3 ---\np3 a" and only["pages"] == [3]
+
+
+def test_docx_rendered_break_right_after_explicit_break_counts_once(tmp_path):
+    body = wp("one", PAGE_BREAK) + wp(RENDERED_BREAK, "two")
+    assert extract(make_docx(tmp_path, body))["pages_total"] == 2
+
+
+def test_docx_no_pages_gives_next_page_after_20(tmp_path):
+    body = "".join(wp(f"para {i}", before=(i > 0)) for i in range(25))
+    r = extract(make_docx(tmp_path, body))
+    assert r["pages_total"] == 25 and r["pages"] == list(range(1, 21)) and r["next_page"] == 21
+    r2 = extract(make_docx(tmp_path, body), pages="21-25")
+    assert r2["pages"] == [21, 22, 23, 24, 25] and "next_page" not in r2
+
+
+def test_max_chars_cuts_between_pages(tmp_path):
+    body = "".join(wp("x" * 100, before=(i > 0)) for i in range(5))
+    r = extract(make_docx(tmp_path, body), max_chars=300)
+    assert len(r["text"]) <= 300 and r["truncated"] is True
+    assert r["pages"] == [1, 2] and r["next_page"] == 3 and "next_offset" not in r
+
+
+def test_docx_long_page_continues_with_offset(tmp_path):
+    words = [f"w{i:03d}" for i in range(400)]
+    path = make_docx(tmp_path, wp(" ".join(words)))
+    expected = " ".join(words)
+    got, offset, calls = "", 0, 0
+    while True:
+        r = extract(path, max_chars=300, offset=offset)
+        calls += 1
+        assert len(r["text"]) <= 300
+        got += body_of(r)
+        if "next_offset" not in r:
+            break
+        assert r["truncated"] is True and r["next_page"] == 1
+        offset = r["next_offset"]
+    assert got == expected and calls > 1 and "next_page" not in r
+
+
+def test_zip_member_over_50mb_refused(tmp_path):
+    big = f'<w:document xmlns:w="{W}"><w:body>{wp("x")}</w:body>' + " " * (51 * 1024 * 1024) + "</w:document>"
+    path = zipped(tmp_path / "big.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": big})
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "unsupported" and "50 MB" in e.value.message
+
+# --- more tests below ---
