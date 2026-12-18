@@ -162,6 +162,15 @@ def expand(name, spec):
     return live
 
 
+def masked(raw):
+    """An entry as add shows it: env and header values hidden, except ${NAME} references."""
+    shown = dict(raw)
+    for key in ("env", "headers"):
+        if isinstance(shown.get(key), dict):
+            shown[key] = {k: v if isinstance(v, str) and "${" in v else "***" for k, v in shown[key].items()}
+    return shown
+
+
 def _script(name):
     """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows), or None."""
     if os.name != "nt":
@@ -804,7 +813,78 @@ class Hub:
             return {"server": server, **self._find(server, self._tools(server, cancel), tool)}
         if action == "call":
             return self.call(server, tool, arguments, timeout_seconds, session or "default", cancel)
-        raise RuntimeFault("invalid_action", f"mcp {action} is not available yet")
+        if action == "add":
+            return self.add(name, server)
+        if action == "remove":
+            return self.remove(name)
+        return self.stop(server, session)
+
+    # The servers file
+
+    def _read_file(self):
+        if not self.path.exists():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as e:
+            raise RuntimeFault("invalid_config", f"the servers file {self.path} can't be used: {e}")
+        if not isinstance(data, dict):
+            raise RuntimeFault("invalid_config", f"the servers file {self.path} must hold a JSON object")
+        return data
+
+    def _write_file(self, data):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_name(self.path.name + ".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temp, self.path)
+
+    def add(self, name, server):
+        if isinstance(server, str):
+            try:
+                server = json.loads(server)
+            except ValueError:
+                server = None
+        if not isinstance(server, dict):
+            raise RuntimeFault("invalid_arguments", "add needs name and server: the entry object, e.g. "
+                                                    '{"command": "npx", "args": ["-y", "some-mcp-server"]}')
+        self.policy.authorize_path("write")
+        # Checked first, so a bad entry (or an unset ${NAME}) never reaches the file.
+        expand(name, entry(name, server))
+        with self._lock:
+            data = self._read_file()
+            section = "servers" if "servers" in data and "mcpServers" not in data else "mcpServers"
+            if not isinstance(data.setdefault(section, {}), dict):
+                raise RuntimeFault("invalid_config", f"{section} in {self.path} must be an object")
+            data[section][name] = server
+            self._write_file(data)
+        self.reload()
+        return {"name": name, "file": str(self.path), "entry": masked(server)}
+
+    def remove(self, name):
+        if not isinstance(name, str) or not name:
+            raise RuntimeFault("invalid_arguments", "remove needs name: the server's name")
+        self.policy.authorize_path("write")
+        with self._lock:
+            data = self._read_file()
+            section = next((key for key in ("mcpServers", "servers")
+                            if isinstance(data.get(key), dict) and name in data[key]), None)
+            if section is None:
+                raise RuntimeFault("unknown_server", f"Unknown mcp server: {name}. Known servers: "
+                                                     f"{', '.join(self.names) or 'none'}.")
+            del data[section][name]
+            self._write_file(data)
+        self.reload()
+        return {"removed": name, "file": str(self.path)}
+
+    def stop(self, server, session=None):
+        if server not in self.names:
+            self._spec(server)  # the unknown-server message
+        with self._lock:
+            chosen = [inst for (owner, owned), inst in self.instances.items()
+                      if owner == server and (session is None or owned == session)]
+        for inst in chosen:
+            self._stop(inst)
+        return {"server": server, "stopped": sorted(inst.session for inst in chosen)}
 
     def servers(self):
         rows = []

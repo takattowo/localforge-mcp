@@ -286,3 +286,52 @@ def test_http_servers_need_the_network(tmp_path, web):
     server = hub(tmp_path, {"web": {"url": web().url}}, network="disabled")
     with pytest.raises(RuntimeFault, match="network"):
         mcp(server, action="call", server="web", tool="hello")
+
+
+def test_add_and_remove_change_the_servers_file_and_mask_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_TEST_SECRET", "s3cret")
+    server = hub(tmp_path, {})
+    path = tmp_path / "localforge.mcp.json"
+    added = mcp(server, action="add", name="fake",
+                server=json.dumps(fake(env={"API_KEY": "${HUB_TEST_SECRET}", "PLAIN": "literal-secret"})))
+    assert added["entry"]["env"] == {"API_KEY": "${HUB_TEST_SECRET}", "PLAIN": "***"}
+    # The file keeps the reference, not the value.
+    assert json.loads(path.read_text())["mcpServers"]["fake"]["env"]["API_KEY"] == "${HUB_TEST_SECRET}"
+    assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "x"})["content"] == ["x"]
+    mcp(server, action="add", name="fake", server=fake(description="Replaced."))
+    assert entry(server, "fake")["description"] == "Replaced."
+    with pytest.raises(RuntimeFault, match="sse"):
+        mcp(server, action="add", name="old", server={"type": "sse", "url": "https://example.invalid/sse"})
+    with pytest.raises(RuntimeFault, match="HUB_TEST_NOT_SET"):
+        mcp(server, action="add", name="unset", server=fake(env={"X": "${HUB_TEST_NOT_SET}"}))
+    assert list(json.loads(path.read_text())["mcpServers"]) == ["fake"]
+    mcp(server, action="remove", name="fake")
+    assert json.loads(path.read_text())["mcpServers"] == {}
+    assert mcp(server, action="servers")["servers"] == []
+    with pytest.raises(RuntimeFault, match="Unknown mcp server"):
+        mcp(server, action="remove", name="fake")
+
+
+def test_add_needs_a_mode_that_writes(tmp_path):
+    server = hub(tmp_path, {}, mode="READ_ONLY")
+    with pytest.raises(RuntimeFault, match="read-only"):
+        mcp(server, action="add", name="fake", server=fake())
+
+
+def test_stop_frees_a_running_server_and_the_next_call_starts_it_again(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    first = mcp(server, action="call", server="fake", tool="whoami")["value"]
+    assert mcp(server, action="stop", server="fake")["stopped"] == ["default"]
+    assert entry(server, "fake")["state"] == "stopped"
+    assert mcp(server, action="call", server="fake", tool="whoami")["value"] != first
+
+
+def test_a_changed_servers_file_is_read_again_and_stops_what_changed(tmp_path):
+    server = hub(tmp_path, {"fake": fake(), "other": fake()})
+    mcp(server, action="call", server="fake", tool="whoami")
+    mcp(server, action="call", server="other", tool="whoami")
+    path = tmp_path / "localforge.mcp.json"
+    path.write_text(json.dumps({"mcpServers": {"fake": fake(timeout_seconds=30), "new": fake()}}))
+    assert [item["name"] for item in mcp(server, action="servers")["servers"]] == ["fake", "new"]
+    assert entry(server, "fake")["state"] == "stopped"
+    assert not server.hub.instances
