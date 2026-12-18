@@ -159,6 +159,11 @@ class _Progress:
         with self._lock:
             self._calls.pop(key, None)
 
+    def close(self):
+        """No more notifications at all: for the calls a shutdown dropped, whose stop() never comes."""
+        with self._lock:
+            self._calls.clear()
+
     def _run(self):
         try:
             self._loop()
@@ -1307,9 +1312,12 @@ class Server:
             for raw in sys.stdin.buffer:
                 _submit(raw)
         except BaseException:
-            # Abnormal exit (e.g. Ctrl+C): stop taking work and exit
-            # without waiting for in-flight tool calls.
+            # Abnormal exit (e.g. Ctrl+C): stop taking work and drop
+            # the queued calls. Python still waits for the running
+            # ones before the process exits.
             self.pool.shutdown(wait=False, cancel_futures=True)
+            if progress:
+                progress.close()
             raise
         # Clean EOF: let in-flight calls finish so their responses
         # are written before the server exits. The backlog is

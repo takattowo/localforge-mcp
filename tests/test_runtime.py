@@ -2651,6 +2651,40 @@ def test_the_progress_timer_starts_again_after_a_failed_write(capsys):
     assert [m["params"]["progressToken"] for m in sent[:1]] == ["b"]
 
 
+def test_an_abnormal_exit_stops_progress_for_the_calls_it_dropped(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.2, max_concurrency=1)
+    lines = []
+
+    def progress():
+        return [m for m in lines if m.get("method") == "notifications/progress"]
+
+    class _Out:
+        def write(self, text):
+            lines.extend(json.loads(line) for line in text.splitlines())
+
+        def flush(self):
+            pass
+
+    def feed():
+        # Call 1 holds the one worker, call 2 waits behind it with a token, then stdin breaks.
+        yield (json.dumps(_sleep_call(1, 2)) + "\n").encode()
+        yield (json.dumps(_sleep_call(2, 0, token="q")) + "\n").encode()
+        deadline = time.monotonic() + 10
+        while not progress() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        raise RuntimeError("stdin broke")
+
+    class _Stdin:
+        buffer = feed()
+
+    monkeypatch.setattr(sys, "stdin", _Stdin())
+    with pytest.raises(RuntimeError, match="stdin broke"):
+        server.run_stdio(_Out())
+    sent = len(progress())
+    time.sleep(1)
+    assert sent and len(progress()) == sent
+
+
 def test_process_write_times_out_on_full_stdin(tmp_path, monkeypatch):
     from agent_runtime import processes as processes_module
     monkeypatch.setattr(processes_module, "STDIN_WRITE_TIMEOUT_SECONDS", 0.5)
