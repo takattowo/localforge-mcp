@@ -1153,11 +1153,15 @@ class Hub:
             # batch or program: Server.call drops the key with a note, so nothing is decoded or shrunk.
             out[IMAGE_KEY] = None
             return
-        kept = []
+        kept, total, left = [], 0, 0
         for block in images:
             data, mime = block.get("data"), block.get("mimeType")
             if not isinstance(data, str) or not isinstance(mime, str):
                 continue
+            if left:
+                left += 1
+                continue
+            resized = None
             if len(data) * 3 // 4 > IMAGE_MAX_BYTES:
                 try:
                     shrunk = _shrink_image(base64.b64decode(data))
@@ -1168,10 +1172,18 @@ class Hub:
                     continue
                 raw, mime, resized = shrunk
                 data = base64.b64encode(raw).decode("ascii")
+            # All of them together, too: Quick's device relay drops a bigger reply.
+            if total + len(data) * 3 // 4 > IMAGE_MAX_BYTES:
+                left += 1
+                continue
+            total += len(data) * 3 // 4
+            if resized:
                 out.setdefault("resized", []).append(resized)
                 notes.append(f"An image over the {IMAGE_MAX_BYTES}-byte limit came back re-encoded and scaled "
                               "down (first frame only).")
             kept.append({"data": data, "mimeType": mime})
+        if left:
+            notes.append(f"{left} more image(s) left out: one reply carries at most {IMAGE_MAX_BYTES} bytes of images.")
         if kept:
             out["images"] = len(kept)
             out[IMAGE_KEY] = kept

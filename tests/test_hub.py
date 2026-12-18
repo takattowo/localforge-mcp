@@ -649,6 +649,15 @@ def test_a_big_image_is_shrunk_like_a_read_one(tmp_path):
     assert len(base64.b64decode(content[1]["data"])) <= 1_500_000
 
 
+def test_one_reply_carries_at_most_1_5_mb_of_images(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    content = direct(server, 1, action="call", server="fake", tool="screenshot",
+                     arguments={"size": 600_000, "count": 3})["result"]["content"]
+    body = json.loads(content[0]["text"])
+    assert [block["type"] for block in content] == ["text", "image", "image"]
+    assert body["images"] == 2 and "1 more image(s) left out" in body["note"]
+
+
 def test_batch_and_program_leave_images_out_with_a_note(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     call = {"action": "call", "server": "fake", "tool": "screenshot"}

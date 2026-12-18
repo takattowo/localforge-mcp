@@ -47,8 +47,8 @@ TOOLS = [
     {"name": "add_numbers", "title": "Adder", "description": "Add two integers and return JSON.",
      "inputSchema": schema(a={"type": "integer"}, b={"type": "integer"}, loud={"type": "boolean"},
                            tags={"type": "array", "items": {"type": "string"}})},
-    {"name": "screenshot", "description": "Take a screenshot of the page, as an image.",
-     "inputSchema": schema(size={"type": "integer"})},
+    {"name": "screenshot", "description": "Take a screenshot of the page, as an image (count of them).",
+     "inputSchema": schema(size={"type": "integer"}, count={"type": "integer"})},
     {"name": "fail", "description": "Always fails with isError.", "inputSchema": schema()},
     {"name": "slow", "description": "Sleep for seconds, then answer.", "inputSchema": schema(seconds={"type": "number"})},
     {"name": "crash", "description": "Exit at once without answering.", "inputSchema": schema()},
@@ -81,8 +81,8 @@ def call(name, args):
     if name == "screenshot":
         size = int(args.get("size") or 0)
         data = PNG if not size else PNG + b"\0" * size
-        return {"content": [{"type": "text", "text": "took it"},
-                            {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/png"}]}
+        image = {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/png"}
+        return {"content": [{"type": "text", "text": "took it"}] + [image] * int(args.get("count") or 1)}
     if name == "fail":
         return {"content": [{"type": "text", "text": "it broke"}], "isError": True}
     if name == "slow":
