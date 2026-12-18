@@ -4561,8 +4561,9 @@ def test_a_batch_leaves_the_image_flag_as_it_found_it(tmp_path, sequential):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(100))
     read = {"action": "read", "path": str(path)}
     server.call("batch", {"calls": [{"tool": "filesystem", "arguments": read}], "sequential": sequential})
-    # Pool threads are reused: a flag left set would strip the image from a later direct read on this one.
-    assert IMAGE_KEY in server.call("filesystem", read, images=True)
+    # Pool threads are reused: a flag left set would strip the image from a later read on this one. Read through
+    # the capability, as server.call would set the flag itself.
+    assert server.cap.filesystem("read", str(path))[IMAGE_KEY]["data"]
 
 
 def test_a_read_records_the_stat_from_before_it_read(tmp_path, monkeypatch):
