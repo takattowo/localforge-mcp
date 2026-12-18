@@ -948,10 +948,18 @@ def _git_program():
         raise RuntimeFault("command_not_found", "Program not found: git. Check PATH.")
     return git
 
+# Files LocalForge last read or wrote, as (st_mtime_ns, st_size) by path, newest last; an
+# edit of one whose stat differs gets changed_since_read. Server-wide: calls name no chat.
+SEEN_MAX = 10_000
+CHANGED_NOTE = ("The file changed on disk since LocalForge last read or wrote it; "
+                "re-read it before edits that depend on surrounding lines.")
+
+
 class Capabilities:
     def __init__(self, cfg, paths, policy, processes, store=None):
         self.cfg, self.paths, self.policy, self.processes = cfg, paths, policy, processes
         self._cwd_lock = threading.Lock()
+        self._seen, self._seen_lock = {}, threading.Lock()
         self._cwd = paths.workspace
         # Striped path locks: a fixed-size table (bounded memory
         # over long sessions) where each path maps to one stripe
@@ -1235,6 +1243,34 @@ class Capabilities:
             result["note"] = f"{result['note']} {note}" if result.get("note") else note
         return result
 
+    def _remember(self, path):
+        """Record a file's stat as what LocalForge last read or wrote."""
+        try:
+            info = os.stat(path)
+        except OSError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        key = os.path.normcase(str(path))
+        with self._seen_lock:
+            self._seen.pop(key, None)
+            self._seen[key] = (info.st_mtime_ns, info.st_size)
+            while len(self._seen) > SEEN_MAX:
+                del self._seen[next(iter(self._seen))]
+
+    def _flag_changed(self, result, path):
+        """Add changed_since_read and a note when path has a record its stat no longer matches."""
+        with self._seen_lock:
+            seen = self._seen.get(os.path.normcase(str(path)))
+        try:
+            info = os.stat(path) if seen is not None else None
+        except OSError:
+            info = None  # gone: nothing to compare
+        if info is not None and (info.st_mtime_ns, info.st_size) != seen:
+            result["changed_since_read"] = True
+            self._noted(result, CHANGED_NOTE)
+        return result
+
     def _missing_hint(self, path, cwd=None):
         """"Did you mean" text for a missing path, or "".
 
@@ -1299,6 +1335,7 @@ class Capabilities:
                         self._check_destination("copy", src, dest, overwrite)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(src, dest)
+                        self._remember(dest)
                         return {"source": str(src), "destination": str(dest), "bytes": dest.stat().st_size}
                     if src.is_dir():
                         if not recursive:
@@ -1341,9 +1378,12 @@ class Capabilities:
             except OSError as e:
                 _fs_error("read", target, e)
             if image:
+                self._remember(target)
                 return self._noted(image, note)
             if line_start is not None or line_end is not None:
-                return self._noted(self._read_lines(target, encoding, line_start, line_end), note)
+                result = self._read_lines(target, encoding, line_start, line_end)
+                self._remember(target)
+                return self._noted(result, note)
             cap = min(int(max_bytes or self.cfg.max_file_read_bytes), self.cfg.max_file_read_bytes)
             offset = max(0, int(offset))
             unit = _wide_unit(encoding)
@@ -1365,6 +1405,7 @@ class Capabilities:
             content = data.decode(codec, "replace")
             if offset == 0:
                 content, _ = _split_bom(content)
+            self._remember(target)
             return self._noted({"path": str(target), "content": content, "offset": offset,
                                 "bytes_returned": len(data), "size": target.stat().st_size,
                                 "truncated": truncated}, note)
@@ -1381,7 +1422,9 @@ class Capabilities:
                                 "size": stat.st_size, "modified": stat.st_mtime, "created": stat.st_ctime}, note)
         if action == "write":
             data = content or ""
+            flagged = {}
             with self._locked_paths([target]):
+                self._flag_changed(flagged, target)
                 try:
                     # An existing file keeps its line endings; a new
                     # file is written exactly as sent.
@@ -1409,7 +1452,8 @@ class Capabilities:
                     written = self._atomic_write(target, data, codec, eol, bom or own_bom)
                 except OSError as e:
                     _fs_error("write", target, e)
-            result = {"path": str(target), "bytes": written}
+                self._remember(target)
+            result = {"path": str(target), "bytes": written, **flagged}
             if eol is not None:
                 # Tells the agent its line endings were kept; delete
                 # the file first to change them.
@@ -1431,7 +1475,9 @@ class Capabilities:
             self._guard_file_size("replace_text", target)
             # None: replace_all, every exact match (at least one).
             expected = self._expected(replace_all, expected_occurrences, old_text, "")
+            flagged = {}
             with self._locked_paths([target]):
+                self._flag_changed(flagged, target)
                 try:
                     original, eol, bom, codec = self._read_text(target, encoding)
                 except OSError as e:
@@ -1447,7 +1493,8 @@ class Capabilities:
                     written = self._atomic_write(target, updated, codec, write_eol, bom)
                 except OSError as e:
                     _fs_error("replace_text", target, e)
-            result = {"path": str(target), "replacements": counts[0], "bytes": written}
+                self._remember(target)
+            result = {"path": str(target), "replacements": counts[0], "bytes": written, **flagged}
             if tiers[0] != "exact":
                 # Not an exact match: say which fallback found it.
                 result["match"] = tiers[0]
@@ -1479,7 +1526,9 @@ class Capabilities:
                                        "are identical; nothing would change")
                 specs.append((old, new, self._expected(edit.get("replace_all"), edit.get("expected_occurrences"),
                                                        old, f"edits[{index}]: "), bool(edit.get("replace_all"))))
+            flagged = {}
             with self._locked_paths([target]):
+                self._flag_changed(flagged, target)
                 try:
                     original, eol, bom, codec = self._read_text(target, encoding)
                 except OSError as e:
@@ -1502,11 +1551,12 @@ class Capabilities:
                     written = self._atomic_write(target, content, codec, write_eol, bom)
                 except OSError as e:
                     _fs_error("multi_edit", target, e)
+                self._remember(target)
             applied = [{"index": index, "replacements": count} for index, count in enumerate(counts)]
             for entry, tier in zip(applied, tiers):
                 if tier != "exact":
                     entry["match"] = tier
-            result = {"path": str(target), "edits": applied, "bytes": written}
+            result = {"path": str(target), "edits": applied, "bytes": written, **flagged}
             self._add_diff(result, original, content)
             self._add_check(result, target)
             return result
@@ -1556,8 +1606,10 @@ class Capabilities:
                     ops = [op for hunk in fp.hunks for op in hunk.ops]
                     info = {"added": ops.count("+"), "removed": ops.count("-")}
                     if moved:
-                        # Only hunks placed away from their stated line.
+                        # Only hunks placed away from their stated line or by a looser pass.
                         info["hunks"] = moved
+                    if not creating:
+                        self._flag_changed(info, dest)
                     planned.append((dest, updated, creating, bom, codec, original, info))
                 results, diffs = [], []
                 for dest, updated, creating, bom, codec, original, info in planned:
@@ -1568,6 +1620,7 @@ class Capabilities:
                         written = self._atomic_write(dest, updated, codec, bom=bom)
                     except OSError as e:
                         _fs_error("apply_patch", dest, e)
+                    self._remember(dest)
                     results.append({"path": str(dest), "created": creating, "bytes": written, **info})
                     # Like write: a new file's diff would only repeat it.
                     diffs.append(None if creating else (original, updated))
@@ -1632,9 +1685,12 @@ class Capabilities:
                         except OSError as e:
                             if e.errno != errno.EXDEV:
                                 raise
-                            return self._move_across_drives(target, dest)
+                            done = self._move_across_drives(target, dest)
+                            self._remember(dest)
+                            return done
                 except OSError as e:
                     _fs_error("move", target, e)
+                self._remember(dest)
             return {"source": str(target), "destination": str(dest)}
         raise RuntimeFault("invalid_action", f"Unknown filesystem action: {action}")
 

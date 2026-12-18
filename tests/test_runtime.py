@@ -2820,6 +2820,52 @@ def test_apply_patch_fallbacks_never_place_a_blank_only_hunk(tmp_path):
     assert (tmp_path / "b.txt").read_text() == "a\n  \nb\n"
 
 
+def test_edits_note_a_file_changed_since_localforge_read_or_wrote_it(tmp_path):
+    server = make(tmp_path)
+    f = tmp_path / "f.txt"
+    f.write_text("a\nb\n")
+    # Never read: no record, so no field.
+    assert "changed_since_read" not in server.cap.filesystem("replace_text", "f.txt", old_text="a", new_text="A")
+    # LocalForge wrote it last and nothing else did.
+    out = server.cap.filesystem("replace_text", "f.txt", old_text="b", new_text="B")
+    assert "changed_since_read" not in out and "note" not in out
+    f.write_text("A\nB\nc\n")
+    out = server.cap.filesystem("replace_text", "f.txt", old_text="c", new_text="C")
+    assert out["changed_since_read"] is True and "re-read it" in out["note"]
+    assert f.read_text() == "A\nB\nC\n"
+    # A read records it too.
+    f.write_text("x\n")
+    server.cap.filesystem("read", "f.txt", line_start=1)
+    assert "changed_since_read" not in server.cap.filesystem("multi_edit", "f.txt",
+                                                            edits=[{"old_text": "x", "new_text": "y"}])
+    f.write_text("yy\n")
+    assert server.cap.filesystem("multi_edit", "f.txt", edits=[{"old_text": "yy", "new_text": "z"}])["changed_since_read"]
+    f.write_text("zz\n")
+    assert server.cap.filesystem("write", "f.txt", "new\n")["changed_since_read"]
+    f.write_text("other\n")
+    out = server.cap.filesystem("apply_patch", ".", patch="--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-other\n+patched\n")
+    assert out["files"][0]["changed_since_read"] and "re-read it" in out["files"][0]["note"]
+    assert f.read_text() == "patched\n"
+    assert "changed_since_read" not in server.cap.filesystem("write", "f.txt", "again\n")
+
+
+def test_copy_and_move_destinations_count_as_written(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("a\n")
+    server.cap.filesystem("copy", "a.txt", destination="b.txt")
+    (tmp_path / "b.txt").write_text("changed\n")
+    assert server.cap.filesystem("replace_text", "b.txt", old_text="changed", new_text="x")["changed_since_read"]
+    server.cap.filesystem("move", "b.txt", destination="c.txt")
+    (tmp_path / "c.txt").write_text("moved and changed\n")
+    assert server.cap.filesystem("replace_text", "c.txt", old_text="moved", new_text="m")["changed_since_read"]
+    # Only the newest records are kept.
+    monkeypatch.setattr("agent_runtime.capabilities.SEEN_MAX", 1)
+    server.cap.filesystem("read", "a.txt")
+    server.cap.filesystem("read", "c.txt")
+    (tmp_path / "a.txt").write_text("forgotten\n")
+    assert "changed_since_read" not in server.cap.filesystem("replace_text", "a.txt", old_text="forgotten", new_text="f")
+
+
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_folder_glob_and_exact_truncation(tmp_path, monkeypatch, request, engine):
     if engine == "ripgrep" and not shutil.which("rg"):
