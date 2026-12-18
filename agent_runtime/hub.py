@@ -363,8 +363,9 @@ class Stdio(Connection):
             job_adopt(self.proc.pid)
         self.job = job_track(self.proc.pid)
         self.pid = self.proc.pid
+        self._drainer = threading.Thread(target=self._drain, daemon=True)
+        self._drainer.start()
         threading.Thread(target=self._read, name=f"localforge-hub-{name}", daemon=True).start()
-        threading.Thread(target=self._drain, daemon=True).start()
 
     def _read(self):
         try:
@@ -384,6 +385,8 @@ class Stdio(Connection):
             code = self.proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             code = None
+        # Its last stderr lines say why it exited.
+        self._drainer.join(1)
         self._die(f"the server exited (exit code {code})" + self.tail())
 
     def _drain(self):

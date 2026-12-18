@@ -335,3 +335,60 @@ def test_a_changed_servers_file_is_read_again_and_stops_what_changed(tmp_path):
     assert [item["name"] for item in mcp(server, action="servers")["servers"]] == ["fake", "new"]
     assert entry(server, "fake")["state"] == "stopped"
     assert not server.hub.instances
+
+
+def alive(pid):
+    if sys.platform == "win32":
+        import subprocess
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in listed
+    import os
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def until(check, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.1)
+    return check()
+
+
+def test_an_idle_server_stops_and_starts_again_on_the_next_call(tmp_path):
+    server = hub(tmp_path, {"fake": fake(idle_seconds=0.5)})
+    pid = int(mcp(server, action="call", server="fake", tool="whoami")["value"])
+    assert until(lambda: entry(server, "fake")["state"] == "stopped")
+    assert until(lambda: not alive(pid))
+    assert int(mcp(server, action="call", server="fake", tool="whoami")["value"]) != pid
+
+
+def test_a_crash_fails_the_call_shows_stderr_and_the_next_call_restarts(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    first = mcp(server, action="call", server="fake", tool="whoami")["value"]
+    crashed = mcp(server, action="call", server="fake", tool="crash")
+    assert crashed["success"] is False and crashed["error_type"] == "server_exited"
+    assert "crashing now" in crashed["error"]
+    assert entry(server, "fake")["state"] == "failed" and "crashing now" in entry(server, "fake")["last_error"]
+    assert mcp(server, action="call", server="fake", tool="whoami")["value"] != first
+
+
+def test_per_session_servers_run_one_instance_per_session(tmp_path):
+    server = hub(tmp_path, {"fake": fake(per_session=True)})
+    a = mcp(server, action="call", server="fake", tool="whoami", session="a")["value"]
+    b = mcp(server, action="call", server="fake", tool="whoami", session="b")["value"]
+    assert a != b and mcp(server, action="call", server="fake", tool="whoami", session="a")["value"] == a
+    assert entry(server, "fake")["sessions"] == ["a", "b"]
+    assert mcp(server, action="stop", server="fake", session="a")["stopped"] == ["a"]
+    assert entry(server, "fake")["sessions"] == ["b"]
+
+
+def test_cleanup_stops_every_server_it_started(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    pid = int(mcp(server, action="call", server="fake", tool="whoami")["value"])
+    server.cleanup()
+    assert until(lambda: not alive(pid))
