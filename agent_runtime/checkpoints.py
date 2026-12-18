@@ -1,0 +1,328 @@
+"""File checkpoints: a backup of each file taken just before LocalForge changes it,
+so an edit can be undone or restored. Kept outside the user's repos.
+
+Layout under root: blobs/<first 2 hex>/<sha256> holds each content once, and
+index.jsonl is an append-only log of entries (plus settle records).
+Only LocalForge's own edits are covered, not files that shell commands change.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import stat
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ACTIONS = frozenset({"write", "replace_text", "multi_edit", "apply_patch", "delete", "move_source",
+                     "move_destination", "copy_destination", "restore"})
+CHUNK = 1 << 20
+# Fields an index entry record must have.
+_REQUIRED = ("id", "group", "time", "path", "key", "action", "existed")
+
+
+class CheckpointError(Exception):
+    """An error callers must see; code is not_found, blob_missing, invalid_arguments or restore_failed."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def default_root():
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(Path.home(), "AppData", "Local")
+        return Path(base) / "LocalForge" / "checkpoints"
+    return Path.home() / ".localforge" / "checkpoints"
+
+
+def _key(path):
+    """Resolved path, case-folded on Windows: one key per file however it is spelled."""
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _one_line(exc):
+    return " ".join(f"{type(exc).__name__}: {exc}".split())
+
+
+def _hash_file(path):
+    """sha256 of a file, or None if there is no file there."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while chunk := handle.read(CHUNK):
+                digest.update(chunk)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return None
+    except PermissionError:
+        if os.path.isdir(path):  # Windows says PermissionError for a folder
+            return None
+        raise
+    return digest.hexdigest()
+
+
+def _clear_read_only(path):
+    """Like capabilities._remove_read_only: on Windows clear a read-only attribute so the
+    file can be replaced or deleted; never on links or hard-linked files. True if cleared."""
+    try:
+        if (os.name != "nt" or os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
+                or os.stat(path).st_mode & stat.S_IWRITE or os.stat(path, follow_symlinks=False).st_nlink != 1):
+            return False
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        return False
+    return True
+
+
+def _forcing(operation, path):
+    """Run operation(); on PermissionError clear path's read-only attribute and retry once,
+    putting the attribute back if the retry fails too."""
+    try:
+        return operation()
+    except PermissionError:
+        if not _clear_read_only(path):
+            raise
+    try:
+        return operation()
+    except OSError:
+        try:
+            os.chmod(path, stat.S_IREAD)
+        except OSError:
+            pass
+        raise
+
+
+class CheckpointStore:
+    def __init__(self, root, *, max_age_seconds=7 * 86400, max_bytes=1_000_000_000,
+                 max_file_bytes=20_000_000, clock=time.time):
+        for name, value in (("max_age_seconds", max_age_seconds), ("max_bytes", max_bytes),
+                            ("max_file_bytes", max_file_bytes)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise CheckpointError("invalid_arguments", f"{name} must be a positive number")
+        self.root = Path(root)
+        self.max_age_seconds = max_age_seconds
+        self.max_bytes = max_bytes
+        self.max_file_bytes = max_file_bytes
+        self.clock = clock
+        self._lock = threading.RLock()
+        self._entries = {}  # id -> entry, in index (oldest first) order
+        self._labels = {}
+        self._counter = 0
+        self._bad_lines = 0
+        self._index = self.root / "index.jsonl"
+        self._blobs = self.root / "blobs"
+        self._blobs.mkdir(parents=True, exist_ok=True)
+
+    # ids -------------------------------------------------------------
+
+    def _new_id(self, prefix=""):
+        with self._lock:
+            self._counter += 1
+            return f"{prefix}{int(self.clock() * 1000):013d}-{self._counter:06d}-{secrets.token_hex(3)}"
+
+    def begin(self, label=None):
+        """A new group id: one tool call is one group (one apply_patch over several files, say)."""
+        group = self._new_id("g")
+        if label:
+            with self._lock:
+                # shortcut: labels stay in memory for the server's life (a few bytes per call); prune them if it matters.
+                self._labels[group] = str(label)
+        return group
+
+    # saving ----------------------------------------------------------
+
+    def _blob(self, sha256):
+        return self._blobs / sha256[:2] / sha256
+
+    def _append(self, record):
+        with open(self._index, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    def save(self, path, *, group, action):
+        """Back up path just before an edit changes it. Never raises for I/O trouble: a
+        failure returns {"skipped": "error", ...} so the edit still goes ahead."""
+        if action not in ACTIONS:
+            raise CheckpointError("invalid_arguments", f"Unknown checkpoint action: {action}")
+        if not group:
+            raise CheckpointError("invalid_arguments", "save requires a group from begin()")
+        temp = None
+        try:
+            path = os.path.abspath(str(path))
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                info = None
+            if info is not None and stat.S_ISDIR(info.st_mode):
+                return {"skipped": "directory"}
+            if info is not None and info.st_size > self.max_file_bytes:
+                return {"skipped": "too_large", "size": info.st_size}
+            sha256 = size = mode = None
+            if info is not None:
+                # Copy while hashing, outside the lock: big files must not hold up other saves.
+                digest, size = hashlib.sha256(), 0
+                fd, temp = tempfile.mkstemp(prefix=".tmp-", dir=self._blobs)
+                with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                    while chunk := src.read(CHUNK):
+                        digest.update(chunk)
+                        out.write(chunk)
+                        size += len(chunk)
+                sha256, mode = digest.hexdigest(), stat.S_IMODE(info.st_mode)
+            with self._lock:
+                if temp is not None:
+                    blob = self._blob(sha256)
+                    if blob.exists():
+                        os.unlink(temp)
+                    else:
+                        blob.parent.mkdir(exist_ok=True)
+                        os.replace(temp, blob)
+                    temp = None
+                now = self.clock()
+                entry = {"id": self._new_id(), "group": group,
+                         "time": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds"),
+                         "path": path, "key": _key(path), "action": action, "existed": info is not None,
+                         "size": size, "sha256": sha256, "mode": mode, "after_sha256": None,
+                         "settled": False, "undone": None}
+                if group in self._labels:
+                    entry["label"] = self._labels[group]
+                self._append({"entry": entry})
+                entry["_ts"] = now
+                self._entries[entry["id"]] = entry
+                return self._public(entry)
+        except Exception as e:
+            return {"skipped": "error", "error": _one_line(e)}
+        finally:
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+    # reading ---------------------------------------------------------
+
+    def _public(self, entry):
+        out = {k: v for k, v in entry.items() if not k.startswith("_") and k not in ("settled", "mode")}
+        out["undone"] = entry["undone"] is not None
+        out["blob"] = self._blob(entry["sha256"]).is_file() if entry["existed"] else None
+        return out
+
+    def _get(self, entry_id):
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            raise CheckpointError("not_found", f"No checkpoint {entry_id}")
+        return entry
+
+    def list(self, *, path=None, folder=None, group=None, limit=50):
+        """Entries newest first, filtered by file, folder (key prefix) or group."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise CheckpointError("invalid_arguments", "limit must be a positive integer")
+        key = _key(path) if path is not None else None
+        prefix = _key(folder).rstrip(os.sep) + os.sep if folder is not None else None
+        out = []
+        with self._lock:
+            for entry in reversed(self._entries.values()):
+                if key is not None and entry["key"] != key:
+                    continue
+                if prefix is not None and not entry["key"].startswith(prefix):
+                    continue
+                if group is not None and entry["group"] != group:
+                    continue
+                out.append(self._public(entry))
+                if len(out) >= limit:
+                    break
+        return out
+
+    def stats(self):
+        with self._lock:
+            shas = {e["sha256"]: e["size"] for e in self._entries.values() if e["existed"]}
+            return {"root": str(self.root), "entries": len(self._entries), "blobs": len(shas),
+                    "bytes": sum(shas.values()), "bad_lines": self._bad_lines}
+
+    # restoring -------------------------------------------------------
+
+    def restore(self, *, entry_id=None, group=None):
+        """Put files back as they were before an entry, or before a group (its earliest
+        entry per file). The current state is saved first, in the returned undo_group."""
+        if (entry_id is None) == (group is None):
+            raise CheckpointError("invalid_arguments", "restore takes entry_id or group, not both or neither")
+        with self._lock:
+            if entry_id is not None:
+                targets = [self._get(entry_id)]
+            else:
+                firsts = {}
+                for entry in self._entries.values():
+                    if entry["group"] == group:
+                        firsts.setdefault(entry["key"], entry)
+                if not firsts:
+                    raise CheckpointError("not_found", f"No checkpoints in group {group}")
+                targets = list(firsts.values())
+            missing = [e["path"] for e in targets if e["existed"] and not self._blob(e["sha256"]).is_file()]
+            if missing:
+                raise CheckpointError("blob_missing", "Backup content is gone (pruned or deleted) for: "
+                                      + ", ".join(missing) + "; nothing was restored")
+            folders = [e["path"] for e in targets if os.path.isdir(e["path"])]
+            if folders:
+                raise CheckpointError("restore_failed", "A folder is there now: " + ", ".join(folders)
+                                      + "; nothing was restored")
+            undo_group = self.begin("restore")
+            restored = []
+            for entry in targets:
+                try:
+                    restored.append(self._restore_one(entry, undo_group))
+                except OSError as e:
+                    done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
+                    raise CheckpointError("restore_failed", f"{entry['path']}: {_one_line(e)}. Restored before it: "
+                                          f"{done}; restore group {undo_group} puts those back.") from e
+            return {"restored": restored, "undo_group": undo_group}
+
+    def _restore_one(self, entry, undo_group):
+        path = entry["path"]
+        current = _hash_file(path)
+        item = {"path": path, "entry_id": entry["id"]}
+        if entry["settled"] and current != entry["after_sha256"]:
+            item["overwrote_later_changes"] = True
+        if current == entry["sha256"]:  # both None: still no file
+            return {**item, "result": "unchanged"}
+        backup = self.save(path, group=undo_group, action="restore")
+        if "skipped" in backup:
+            item["backup_skipped"] = backup["skipped"]
+        if entry["existed"]:
+            self._write_back(Path(path), self._blob(entry["sha256"]), entry.get("mode"))
+            result = "written"
+        else:
+            _forcing(lambda: os.unlink(path), path)
+            result = "deleted"
+        if "id" in backup:
+            self.settle(backup["id"])
+        return {**item, "result": result}
+
+    @staticmethod
+    def _write_back(dest, blob, mode):
+        """Atomic: a temp file in the same folder, then os.replace."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix=".localforge-", dir=dest.parent)
+        try:
+            with os.fdopen(fd, "wb") as out, open(blob, "rb") as src:
+                while chunk := src.read(CHUNK):
+                    out.write(chunk)
+            if mode is not None:
+                os.chmod(temp, mode)  # the file's permissions from before the edit
+            _forcing(lambda: os.replace(temp, dest), dest)
+        finally:
+            if os.path.exists(temp):
+                os.chmod(temp, stat.S_IWRITE | stat.S_IREAD)
+                os.unlink(temp)
+
+    def settle(self, entry_id):
+        """Record the file's hash after a successful edit (None if the edit removed it)."""
+        with self._lock:
+            entry = self._get(entry_id)
+        after = _hash_file(entry["path"])
+        with self._lock:
+            entry["after_sha256"], entry["settled"] = after, True
+            self._append({"settle": entry_id, "after_sha256": after})
+            return self._public(entry)
