@@ -128,20 +128,26 @@ def _progress_token(params):
         return None
     return token if isinstance(token, (str, int, float)) and not isinstance(token, bool) else None
 
+class _Watched:
+    __slots__ = ("token", "start", "cancel", "ticks")  # ticks: how many have been sent
+
+    def __init__(self, token, cancel):
+        self.token, self.start, self.cancel, self.ticks = token, time.monotonic(), cancel, 0
+
 class _Progress:
     """notifications/progress every interval seconds, from one timer thread, for the stdio calls in
     flight that sent a progressToken. A call gets none once its cancel event is set or stop() returns."""
 
     def __init__(self, write, interval):
         self._write, self._interval = write, interval
-        self._calls = {}  # key -> [token, start, cancel event, ticks sent]
+        self._calls = {}  # key -> _Watched
         self._lock = threading.Lock()
         self._thread = None
 
     def start(self, token, cancel):
         key = object()
         with self._lock:
-            self._calls[key] = [token, time.monotonic(), cancel, 0]
+            self._calls[key] = _Watched(token, cancel)
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, name="localforge-progress", daemon=True)
                 self._thread.start()
@@ -171,15 +177,14 @@ class _Progress:
                     return
                 now, wait = time.monotonic(), self._interval
                 for call in self._calls.values():
-                    token, start, cancel, sent = call
-                    ticks = int((now - start) // self._interval)
-                    if ticks > sent and not cancel.is_set():
-                        call[3] = ticks
+                    ticks = int((now - call.start) // self._interval)
+                    if ticks > call.ticks and not call.cancel.is_set():
+                        call.ticks = ticks
                         seconds = round(ticks * self._interval, 3)
                         self._write({"jsonrpc": "2.0", "method": "notifications/progress",
-                                     "params": {"progressToken": token, "progress": seconds,
+                                     "params": {"progressToken": call.token, "progress": seconds,
                                                 "message": f"running {seconds:g} s"}})
-                    wait = min(wait, start + (ticks + 1) * self._interval - now)
+                    wait = min(wait, call.start + (ticks + 1) * self._interval - now)
             time.sleep(max(wait, 0.01))
 
 def _bare_tool_name(name):

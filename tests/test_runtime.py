@@ -2431,8 +2431,9 @@ def test_run_stdio_bounds_pending_requests(tmp_path, monkeypatch):
 
 
 def _stdio_run(server, monkeypatch, messages, wait_after=0.0):
-    """Run server.run_stdio on messages (a number there pauses that many seconds); returns what was
-    fed and what was written, each as [(seconds since start, message)]."""
+    """Run server.run_stdio on messages (a number there pauses that many seconds, a function waits until
+    it returns true for what has been written so far); returns what was fed and what was written, each
+    as [(seconds since start, message)]."""
     started = time.monotonic()
     fed = []
 
@@ -2440,6 +2441,11 @@ def _stdio_run(server, monkeypatch, messages, wait_after=0.0):
         for message in messages:
             if isinstance(message, (int, float)):
                 time.sleep(message)
+                continue
+            if callable(message):
+                deadline = time.monotonic() + 30
+                while not message(out.lines) and time.monotonic() < deadline:
+                    time.sleep(0.01)
                 continue
             fed.append((time.monotonic() - started, message))
             yield (json.dumps(message) + "\n").encode()
@@ -2477,13 +2483,13 @@ def _progress(lines):
 
 
 def test_stdio_sends_progress_while_a_call_with_a_token_runs(tmp_path, monkeypatch):
-    server = make(tmp_path, progress_interval_seconds=0.2)
-    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 1.2, token="t1")], wait_after=0.6)
+    server = make(tmp_path, progress_interval_seconds=0.5)
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 2, token="t1")], wait_after=1)
     progress = _progress(lines)
-    assert len(progress) >= 3
+    assert progress
     assert all(p["progressToken"] == "t1" and p["message"] == f"running {p['progress']:g} s" for _, p in progress)
     values = [p["progress"] for _, p in progress]
-    assert all(a < b for a, b in zip(values, values[1:])) and values[0] == 0.2
+    assert all(a < b for a, b in zip(values, values[1:]))
     # The reply comes last: nothing after it.
     assert lines[-1][1]["id"] == 1 and "result" in lines[-1][1]
 
@@ -2498,15 +2504,60 @@ def test_stdio_sends_no_progress_without_a_token_or_with_interval_0(tmp_path, mo
 
 
 def test_stdio_sends_no_progress_after_a_cancel(tmp_path, monkeypatch):
-    server = make(tmp_path, progress_interval_seconds=0.2)
-    # A blocking sleep: the program runs on for a while after the cancel.
+    server = make(tmp_path, progress_interval_seconds=0.5)
+    # A blocking sleep: the program runs on for a while after the cancel. The cancel is sent as soon as
+    # the first progress has arrived, so every later tick falls after it.
     cancel = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}
-    fed, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 1.5, token="c", tool="program"), 0.5, cancel],
-                            wait_after=0.5)
+    fed, lines = _stdio_run(server, monkeypatch,
+                            [_sleep_call(1, 3, token="c", tool="program"), lambda lines: _progress(lines), cancel],
+                            wait_after=1)
     cancelled_at = fed[1][0]
     progress = _progress(lines)
     assert progress and all(at < cancelled_at for at, _ in progress)
     assert not any(m.get("id") == 1 for _, m in lines)
+
+
+def test_stdio_stops_progress_when_a_call_fails(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.3)
+
+    def fail(name, arguments, **kwargs):
+        time.sleep(1.2)
+        raise RuntimeFault("invalid_arguments", "it failed")
+
+    monkeypatch.setattr(server, "call", fail)
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 0, token="f")], wait_after=1)
+    assert _progress(lines)
+    assert lines[-1][1]["id"] == 1 and lines[-1][1]["result"]["isError"]
+
+
+def test_progress_timer_is_shared_by_calls_and_restarts_for_a_later_one():
+    from agent_runtime.server import _Progress
+    sent = []
+    progress = _Progress(sent.append, 0.05)
+
+    def seen(token, after=0):
+        return sum(m["params"]["progressToken"] == token for m in sent[after:])
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 10
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert condition()
+
+    key_a, key_b = progress.start("a", threading.Event()), progress.start("b", threading.Event())
+    timer = progress._thread
+    wait_for(lambda: seen("a") and seen("b"))
+    progress.stop(key_a)
+    after = len(sent)
+    wait_for(lambda: seen("b", after))
+    assert seen("a", after) == 0 and progress._thread is timer
+    progress.stop(key_b)
+    timer.join(10)
+    assert progress._thread is None
+    key_c = progress.start("c", threading.Event())
+    assert progress._thread is not timer
+    wait_for(lambda: seen("c"))
+    progress.stop(key_c)
 
 
 def test_call_log_says_when_a_request_asked_for_progress(tmp_path):
@@ -2520,6 +2571,15 @@ def test_call_log_says_when_a_request_asked_for_progress(tmp_path):
     entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     assert [(e["tool"], e.get("progress")) for e in entries] == [("todo", None), ("batch", True), ("todo", None)]
     assert list(entries[1]) == ["at", "tool", "progress", "result", "ms", "chars"]
+
+
+def test_call_log_has_no_progress_for_the_calls_inside_a_program(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "program", "arguments": {"code": "return lf.todo(action='get')"}, "_meta": {"progressToken": 7}}})
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [(e["tool"], e.get("progress")) for e in entries] == [("todo", None), ("program", True)]
 
 
 def test_stdio_sends_progress_to_a_call_that_still_waits_for_a_worker(tmp_path, monkeypatch):

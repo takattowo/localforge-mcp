@@ -12,8 +12,8 @@ REPO = Path(__file__).resolve().parent.parent
 TOKEN = "test-token_0123456789"
 
 
-def _start(folder, token, port=0):
-    config = {"workspace_root": str(folder), "spill_dir": str(folder / "spill")}
+def _start(folder, token, port=0, **extra):
+    config = {"workspace_root": str(folder), "spill_dir": str(folder / "spill"), **extra}
     if token is not None:
         config["http_token"] = token
     (folder / "lf.json").write_text(json.dumps(config))
@@ -108,6 +108,21 @@ def test_http_runs_calls_side_by_side_and_cancels_them(tmp_path):
         assert _request(port, path, cancel) == (202, None)
         call.join(timeout=30)
         assert replies == [(202, None)]  # a cancelled request gets no reply
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
+def test_http_sends_no_progress(tmp_path):
+    proc = _start(tmp_path, TOKEN, progress_interval_seconds=0.3)
+    try:
+        port = _port(proc, tmp_path)
+        call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "execute", "_meta": {"progressToken": "h"},
+            "arguments": {"command": [sys.executable, "-c", "import time; time.sleep(1.5)"], "cwd": str(tmp_path)}}}
+        status, reply = _request(port, "/mcp/" + TOKEN, call)
+        # One plain JSON reply to the call, no notification before it.
+        assert status == 200 and reply["id"] == 5 and "result" in reply and "method" not in reply, reply
     finally:
         proc.kill()
         proc.wait(timeout=30)
