@@ -15,6 +15,26 @@ _GIT_HEADERS = ("diff --git ", "index ", "similarity index ", "dissimilarity ind
                 "new file mode ", "deleted file mode ", "old mode ", "new mode ",
                 "rename from ", "rename to ", "copy from ", "copy to ")
 
+# Typographic variants, each mapped to one ASCII character so offsets
+# into the normalized text stay valid for the original.
+_TYPOGRAPHY = str.maketrans({**dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
+                             **dict.fromkeys("\u201c\u201d\u201e\u201f", '"'),
+                             **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
+                             **dict.fromkeys("\u00a0\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                                             "\u2007\u2008\u2009\u200a\u202f\u205f\u3000", " ")})
+
+
+def typography(text):
+    return text.translate(_TYPOGRAPHY)
+
+
+# Looser line comparisons tried in order when a hunk matches nowhere
+# exactly, as Codex's seek_sequence does; a pass that strips leading
+# whitespace needs one consistent indent change (_indent_shift).
+_PASSES = (("trailing_whitespace", str.rstrip, False),
+           ("whitespace", str.strip, True),
+           ("typography", lambda line: typography(line).strip(), True))
+
 
 @dataclass
 class Hunk:
@@ -169,11 +189,13 @@ def _body(line):
     return body[:-1] if body.endswith("\r") else body
 
 
-def _view(lines):
-    """The lines' bodies as one string, each ended by "\\n", and where
-    each line starts in it."""
+def _view(lines, key=None):
+    """The lines' bodies (passed through key, when given) as one string,
+    each ended by "\\n", and where each line starts in it."""
     starts, offset = [], 0
     bodies = [_body(line) for line in lines]
+    if key:
+        bodies = [key(body) for body in bodies]
     for body in bodies:
         starts.append(offset)
         offset += len(body) + 1
@@ -210,13 +232,75 @@ def _stated(hunk):
     return hunk.old_start if pure_insert else max(hunk.old_start - 1, 0)
 
 
+def _nearest(found, stated, hunk, rel):
+    nearest = min(abs(at - stated) for at in found)
+    found = [at for at in found if abs(at - stated) == nearest]
+    if len(found) > 1:
+        raise RuntimeFault("content_mismatch",
+                           f"Patch hunk is ambiguous in {rel}: {hunk.header} matches equally well "
+                           f"at lines {found[0] + 1} and {found[1] + 1}; add context lines to pick one")
+    return found[0]
+
+
+def _indent(text):
+    return text[:len(text) - len(text.lstrip())]
+
+
+def _indent_shift(old, found):
+    """("+", pad) when every non-blank file line is its patch line with pad
+    more leading whitespace, ("-", pad) when pad less, else None."""
+    shift = None
+    for want, line in zip(old, found):
+        if not want.strip():
+            continue
+        have, theirs = _indent(_body(line)), _indent(want)
+        if have.startswith(theirs):
+            this = ("+", have[len(theirs):])
+        elif theirs.startswith(have):
+            this = ("-", theirs[len(have):])
+        else:
+            return None
+        if shift not in (None, this):
+            return None
+        shift = this
+    return shift
+
+
+def _reindent(text, shift):
+    sign, pad = shift
+    if not pad or not text.strip():
+        return text
+    if sign == "+":
+        return pad + text
+    # shortcut: a line indented less than pad loses all its indent; fine for the usual whole-block shift.
+    return text[len(pad):] if text.startswith(pad) else text.lstrip()
+
+
+def _fallback(lines, hunk, old, cursor, stated, rel):
+    """(index, pass name, indent shift or None) from the first of _PASSES
+    that places the hunk, else None."""
+    if not any(text.strip() for text in old):
+        return None  # a blank-only hunk would match any blank lines
+    last = len(lines) - len(old)
+    for name, key, reindent in _PASSES:
+        found = _matches(_view(lines, key), [key(text) for text in old], cursor, last)
+        shifts = {at: _indent_shift(old, lines[at:at + len(old)]) if reindent else None for at in found}
+        found = [at for at in found if not reindent or shifts[at]]
+        if found:
+            at = _nearest(found, stated, hunk, rel)
+            return at, name, shifts[at]
+    return None
+
+
 def _place(lines, hunk, cursor, rel, view=None):
-    """Index where a hunk's old lines start, found by content.
+    """Where a hunk's old lines start, found by content: (index, pass
+    name or None when exact, indent shift for added lines or None).
 
     Takes the line the header states when they match there, else the
     nearest index, at or after cursor (the end of the previous hunk),
-    where the old lines match exactly. Two equally near matches are
-    refused, naming both lines. view is _view(lines), when known.
+    where the old lines match exactly; failing that, the same with each
+    of _PASSES in turn. Two equally near matches are refused, naming
+    both lines. view is _view(lines), when known.
     """
     old = [text for op, text in zip(hunk.ops, hunk.texts) if op != "+"]
     stated = _stated(hunk)
@@ -224,17 +308,14 @@ def _place(lines, hunk, cursor, rel, view=None):
         if stated < cursor or stated > len(lines):
             raise RuntimeFault("content_mismatch",
                                f"Patch hunk out of order in {rel}: {hunk.header}")
-        return stated
+        return stated, None, None
     last = len(lines) - len(old)
     found = _matches(view or _view(lines), old, cursor, last)
     if found:
-        nearest = min(abs(at - stated) for at in found)
-        found = [at for at in found if abs(at - stated) == nearest]
-        if len(found) > 1:
-            raise RuntimeFault("content_mismatch",
-                               f"Patch hunk is ambiguous in {rel}: {hunk.header} matches equally well "
-                               f"at lines {found[0] + 1} and {found[1] + 1}; add context lines to pick one")
-        return found[0]
+        return _nearest(found, stated, hunk, rel), None, None
+    loose = _fallback(lines, hunk, old, cursor, stated, rel)
+    if loose:
+        return loose
     if stated < cursor:
         raise RuntimeFault("content_mismatch",
                            f"Patch hunk out of order in {rel}: {hunk.header} (its lines are not found "
@@ -269,7 +350,8 @@ def build_new(original, filepatch, rel, eol=None, bom=False, moved=None):
     # LF-normalizes patch text, so lines compare without endings.
     # bom: the file had a byte order mark, removed from original.
     # moved: a list that gets {stated, placed} (header line numbers)
-    # for each hunk placed away from the line its header states.
+    # for each hunk placed away from the line its header states, or by
+    # a looser pass (named in match).
     newline = eol or "\n"
     lines = _split_lines(original)
     out = []
@@ -287,9 +369,11 @@ def build_new(original, filepatch, rel, eol=None, bom=False, moved=None):
     cursor = 0
     view = _view(lines)
     for hunk in filepatch.hunks:
-        start = _place(lines, hunk, cursor, rel, view)
-        if moved is not None and start != _stated(hunk):
+        start, match, shift = _place(lines, hunk, cursor, rel, view)
+        if moved is not None and (start != _stated(hunk) or match):
             moved.append({"stated": hunk.old_start, "placed": start + any(op != "+" for op in hunk.ops)})
+            if match:
+                moved[-1]["match"] = match
         for line in lines[cursor:start]:
             emit(line)
         cursor = start
@@ -299,7 +383,7 @@ def build_new(original, filepatch, rel, eol=None, bom=False, moved=None):
                     emit(lines[cursor])
                 cursor += 1
             else:
-                emit(text + (newline if nl else ""))
+                emit((_reindent(text, shift) if shift else text) + (newline if nl else ""))
     for line in lines[cursor:]:
         emit(line)
     return "".join(out)

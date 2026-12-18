@@ -24,6 +24,7 @@ import uuid
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
+from .patch import typography as _typography
 from .processes import held
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
@@ -545,18 +546,6 @@ HINT_COMMON_LINE = 100
 FALLBACK_LABELS = {"typography": "ignoring typography",
                    "trailing_whitespace": "ignoring trailing whitespace"}
 
-
-# Typographic variants, each mapped to one ASCII character so offsets
-# into the normalized text stay valid for the original.
-_TYPOGRAPHY = str.maketrans({**dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
-                             **dict.fromkeys("\u201c\u201d\u201e\u201f", '"'),
-                             **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
-                             **dict.fromkeys("\u00a0\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
-                                             "\u2007\u2008\u2009\u200a\u202f\u205f\u3000", " ")})
-
-
-def _typography(text):
-    return text.translate(_TYPOGRAPHY)
 
 
 def _occurrences(text, needle, step=None):

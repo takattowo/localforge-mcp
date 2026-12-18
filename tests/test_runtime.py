@@ -2772,6 +2772,54 @@ def test_apply_patch_reports_where_a_zero_length_hunk_with_context_landed(tmp_pa
     assert (tmp_path / "g.txt").read_text() == "a\nb\nc\nX\nd\n"
 
 
+def _patch(server, name, body, stated=1):
+    diff = f"--- a/{name}\n+++ b/{name}\n@@ -{stated} +{stated} @@\n{body}"
+    return server.cap.filesystem("apply_patch", ".", patch=diff)["files"][0]
+
+
+def test_apply_patch_ignores_trailing_whitespace_when_nothing_matches_exactly(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "f.txt").write_bytes(b"a  \r\nb\r\nc\t\r\n")
+    out = _patch(server, "f.txt", " a\n-b\n+B\n c\n")
+    # Context lines keep the file's own text.
+    assert (tmp_path / "f.txt").read_bytes() == b"a  \r\nB\r\nc\t\r\n"
+    assert out["hunks"] == [{"stated": 1, "placed": 1, "match": "trailing_whitespace"}]
+
+
+def test_apply_patch_ignores_indentation_and_reindents_added_lines(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "deeper.py").write_text("    if a:\n        x = 1\n\n    y\n")
+    out = _patch(server, "deeper.py", " if a:\n-    x = 1\n+    x = 2\n+    z = 3\n \n y\n")
+    assert (tmp_path / "deeper.py").read_text() == "    if a:\n        x = 2\n        z = 3\n\n    y\n"
+    assert out["hunks"] == [{"stated": 1, "placed": 1, "match": "whitespace"}]
+    (tmp_path / "shallower.py").write_text("if a:\n    x = 1\n")
+    _patch(server, "shallower.py", "     if a:\n-        x = 1\n+        x = 2\n")
+    assert (tmp_path / "shallower.py").read_text() == "if a:\n    x = 2\n"
+    # Old lines that shift by different amounts do not match.
+    (tmp_path / "mixed.py").write_text("if a:\n        x = 1\n")
+    with pytest.raises(RuntimeFault) as exc:
+        _patch(server, "mixed.py", " if a:\n-    x = 1\n+    x = 2\n")
+    assert exc.value.code == "content_mismatch" and "Patch hunk failed" in exc.value.message
+    assert (tmp_path / "mixed.py").read_text() == "if a:\n        x = 1\n"
+
+
+def test_apply_patch_ignores_typography_last(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "t.txt").write_text("print(\u201ca\u201d)\nsay(\u2018hi\u2019) \u2014 ok\n", encoding="utf-8")
+    out = _patch(server, "t.txt", " print(\"a\")\n-say('hi') - ok\n+say('bye')\n")
+    assert (tmp_path / "t.txt").read_text(encoding="utf-8") == "print(\u201ca\u201d)\nsay('bye')\n"
+    assert out["hunks"] == [{"stated": 1, "placed": 1, "match": "typography"}]
+
+
+def test_apply_patch_fallbacks_never_place_a_blank_only_hunk(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "b.txt").write_text("a\n  \nb\n")
+    with pytest.raises(RuntimeFault) as exc:
+        _patch(server, "b.txt", "-\n+X\n", stated=2)
+    assert exc.value.code == "content_mismatch"
+    assert (tmp_path / "b.txt").read_text() == "a\n  \nb\n"
+
+
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_folder_glob_and_exact_truncation(tmp_path, monkeypatch, request, engine):
     if engine == "ripgrep" and not shutil.which("rg"):
