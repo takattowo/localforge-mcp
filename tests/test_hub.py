@@ -503,6 +503,44 @@ def test_the_idle_reaper_spares_a_server_a_call_just_picked_up(tmp_path, monkeyp
     assert replies[0]["success"] is True
 
 
+def test_a_stop_while_a_server_starts_ends_its_process(tmp_path, monkeypatch):
+    import threading
+    import agent_runtime.hub as hub_module
+    gate, pids, replies = threading.Event(), [], []
+    track = hub_module.job_track
+
+    def slow_track(pid):
+        pids.append(pid)
+        gate.wait(10)
+        return track(pid)
+    monkeypatch.setattr(hub_module, "job_track", slow_track)
+    server = hub(tmp_path, {"fake": fake()})
+    worker = threading.Thread(target=lambda: replies.append(mcp(server, action="call", server="fake", tool="whoami")))
+    worker.start()
+    # Its process runs, but the hub has no connection to close yet.
+    assert until(lambda: pids)
+    assert mcp(server, action="stop", server="fake")["stopped"] == ["default"]
+    gate.set()
+    worker.join(10)
+    assert replies[0]["success"] is False
+    assert until(lambda: not alive(pids[0]))
+
+
+def test_a_start_that_fails_after_the_process_began_ends_it(tmp_path, monkeypatch):
+    import agent_runtime.hub as hub_module
+    pids = []
+
+    def broken_track(pid):
+        pids.append(pid)
+        raise OSError("no job object")
+    monkeypatch.setattr(hub_module, "job_track", broken_track)
+    # It writes nothing and reads nothing for 60 s, so only a stop ends it.
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_HANG_START": "1"})})
+    failed = mcp(server, action="call", server="fake", tool="whoami")
+    assert failed["error_type"] == "start_failed" and "no job object" in failed["error"]
+    assert until(lambda: not alive(pids[0]))
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})

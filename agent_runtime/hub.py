@@ -359,16 +359,20 @@ class Stdio(Connection):
         self.stderr = deque(maxlen=STDERR_LINES)
         self.noise = deque(maxlen=5)  # stdout lines that weren't JSON, for a failed start's error
         self._write_lock = threading.Lock()
-        self.processes = processes
+        self.processes, self.job = processes, None
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, **ProcessManager._creation())
-        if kill_children:
-            job_adopt(self.proc.pid)
-        self.job = job_track(self.proc.pid)
-        self.pid = self.proc.pid
-        self._drainer = threading.Thread(target=self._drain, daemon=True)
-        self._drainer.start()
-        threading.Thread(target=self._read, name=f"localforge-hub-{name}", daemon=True).start()
+        try:
+            if kill_children:
+                job_adopt(self.proc.pid)
+            self.job = job_track(self.proc.pid)
+            self.pid = self.proc.pid
+            self._drainer = threading.Thread(target=self._drain, daemon=True)
+            self._drainer.start()
+            threading.Thread(target=self._read, name=f"localforge-hub-{name}", daemon=True).start()
+        except BaseException:
+            self.close()  # nothing else knows the process
+            raise
 
     def _read(self):
         try:
@@ -713,7 +717,12 @@ class Hub:
             else:
                 conn = Stdio(inst.name, *plan, self.processes, self.cfg.kill_children_on_exit)
             conn.on_exit = lambda why: self._failed(inst, why)
-            inst.conn = conn
+            with self._lock:
+                inst.conn = conn
+            # A stop (a reload, the idle reaper, close_all) while the process began found no connection to close.
+            if inst.state == "stopped":
+                conn.close()
+                return
             try:
                 conn.open(inst.spec["startup_timeout_seconds"])
                 tools = conn.list_tools()
@@ -725,6 +734,8 @@ class Hub:
             with self._lock:
                 if inst.state == "starting":
                     inst.state = "running"
+            if inst.state == "stopped":
+                conn.close()
         except Failure as e:
             self._failed(inst, e.message)
         except Exception as e:  # Popen's OSError, say
