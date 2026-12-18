@@ -668,16 +668,22 @@ class Hub:
         for inst in stale:
             self._stop(inst)
 
+    def _config(self):
+        """specs, problems and names from one reload: a parallel reload replaces all three."""
+        with self._lock:
+            return self.specs, self.problems, self.names
+
     def _spec(self, name):
         if not isinstance(name, str) or not name:
             raise RuntimeFault("invalid_arguments", "server is required: a server name from action servers")
-        if name in self.problems:
-            raise RuntimeFault("invalid_config", self.problems[name])
-        if name not in self.specs:
-            known = ", ".join(self.names) or "none"
+        specs, problems, names = self._config()
+        if name in problems:
+            raise RuntimeFault("invalid_config", problems[name])
+        if name not in specs:
+            known = ", ".join(names) or "none"
             raise RuntimeFault("unknown_server", f"Unknown mcp server: {name}. Known servers: {known}. "
                                                  f"Add one with action add, or edit {self.path}.")
-        spec = self.specs[name]
+        spec = specs[name]
         if not spec["enabled"]:
             raise RuntimeFault("server_disabled", f"mcp server {name} is disabled (enabled: false in {self.path})")
         return spec
@@ -840,11 +846,13 @@ class Hub:
         spec = self._spec(name)
         cached = self.cache.get(key_of(spec))
         if cached is None:
+            inst = self._instance(name)
             try:
-                self._ready(self._instance(name), spec["startup_timeout_seconds"] + LIST_SECONDS, cancel)
+                self._ready(inst, spec["startup_timeout_seconds"] + LIST_SECONDS, cancel)
             except Failure as e:
                 raise RuntimeFault(e.kind, f"mcp server {name} could not list its tools: {e.message}")
-            cached = self.cache[key_of(spec)]
+            # Its own key: a reload in between may have started it from a newer entry.
+            cached = self.cache[inst.key]
         return cached["tools"]
 
     @staticmethod
@@ -953,12 +961,13 @@ class Hub:
         return {"server": server, "stopped": sorted(inst.session for inst in chosen)}
 
     def servers(self):
+        specs, problems, names = self._config()
         rows = []
-        for name in self.names:
+        for name in names:
             row = {"name": name}
-            spec = self.specs.get(name)
+            spec = specs.get(name)
             if spec is None:
-                row.update(state="failed", last_error=self.problems[name])
+                row.update(state="failed", last_error=problems[name])
                 rows.append(row)
                 continue
             with self._lock:
@@ -988,14 +997,15 @@ class Hub:
         if not isinstance(query, str):
             raise RuntimeFault("invalid_arguments", "query must be a string")
         limit = max(1, min(int(limit or 10), 50))
+        # The entries as they are now: a reload while this waits for starts must not change them under it.
         if server is not None:
-            self._spec(server)
-            names = [server]
+            targets = [(server, self._spec(server))]
         else:
-            names = [name for name in self.names if name in self.specs and self.specs[name]["enabled"]]
+            specs, _, names = self._config()
+            targets = [(name, specs[name]) for name in names if name in specs and specs[name]["enabled"]]
         pending, started = [], []
-        for name in names:
-            if key_of(self.specs[name]) in self.cache:
+        for name, spec in targets:
+            if key_of(spec) in self.cache:
                 continue
             inst = self.instances.get((name, "default"))
             recent = inst is not None and inst.state == "failed" and time.monotonic() - inst.failed_at < RETRY_SECONDS
@@ -1016,8 +1026,8 @@ class Hub:
         words = [word for word in re.split(r"[^a-z0-9]+", query.lower()) if word]
         phrase = query.strip().lower()
         scored = []
-        for order, name in enumerate(names):
-            cached = self.cache.get(key_of(self.specs[name]))
+        for order, (name, spec) in enumerate(targets):
+            cached = self.cache.get(key_of(spec))
             for position, tool in enumerate(cached["tools"] if cached else []):
                 tool_name = tool["name"].lower()
                 other = " ".join(str(tool.get(key) or "") for key in ("description", "title")).lower()
@@ -1027,11 +1037,11 @@ class Hub:
                 for word in words:
                     score += 3 * (word in tool_name) + 2 * (word in name.lower()) + (word in other)
                 if score or not words:
-                    scored.append((-score, order, position, name, tool))
+                    scored.append((-score, order, position, name, tool, cached))
         scored.sort(key=lambda item: item[:3])
         chosen = scored[:limit]
-        hits = []
-        for _, _, _, name, tool in chosen:
+        hits, instructions = [], {}
+        for _, _, _, name, tool, cached in chosen:
             hit = {"server": name, "tool": tool["name"]}
             if tool.get("title"):
                 hit["title"] = tool["title"]
@@ -1039,11 +1049,8 @@ class Hub:
             if len(chosen) <= 10:
                 hit["inputSchema"] = tool.get("inputSchema") or {}
             hits.append(hit)
-        instructions = {}
-        for hit in hits:
-            text = self.cache[key_of(self.specs[hit["server"]])].get("instructions")
-            if text and hit["server"] not in instructions:
-                instructions[hit["server"]] = _trim(text, 2000)
+            if cached.get("instructions") and name not in instructions:
+                instructions[name] = _trim(cached["instructions"], 2000)
         reply = {"hits": hits, "instructions": instructions}
         if len(scored) > limit:
             reply["more"] = len(scored) - limit

@@ -439,6 +439,21 @@ def test_a_half_saved_servers_file_is_reported_and_keeps_its_servers_running(tmp
     assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
 
 
+def test_a_reload_while_search_waits_for_a_start_does_not_break_it(tmp_path):
+    import threading
+    server = hub(tmp_path, {"slow": fake(env={"FAKE_HANG_START": "1"}), "fake": fake()})
+    mcp(server, action="search", query="echo", server="fake")
+    replies = []
+    worker = threading.Thread(target=lambda: replies.append(mcp(server, action="search", query="echo")))
+    worker.start()
+    # The search started slow and waits for it; meanwhile its entry goes.
+    assert until(lambda: ("slow", "default") in server.hub.instances)
+    (tmp_path / "localforge.mcp.json").write_text(json.dumps({"mcpServers": {"fake": fake()}}))
+    server.hub.reload()
+    worker.join(30)
+    assert replies and replies[0]["hits"][0]["tool"] == "echo"
+
+
 def alive(pid):
     if sys.platform == "win32":
         import subprocess
