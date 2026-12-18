@@ -181,6 +181,26 @@ def test_mcp_is_listed_with_the_configured_servers_and_can_be_turned_off(tmp_pat
     assert "mcp" not in [item["name"] for item in off.tools()]
 
 
+def test_the_config_file_sets_where_the_servers_file_is(tmp_path):
+    from agent_runtime.config import Config
+    from agent_runtime.server import Server
+    config = tmp_path / "localforge.json"
+
+    def load(**keys):
+        config.write_text(json.dumps({"workspace_root": str(tmp_path), **keys}))
+        return Config.load(str(config))
+    assert load().mcp_servers_file == str(tmp_path / "localforge.mcp.json")
+    for bad, message in (({"mcp_servers_file": ""}, "mcp_servers_file"), ({"mcp_hub": "yes"}, "mcp_hub")):
+        with pytest.raises(ValueError, match=message):
+            load(**bad)
+    # A relative file is found next to localforge.json, not in the current folder.
+    (tmp_path / "hub").mkdir()
+    (tmp_path / "hub" / "servers.json").write_text(json.dumps({"mcpServers": {"fake": fake()}}))
+    server = Server(load(mcp_servers_file="hub/servers.json"))
+    made.append(server)
+    assert [item["name"] for item in mcp(server, action="servers")["servers"]] == ["fake"]
+
+
 class FakeHttp:
     """A Streamable HTTP MCP server on 127.0.0.1, in a thread."""
 
