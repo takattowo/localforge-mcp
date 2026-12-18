@@ -2812,6 +2812,42 @@ def test_apply_patch_ignores_typography_last(tmp_path):
     assert out["hunks"] == [{"stated": 1, "placed": 1, "match": "typography"}]
 
 
+def test_apply_patch_typography_pass_ignores_a_non_breaking_space_indent(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "n.py").write_text("if a:\n\u00a0\u00a0x = 1\n", encoding="utf-8")
+    out = _patch(server, "n.py", " if a:\n-  x = 1\n+  x = 2\n")
+    # Added lines keep the patch's own indent characters.
+    assert (tmp_path / "n.py").read_text(encoding="utf-8") == "if a:\n  x = 2\n"
+    assert out["hunks"] == [{"stated": 1, "placed": 1, "match": "typography"}]
+
+
+def test_apply_patch_fallback_refuses_a_tie(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "tie.txt").write_text("a \nm\na \n")
+    with pytest.raises(RuntimeFault) as exc:
+        _patch(server, "tie.txt", "-a\n+A\n", stated=2)
+    assert exc.value.code == "content_mismatch" and "lines 1 and 3" in exc.value.message
+    assert (tmp_path / "tie.txt").read_text() == "a \nm\na \n"
+
+
+def test_apply_patch_fallback_places_a_hunk_after_the_previous_one(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "after.txt").write_text("a \nb\na \nc\n")
+    # Line 1 is taken by the first hunk, so the second, equally near lines 1 and 3, goes to line 3.
+    diff = "--- a/after.txt\n+++ b/after.txt\n@@ -1 +1 @@\n-a \n+A\n@@ -2 +2 @@\n-a\n+Z\n"
+    out = server.cap.filesystem("apply_patch", ".", patch=diff)["files"][0]
+    assert (tmp_path / "after.txt").read_text() == "A\nb\nZ\nc\n"
+    assert out["hunks"] == [{"stated": 2, "placed": 3, "match": "trailing_whitespace"}]
+
+
+def test_apply_patch_trailing_whitespace_pass_wins_over_a_nearer_whitespace_match(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "order.txt").write_text("  x\nm\nx  \n")
+    out = _patch(server, "order.txt", "-x\n+y\n")
+    assert (tmp_path / "order.txt").read_text() == "  x\nm\ny\n"
+    assert out["hunks"] == [{"stated": 1, "placed": 3, "match": "trailing_whitespace"}]
+
+
 def test_apply_patch_fallbacks_never_place_a_blank_only_hunk(tmp_path):
     server = make(tmp_path)
     (tmp_path / "b.txt").write_text("a\n  \nb\n")

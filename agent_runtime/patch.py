@@ -30,10 +30,13 @@ def typography(text):
 
 # Looser line comparisons tried in order when a hunk matches nowhere
 # exactly, as Codex's seek_sequence does; a pass that strips leading
-# whitespace needs one consistent indent change (_indent_shift).
-_PASSES = (("trailing_whitespace", str.rstrip, False),
-           ("whitespace", str.strip, True),
-           ("typography", lambda line: typography(line).strip(), True))
+# whitespace needs one consistent indent change (_indent_shift), compared
+# on lines passed through its third item.
+# shortcut: the typography pass's shift is in normalised characters, so added lines keep the patch's own
+# indent characters (spaces for a file indented with U+00A0); keep the file's if that ever matters.
+_PASSES = (("trailing_whitespace", str.rstrip, None),
+           ("whitespace", str.strip, lambda line: line),
+           ("typography", lambda line: typography(line).strip(), typography))
 
 
 @dataclass
@@ -246,14 +249,14 @@ def _indent(text):
     return text[:len(text) - len(text.lstrip())]
 
 
-def _indent_shift(old, found):
+def _indent_shift(old, found, norm):
     """("+", pad) when every non-blank file line is its patch line with pad
-    more leading whitespace, ("-", pad) when pad less, else None."""
+    more leading whitespace, ("-", pad) when pad less, else None; both sides passed through norm."""
     shift = None
     for want, line in zip(old, found):
         if not want.strip():
             continue
-        have, theirs = _indent(_body(line)), _indent(want)
+        have, theirs = _indent(norm(_body(line))), _indent(norm(want))
         if have.startswith(theirs):
             this = ("+", have[len(theirs):])
         elif theirs.startswith(have):
@@ -276,15 +279,17 @@ def _reindent(text, shift):
     return text[len(pad):] if text.startswith(pad) else text.lstrip()
 
 
-def _fallback(lines, hunk, old, cursor, stated, rel):
+def _fallback(lines, hunk, old, cursor, stated, rel, views):
     """(index, pass name, indent shift or None) from the first of _PASSES
-    that places the hunk, else None."""
+    that places the hunk, else None. views caches each pass's _view by name."""
     if not any(text.strip() for text in old):
         return None  # a blank-only hunk would match any blank lines
     last = len(lines) - len(old)
     for name, key, reindent in _PASSES:
-        found = _matches(_view(lines, key), [key(text) for text in old], cursor, last)
-        shifts = {at: _indent_shift(old, lines[at:at + len(old)]) if reindent else None for at in found}
+        if name not in views:
+            views[name] = _view(lines, key)
+        found = _matches(views[name], [key(text) for text in old], cursor, last)
+        shifts = {at: _indent_shift(old, lines[at:at + len(old)], reindent) if reindent else None for at in found}
         found = [at for at in found if not reindent or shifts[at]]
         if found:
             at = _nearest(found, stated, hunk, rel)
@@ -292,7 +297,7 @@ def _fallback(lines, hunk, old, cursor, stated, rel):
     return None
 
 
-def _place(lines, hunk, cursor, rel, view=None):
+def _place(lines, hunk, cursor, rel, views=None):
     """Where a hunk's old lines start, found by content: (index, pass
     name or None when exact, indent shift for added lines or None).
 
@@ -300,8 +305,10 @@ def _place(lines, hunk, cursor, rel, view=None):
     nearest index, at or after cursor (the end of the previous hunk),
     where the old lines match exactly; failing that, the same with each
     of _PASSES in turn. Two equally near matches are refused, naming
-    both lines. view is _view(lines), when known.
+    both lines. views caches _view(lines) under None and each pass's
+    view under its name, shared by a file's hunks.
     """
+    views = {} if views is None else views
     old = [text for op, text in zip(hunk.ops, hunk.texts) if op != "+"]
     stated = _stated(hunk)
     if not old:
@@ -310,10 +317,12 @@ def _place(lines, hunk, cursor, rel, view=None):
                                f"Patch hunk out of order in {rel}: {hunk.header}")
         return stated, None, None
     last = len(lines) - len(old)
-    found = _matches(view or _view(lines), old, cursor, last)
+    if None not in views:
+        views[None] = _view(lines)
+    found = _matches(views[None], old, cursor, last)
     if found:
         return _nearest(found, stated, hunk, rel), None, None
-    loose = _fallback(lines, hunk, old, cursor, stated, rel)
+    loose = _fallback(lines, hunk, old, cursor, stated, rel, views)
     if loose:
         return loose
     if stated < cursor:
@@ -367,9 +376,9 @@ def build_new(original, filepatch, rel, eol=None, bom=False, moved=None):
         out.append(line)
 
     cursor = 0
-    view = _view(lines)
+    views = {}
     for hunk in filepatch.hunks:
-        start, match, shift = _place(lines, hunk, cursor, rel, view)
+        start, match, shift = _place(lines, hunk, cursor, rel, views)
         if moved is not None and (start != _stated(hunk) or match):
             moved.append({"stated": hunk.old_start, "placed": start + any(op != "+" for op in hunk.ops)})
             if match:
