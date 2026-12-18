@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+import types
 import uuid
 from .errors import RuntimeFault
 from .job import adopt as job_adopt
@@ -493,6 +494,12 @@ class ProcessManager:
                 os.killpg(item.proc.pid, signal.SIGKILL if force else signal.SIGTERM)
             except ProcessLookupError:
                 pass
+
+    def terminate(self, proc, job):
+        """Stop proc and what it started, as stop does, for a process this manager did not start (an mcp server)."""
+        self._terminate_tree(types.SimpleNamespace(proc=proc, job=job, pumps=[]), force=True)
+        if job is not None:
+            job.terminate()
 
     def stop(self, process_id, force=False):
         item = self._get(process_id)

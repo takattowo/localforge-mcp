@@ -12,11 +12,11 @@ import hashlib
 import itertools
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
 import time
-import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -368,12 +368,16 @@ class Stdio(Connection):
         super().__init__(name)
         self.stderr = deque(maxlen=STDERR_LINES)
         self.noise = deque(maxlen=5)  # stdout lines that weren't JSON, for a failed start's error
-        self._write_lock = threading.Lock()
+        # One writer thread: a server that stops reading stdin blocks no caller, and close() still ends it.
+        self._outbox, self._writer = queue.SimpleQueue(), None
         self.processes, self.job = processes, None
         self._exited_at = None
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, **ProcessManager._creation())
         try:
+            writer = threading.Thread(target=self._write, daemon=True)
+            writer.start()
+            self._writer = writer
             if kill_children:
                 job_adopt(self.proc.pid)
             self.job = job_track(self.proc.pid)
@@ -435,29 +439,35 @@ class Stdio(Connection):
         return ("; " + "; ".join(parts)) if parts else ""
 
     def _send(self, message):
-        data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        with self._write_lock:
+        self._outbox.put((json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    def _write(self):
+        while True:
+            data = self._outbox.get()
             try:
+                if data is None:
+                    self.proc.stdin.close()
+                    return
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()
             except (OSError, ValueError) as e:
-                raise Failure("server_exited", f"cannot write to {self.name}: {e}" + self.tail())
+                self._die(f"cannot write to {self.name}: {e}" + self.tail())
+                return
 
     def close(self):
         with self._lock:
             self.dead = self.dead or "stopped"
+        # The writer closes stdin once what is queued is out; a server that doesn't read gets 2 s in all.
+        self._outbox.put(None)
+        deadline = time.monotonic() + 2
+        if self._writer is not None:
+            self._writer.join(2)
         try:
-            self.proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            self.proc.wait(timeout=2)
+            self.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             pass
         # The same tree stop process stop uses: a browser the server started goes too.
-        self.processes._terminate_tree(types.SimpleNamespace(proc=self.proc, job=self.job, pumps=[]), force=True)
-        if self.job is not None:
-            self.job.terminate()
+        self.processes.terminate(self.proc, self.job)
 
 
 class _Expired(Exception):

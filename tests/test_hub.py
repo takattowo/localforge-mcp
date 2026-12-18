@@ -556,6 +556,19 @@ def test_a_server_that_exits_while_its_child_holds_stdout_fails_the_call(tmp_pat
     assert entry(server, "fake")["state"] == "failed"
 
 
+def test_a_server_that_stops_reading_blocks_neither_the_call_nor_the_stop(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    mcp(server, action="call", server="fake", tool="deaf", arguments={"seconds": 8})
+    # More than a pipe holds, to a server that reads nothing for 8 s.
+    started = time.monotonic()
+    slow = mcp(server, action="call", server="fake", tool="echo", arguments={"message": "x" * 3_000_000},
+               timeout_seconds=1)
+    assert slow["error_type"] == "timeout" and time.monotonic() - started < 4
+    started = time.monotonic()
+    assert mcp(server, action="stop", server="fake")["stopped"] == ["default"]
+    assert time.monotonic() - started < 5
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})
