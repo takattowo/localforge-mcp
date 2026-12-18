@@ -1,0 +1,845 @@
+"""The mcp tool: other MCP servers' tools behind this one LocalForge tool.
+
+Servers come from their own JSON file (mcp_servers_file). Each starts on first
+use, speaks MCP over stdio or Streamable HTTP, and stops when idle or when
+LocalForge exits. Tool lists are cached in memory and on disk, keyed by a hash
+of the server's entry, so search needs no start once a list is known.
+"""
+from __future__ import annotations
+import base64
+import difflib
+import hashlib
+import itertools
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import types
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from . import __version__
+from .errors import RuntimeFault
+from .job import adopt as job_adopt
+from .job import track as job_track
+from .processes import ProcessManager
+from .security import _env_denied, find_program
+
+ACTIONS = ("servers", "search", "describe", "call", "add", "remove", "stop")
+CLIENT_PROTOCOL = "2025-06-18"
+KNOWN_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+MAX_CALL_SECONDS = 280
+# search waits this long for servers it had to start to list their tools.
+SEARCH_START_SECONDS = 20
+LIST_SECONDS = 30
+# A server that failed to start is not started again by search for this long (call and describe do retry).
+RETRY_SECONDS = 60
+STDERR_LINES = 200
+REAP_SECONDS = 0.25
+FIELDS = {"type", "command", "args", "env", "cwd", "url", "headers", "description", "enabled", "per_session",
+          "timeout_seconds", "startup_timeout_seconds", "idle_seconds"}
+_VARIABLE = re.compile(r"\$\{([^}]+)\}")
+# cmd.exe runs a .cmd/.bat shim and reads these in its arguments as its own syntax.
+_CMD_SPECIAL = re.compile(r'[&|<>^%"\r\n]')
+_NONE = object()
+
+
+def _line(text, limit=300):
+    """text on one line, cut to limit characters."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _trim(text, limit):
+    if not isinstance(text, str):
+        return None
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _bad(name, message):
+    return RuntimeFault("invalid_config", f"mcp server {name}: {message}")
+
+
+def _strings(name, key, value, kind):
+    ok = (isinstance(value, list) and all(isinstance(item, str) for item in value) if kind is list else
+          isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()))
+    if not ok:
+        raise _bad(name, f"{key} must be {'a list of strings' if kind is list else 'an object of strings'}")
+    return value
+
+
+def _number(name, key, value, default, low, high, zero=False):
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value > high or value < low or (
+            value == low and not zero):
+        raise _bad(name, f"{key} must be a number of seconds, {'0 to' if zero else 'above ' + str(low) + ', up to'} "
+                         f"{high}")
+    return value
+
+
+def entry(name, raw):
+    """A server entry checked and filled with defaults; ${NAME} is expanded only at start."""
+    if not isinstance(name, str) or not name.strip():
+        raise RuntimeFault("invalid_config", "mcp server names must be non-empty strings")
+    if not isinstance(raw, dict):
+        raise _bad(name, "the entry must be an object")
+    unknown = sorted(set(raw) - FIELDS)
+    if unknown:
+        raise _bad(name, f"unknown field(s) {', '.join(unknown)}; known: {', '.join(sorted(FIELDS))}")
+    kind = raw.get("type") or ("http" if "url" in raw and "command" not in raw else "stdio")
+    kind = {"streamable-http": "http", "streamableHttp": "http"}.get(kind, kind)
+    if kind == "sse":
+        raise _bad(name, "the old SSE transport (type sse) is not supported; use the server's Streamable HTTP "
+                         "URL (often ending in /mcp) with type http")
+    if kind not in ("stdio", "http"):
+        raise _bad(name, f"type must be stdio or http, not {kind!r}")
+    spec = {"type": kind}
+    if kind == "stdio":
+        if not isinstance(raw.get("command"), str) or not raw["command"].strip():
+            raise _bad(name, "a stdio server needs command, e.g. \"npx\"")
+        spec["command"] = raw["command"]
+        spec["args"] = _strings(name, "args", raw.get("args", []), list)
+        spec["env"] = _strings(name, "env", raw.get("env", {}), dict)
+        if raw.get("cwd") is not None and not isinstance(raw["cwd"], str):
+            raise _bad(name, "cwd must be a folder path")
+        spec["cwd"] = raw.get("cwd")
+    else:
+        url = raw.get("url")
+        if not isinstance(url, str) or not re.match(r"https?://", url):
+            raise _bad(name, "an http server needs url, starting with https:// or http://")
+        spec["url"] = url
+        spec["headers"] = _strings(name, "headers", raw.get("headers", {}), dict)
+    description = raw.get("description", "")
+    if not isinstance(description, str):
+        raise _bad(name, "description must be a string")
+    spec["description"] = _line(description, 200)
+    for key, default in (("enabled", True), ("per_session", False)):
+        value = raw.get(key, default)
+        if not isinstance(value, bool):
+            raise _bad(name, f"{key} must be true or false")
+        spec[key] = value
+    spec["timeout_seconds"] = _number(name, "timeout_seconds", raw.get("timeout_seconds"), 120, 0, MAX_CALL_SECONDS)
+    spec["startup_timeout_seconds"] = _number(name, "startup_timeout_seconds", raw.get("startup_timeout_seconds"),
+                                              60, 0, MAX_CALL_SECONDS)
+    spec["idle_seconds"] = _number(name, "idle_seconds", raw.get("idle_seconds"), 600, 0, 10 ** 9, zero=True)
+    return spec
+
+
+def key_of(spec):
+    """Hash of what makes a server what it is (not its description), for the cache and for reloads."""
+    if spec is None:
+        return None
+    body = {k: v for k, v in spec.items() if k != "description"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def expand(name, spec):
+    """spec with ${NAME} in args, env, cwd, url and headers taken from LocalForge's environment."""
+    missing = []
+
+    def sub(text):
+        def one(match):
+            if match.group(1) in os.environ:
+                return os.environ[match.group(1)]
+            missing.append(match.group(1))
+            return match.group(0)
+        return _VARIABLE.sub(one, text) if isinstance(text, str) else text
+
+    live = dict(spec)
+    for key in ("cwd", "url"):
+        live[key] = sub(spec.get(key))
+    live["args"] = [sub(item) for item in spec.get("args", [])]
+    for key in ("env", "headers"):
+        live[key] = {k: sub(v) for k, v in spec.get(key, {}).items()}
+    if missing:
+        raise _bad(name, f"names unset environment variable(s): {', '.join(sorted(set(missing)))}")
+    return live
+
+
+def _script(name):
+    """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows), or None."""
+    if os.name != "nt":
+        return None
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(folder):
+            continue
+        for ext in (".cmd", ".bat"):
+            candidate = os.path.join(folder, name + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def program_for(name, command, args):
+    """The program a stdio entry runs: found as execute finds one, plus .cmd shims on Windows."""
+    if os.path.isabs(command) or "/" in command or "\\" in command:
+        found = command
+    else:
+        found = find_program(command) or _script(command)
+        if not found:
+            raise RuntimeFault("command_not_found", f"mcp server {name}: program not found on PATH: {command}")
+    if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
+        bad = next((item for item in args if _CMD_SPECIAL.search(item)), None)
+        if bad is not None:
+            raise _bad(name, f"{Path(found).name} runs through cmd.exe, which reads & | < > ^ % and quotes in "
+                             f"its arguments as commands ({bad!r}); point command at the program itself "
+                             "(e.g. node.exe and the script)")
+    return found
+
+
+class Failure(Exception):
+    """A request that got no result. kind: timeout, cancelled, server_exited, start_failed, server_error,
+    transport or auth."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind, self.message = kind, message
+
+
+class _Slot:
+    __slots__ = ("event", "reply")
+
+    def __init__(self):
+        self.event, self.reply = threading.Event(), None
+
+
+class Connection:
+    """JSON-RPC to one server: requests by id, answers to the server's own requests."""
+
+    pid = None
+
+    def __init__(self, name):
+        self.name = name
+        self._ids = itertools.count(1)
+        self._pending = {}
+        self._lock = threading.Lock()
+        self.dead = None  # why the connection is gone, once it is
+        self.instructions = None
+        self.protocol = None
+        self.on_list_changed = None
+        self.on_exit = None
+
+    def request(self, method, params, timeout, cancel=None):
+        request_id = next(self._ids)
+        slot = _Slot()
+        with self._lock:
+            if self.dead:
+                raise Failure("server_exited", self.dead)
+            self._pending[request_id] = slot
+        message = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        deadline = time.monotonic() + timeout
+        try:
+            self._send(message)
+            while not slot.event.wait(max(0.0, min(0.1, deadline - time.monotonic()))):
+                if self.dead:
+                    raise Failure("server_exited", self.dead)
+                if cancel is not None and cancel.is_set():
+                    raise Failure("cancelled", f"{method} was cancelled")
+                if time.monotonic() >= deadline:
+                    raise Failure("timeout", f"{self.name} did not answer {method} in {timeout:g} s")
+        except BaseException as e:
+            with self._lock:
+                self._pending.pop(request_id, None)
+            # MCP: never cancel initialize; a program stop (any BaseException) cancels too.
+            if not slot.event.is_set() and method != "initialize" and not self.dead:
+                try:
+                    self.notify("notifications/cancelled", {
+                        "requestId": request_id, "reason": e.message if isinstance(e, Failure) else "stopped"})
+                except Exception:
+                    pass
+            raise
+        with self._lock:
+            self._pending.pop(request_id, None)
+        reply = slot.reply
+        if "error" in reply:
+            error = reply["error"] if isinstance(reply["error"], dict) else {}
+            raise Failure("server_error", f"{error.get('message')} (JSON-RPC error {error.get('code')})")
+        result = reply.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def open(self, timeout):
+        result = self.request("initialize", {"protocolVersion": CLIENT_PROTOCOL, "capabilities": {},
+                                             "clientInfo": {"name": "localforge-hub", "version": __version__}},
+                              timeout)
+        version = result.get("protocolVersion")
+        if version not in KNOWN_PROTOCOLS:
+            raise Failure("start_failed", f"{self.name} speaks MCP {version!r}, which LocalForge does not know")
+        self.protocol = version
+        self.instructions = result.get("instructions") if isinstance(result.get("instructions"), str) else None
+        self.notify("notifications/initialized")
+
+    def list_tools(self, timeout=LIST_SECONDS):
+        tools, cursor = [], None
+        for _ in range(100):
+            result = self.request("tools/list", {"cursor": cursor} if cursor else None, timeout)
+            tools += [tool for tool in result.get("tools") or []
+                      if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+        return tools
+
+    def route(self, message):
+        """One message from the server: a reply to us, a request to answer, or a notification."""
+        if not isinstance(message, dict):
+            return
+        method = message.get("method")
+        if isinstance(method, str):
+            if "id" in message:
+                self._answer(message)
+            elif method == "notifications/tools/list_changed" and self.on_list_changed:
+                threading.Thread(target=self.on_list_changed, daemon=True).start()
+            return
+        with self._lock:
+            slot = self._pending.get(message.get("id"))
+        if slot is not None:
+            slot.reply = message
+            slot.event.set()
+
+    def _answer(self, message):
+        # LocalForge declares no client capabilities: no roots, sampling or elicitation.
+        if message["method"] == "ping":
+            reply = {"result": {}}
+        elif message["method"] == "roots/list":
+            reply = {"result": {"roots": []}}
+        else:
+            reply = {"error": {"code": -32601, "message": f"Method not found: {message['method']}"}}
+        try:
+            self._send({"jsonrpc": "2.0", "id": message["id"], **reply})
+        except Failure:
+            pass
+
+    def _die(self, why):
+        with self._lock:
+            if self.dead:
+                return
+            self.dead = why
+        if self.on_exit:
+            self.on_exit(why)
+
+    def notify(self, method, params=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        self._send(message)
+
+
+class Stdio(Connection):
+    def __init__(self, name, argv, cwd, env, processes, kill_children):
+        super().__init__(name)
+        self.stderr = deque(maxlen=STDERR_LINES)
+        self.noise = deque(maxlen=5)  # stdout lines that weren't JSON, for a failed start's error
+        self._write_lock = threading.Lock()
+        self.processes = processes
+        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, **ProcessManager._creation())
+        if kill_children:
+            job_adopt(self.proc.pid)
+        self.job = job_track(self.proc.pid)
+        self.pid = self.proc.pid
+        threading.Thread(target=self._read, name=f"localforge-hub-{name}", daemon=True).start()
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _read(self):
+        try:
+            for raw in self.proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    self.noise.append(_line(line.decode("utf-8", "replace"), 200))
+                    continue
+                self.route(message)
+        except (OSError, ValueError):
+            pass
+        try:
+            code = self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            code = None
+        self._die(f"the server exited (exit code {code})" + self.tail())
+
+    def _drain(self):
+        try:
+            for raw in self.proc.stderr:
+                self.stderr.append(raw.decode("utf-8", "replace").rstrip()[:500])
+        except (OSError, ValueError):
+            pass
+
+    def tail(self):
+        """The end of stderr, and stdout lines that weren't JSON, for an error message."""
+        parts = []
+        if self.stderr:
+            parts.append("stderr: " + " | ".join(list(self.stderr)[-5:]))
+        if self.noise:
+            parts.append("stdout (not JSON): " + " | ".join(self.noise))
+        return ("; " + "; ".join(parts)) if parts else ""
+
+    def _send(self, message):
+        data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._write_lock:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError) as e:
+                raise Failure("server_exited", f"cannot write to {self.name}: {e}" + self.tail())
+
+    def close(self):
+        with self._lock:
+            self.dead = self.dead or "stopped"
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        # The same tree stop process stop uses: a browser the server started goes too.
+        self.processes._terminate_tree(types.SimpleNamespace(proc=self.proc, job=self.job, pumps=[]), force=True)
+        if self.job is not None:
+            self.job.terminate()
+
+
+class _Instance:
+    """One running (or starting, or failed) copy of a server, for one session."""
+
+    def __init__(self, name, session, spec):
+        self.name, self.session, self.spec, self.key = name, session, spec, key_of(spec)
+        self.state, self.error, self.conn = "starting", None, None
+        self.ready = threading.Event()
+        self.last_used = time.monotonic()
+        self.failed_at = None
+        self.busy = 0
+
+
+class Hub:
+    def __init__(self, cfg, policy, processes, images, coerce):
+        self.cfg, self.policy, self.processes, self.images, self.coerce = cfg, policy, processes, images, coerce
+        if cfg.mcp_servers_file:
+            self.path = Path(cfg.mcp_servers_file)
+        else:
+            base = Path(cfg.config_path).parent if cfg.config_path else Path(cfg.workspace_root)
+            self.path = base / "localforge.mcp.json"
+        self.cache_path = Path(cfg.state_file).with_name(".localforge-mcp-cache.json") if cfg.state_file else None
+        self._lock = threading.RLock()
+        self._cache_lock = threading.Lock()
+        self.instances = {}
+        self.specs, self.problems, self.names = {}, {}, []
+        self.file_error = None
+        self._stamp = _NONE
+        self._reaper = None
+        self.cache = self._load_cache()
+        self.reload()
+        # Fixed until restart: Quick reads tool descriptions once.
+        self.summary = "; ".join(f"{name}: {self.specs[name]['description']}"
+                                 if name in self.specs and self.specs[name]["description"] else name
+                                 for name in self.names) or "none yet (add one with action add)"
+
+    # Config
+
+    def reload(self):
+        """Re-read the servers file when it changed; stop servers whose entry changed or vanished."""
+        try:
+            info = os.stat(self.path)
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            stamp = None
+        with self._lock:
+            if stamp == self._stamp:
+                return
+            self._stamp = stamp
+            specs, problems, names, self.file_error = {}, {}, [], None
+            if stamp is not None:
+                try:
+                    data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                    servers = data.get("mcpServers", data.get("servers", {})) if isinstance(data, dict) else None
+                    if not isinstance(servers, dict):
+                        raise ValueError('expected {"mcpServers": {"name": {...}}}')
+                except (OSError, ValueError) as e:
+                    self.file_error = f"the servers file {self.path} can't be used: {e}"
+                    servers = {}
+                for name, raw in servers.items():
+                    names.append(name)
+                    try:
+                        specs[name] = entry(name, raw)
+                    except RuntimeFault as e:
+                        problems[name] = e.message
+            self.specs, self.problems, self.names = specs, problems, names
+            stale = [inst for inst in self.instances.values()
+                     if key_of(specs.get(inst.name)) != inst.key or not specs[inst.name]["enabled"]]
+        for inst in stale:
+            self._stop(inst)
+
+    def _spec(self, name):
+        if not isinstance(name, str) or not name:
+            raise RuntimeFault("invalid_arguments", "server is required: a server name from action servers")
+        if name in self.problems:
+            raise RuntimeFault("invalid_config", self.problems[name])
+        if name not in self.specs:
+            known = ", ".join(self.names) or "none"
+            raise RuntimeFault("unknown_server", f"Unknown mcp server: {name}. Known servers: {known}. "
+                                                 f"Add one with action add, or edit {self.path}.")
+        spec = self.specs[name]
+        if not spec["enabled"]:
+            raise RuntimeFault("server_disabled", f"mcp server {name} is disabled (enabled: false in {self.path})")
+        return spec
+
+    # Tool-list cache
+
+    def _load_cache(self):
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8")) if self.cache_path else {}
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _store(self, inst, tools, instructions):
+        with self._cache_lock:
+            self.cache[inst.key] = {"tools": tools, "instructions": instructions, "at": time.time()}
+            if not self.cache_path:
+                return
+            # Entries no configured server has any more go.
+            keep = {key_of(spec) for spec in self.specs.values()} | {inst.key}
+            data = {key: value for key, value in self.cache.items() if key in keep}
+            temp = self.cache_path.with_name(self.cache_path.name + ".tmp")
+            try:
+                temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(temp, self.cache_path)
+            except OSError:
+                pass  # the cache in memory still works
+
+    # Lifecycle
+
+    def _instance(self, name, session="default", retry=True):
+        """The server's instance for session, started if it isn't running; checks run here, the start in a thread."""
+        spec = self._spec(name)
+        session = session if spec["per_session"] else "default"
+        with self._lock:
+            inst = self.instances.get((name, session))
+            if inst is not None and (inst.state in ("starting", "running") or not retry):
+                inst.last_used = time.monotonic()
+                return inst
+            live = expand(name, spec)
+            if spec["type"] == "http":
+                if self.cfg.network == "disabled":
+                    raise RuntimeFault("network_denied", f"mcp server {name} is an http server, and network is "
+                                                         "disabled in the LocalForge config")
+                plan = (live,)
+            else:
+                argv = [program_for(name, live["command"], live["args"]), *live["args"]]
+                cwd = live["cwd"] or self.cfg.workspace_root
+                if not Path(cwd).is_dir():
+                    raise _bad(name, f"cwd is not a folder: {cwd}")
+                # The same mode and network checks execute makes.
+                self.policy.authorize_command(argv, cwd, False)
+                env = {k: v for k, v in os.environ.items() if not _env_denied(self.cfg, k)}
+                env.update({k: str(v) for k, v in self.cfg.extra_environment.items()
+                            if not _env_denied(self.cfg, k)})
+                env.update(live["env"])
+                plan = (argv, cwd, env)
+            inst = _Instance(name, session, spec)
+            self.instances[(name, session)] = inst
+            if self._reaper is None:
+                self._reaper = threading.Thread(target=self._reap, name="localforge-hub-idle", daemon=True)
+                self._reaper.start()
+        threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
+        return inst
+
+    def _start(self, inst, plan):
+        try:
+            if inst.spec["type"] == "http":
+                conn = Http(inst.name, plan[0])
+            else:
+                conn = Stdio(inst.name, *plan, self.processes, self.cfg.kill_children_on_exit)
+            conn.on_exit = lambda why: self._failed(inst, why)
+            inst.conn = conn
+            try:
+                conn.open(inst.spec["startup_timeout_seconds"])
+                tools = conn.list_tools()
+            except Failure as e:
+                raise Failure(e.kind, e.message + (conn.tail() if hasattr(conn, "tail") and
+                                                   e.kind != "server_exited" else ""))
+            self._store(inst, tools, conn.instructions)
+            conn.on_list_changed = lambda: self._refresh(inst)
+            with self._lock:
+                if inst.state == "starting":
+                    inst.state = "running"
+        except Failure as e:
+            self._failed(inst, e.message)
+        except Exception as e:  # Popen's OSError, say
+            self._failed(inst, f"{type(e).__name__}: {e}")
+        finally:
+            inst.ready.set()
+
+    def _refresh(self, inst):
+        try:
+            self._store(inst, inst.conn.list_tools(), inst.conn.instructions)
+        except Failure:
+            pass
+
+    def _failed(self, inst, why):
+        with self._lock:
+            if inst.state == "stopped":
+                return
+            inst.state, inst.error, inst.failed_at = "failed", _line(why, 500), time.monotonic()
+        if inst.conn is not None:
+            threading.Thread(target=inst.conn.close, daemon=True).start()
+
+    def _stop(self, inst):
+        with self._lock:
+            if self.instances.get((inst.name, inst.session)) is inst:
+                del self.instances[(inst.name, inst.session)]
+            inst.state = "stopped"
+        if inst.conn is not None:
+            inst.conn.close()
+
+    def _reap(self):
+        while True:
+            time.sleep(REAP_SECONDS)
+            now = time.monotonic()
+            with self._lock:
+                idle = [inst for inst in self.instances.values()
+                        if inst.state == "running" and not inst.busy and inst.spec["idle_seconds"]
+                        and now - inst.last_used > inst.spec["idle_seconds"]]
+            for inst in idle:
+                self._stop(inst)
+
+    def close_all(self):
+        with self._lock:
+            every = list(self.instances.values())
+        for inst in every:
+            try:
+                self._stop(inst)
+            except Exception:
+                pass
+
+    def _ready(self, inst, timeout, cancel=None):
+        deadline = time.monotonic() + timeout
+        while not inst.ready.wait(0.1):
+            if cancel is not None and cancel.is_set():
+                raise Failure("cancelled", "the call was cancelled while the server started")
+            if time.monotonic() >= deadline:
+                raise Failure("timeout", f"{inst.name} is still starting after {timeout:g} s; try again shortly")
+        if inst.state != "running":
+            raise Failure("start_failed", inst.error or f"{inst.name} is {inst.state}")
+        return inst.conn
+
+    def _tools(self, name, cancel=None):
+        spec = self._spec(name)
+        cached = self.cache.get(key_of(spec))
+        if cached is None:
+            try:
+                self._ready(self._instance(name), spec["startup_timeout_seconds"] + LIST_SECONDS, cancel)
+            except Failure as e:
+                raise RuntimeFault(e.kind, f"mcp server {name} could not list its tools: {e.message}")
+            cached = self.cache[key_of(spec)]
+        return cached["tools"]
+
+    @staticmethod
+    def _find(name, tools, tool):
+        if not isinstance(tool, str) or not tool:
+            raise RuntimeFault("invalid_arguments", "tool is required: a tool name from action search")
+        found = next((item for item in tools if item["name"] == tool), None)
+        if found is None:
+            names = [item["name"] for item in tools]
+            hint = difflib.get_close_matches(tool, names, n=3, cutoff=0.5)
+            raise RuntimeFault("unknown_tool", f"mcp server {name} has no tool {tool}."
+                                               + (f" Did you mean {', '.join(hint)}?" if hint else "")
+                                               + f" Its tools: {', '.join(names[:40]) or 'none'}.")
+        return found
+
+    # Actions
+
+    def run(self, action, server=None, tool=None, arguments=None, query=None, limit=None, timeout_seconds=None,
+            session=None, name=None, cancel=None):
+        if action not in ACTIONS:
+            raise RuntimeFault("invalid_action", f"Unknown mcp action: {action}. Actions: {', '.join(ACTIONS)}")
+        if session is not None and not isinstance(session, str):
+            raise RuntimeFault("invalid_arguments", "session must be a string")
+        self.reload()
+        if action == "servers":
+            return self.servers()
+        if self.file_error:
+            raise RuntimeFault("invalid_config", self.file_error)
+        if action == "search":
+            return self.search(query or "", server, limit, cancel)
+        if action == "describe":
+            return {"server": server, **self._find(server, self._tools(server, cancel), tool)}
+        if action == "call":
+            return self.call(server, tool, arguments, timeout_seconds, session or "default", cancel)
+        raise RuntimeFault("invalid_action", f"mcp {action} is not available yet")
+
+    def servers(self):
+        rows = []
+        for name in self.names:
+            row = {"name": name}
+            spec = self.specs.get(name)
+            if spec is None:
+                row.update(state="failed", last_error=self.problems[name])
+                rows.append(row)
+                continue
+            insts = [inst for (owner, _), inst in self.instances.items() if owner == name]
+            states = [inst.state for inst in insts]
+            state = next((s for s in ("running", "starting", "failed") if s in states), "stopped")
+            row.update(type=spec["type"], description=spec["description"], enabled=spec["enabled"],
+                       per_session=spec["per_session"], state=state)
+            pids = [inst.conn.pid for inst in insts if inst.state == "running" and inst.conn and inst.conn.pid]
+            if spec["per_session"] and insts:
+                row["sessions"] = sorted(inst.session for inst in insts if inst.state in ("running", "starting"))
+            if pids:
+                row["pid"] = pids[0] if len(pids) == 1 else pids
+            errors = [inst for inst in insts if inst.error]
+            if errors:
+                row["last_error"] = max(errors, key=lambda inst: inst.failed_at or 0).error
+            cached = self.cache.get(key_of(spec))
+            if cached:
+                row["tools"] = len(cached["tools"])
+                row["listed_at"] = datetime.fromtimestamp(cached["at"], timezone.utc).isoformat(timespec="seconds")
+                if cached.get("instructions"):
+                    row["instructions"] = _trim(cached["instructions"], 500)
+            rows.append(row)
+        return {"file": str(self.path), **({"error": self.file_error} if self.file_error else {}), "servers": rows}
+
+    def search(self, query, server=None, limit=None, cancel=None):
+        if not isinstance(query, str):
+            raise RuntimeFault("invalid_arguments", "query must be a string")
+        limit = max(1, min(int(limit or 10), 50))
+        if server is not None:
+            self._spec(server)
+            names = [server]
+        else:
+            names = [name for name in self.names if name in self.specs and self.specs[name]["enabled"]]
+        pending, started = [], []
+        for name in names:
+            if key_of(self.specs[name]) in self.cache:
+                continue
+            inst = self.instances.get((name, "default"))
+            recent = inst is not None and inst.state == "failed" and time.monotonic() - inst.failed_at < RETRY_SECONDS
+            try:
+                started.append(self._instance(name, retry=not recent))
+            except RuntimeFault as e:
+                pending.append({"server": name, "state": "failed", "error": e.message})
+        deadline = time.monotonic() + SEARCH_START_SECONDS
+        for inst in started:
+            # All were started at once, so they share one wait.
+            while not inst.ready.wait(max(0.0, min(0.1, deadline - time.monotonic()))):
+                if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+                    break
+        for inst in started:
+            if inst.key not in self.cache:
+                pending.append({"server": inst.name, "state": inst.state,
+                                **({"error": inst.error} if inst.error else {})})
+        words = [word for word in re.split(r"[^a-z0-9]+", query.lower()) if word]
+        phrase = query.strip().lower()
+        scored = []
+        for order, name in enumerate(names):
+            cached = self.cache.get(key_of(self.specs[name]))
+            for position, tool in enumerate(cached["tools"] if cached else []):
+                tool_name = tool["name"].lower()
+                other = " ".join(str(tool.get(key) or "") for key in ("description", "title")).lower()
+                if tool.get("annotations"):
+                    other += " " + json.dumps(tool["annotations"]).lower()
+                score = 1000 if phrase in (tool_name, f"{name.lower()}.{tool_name}") else 0
+                for word in words:
+                    score += 3 * (word in tool_name) + 2 * (word in name.lower()) + (word in other)
+                if score or not words:
+                    scored.append((-score, order, position, name, tool))
+        scored.sort(key=lambda item: item[:3])
+        chosen = scored[:limit]
+        hits = []
+        for _, _, _, name, tool in chosen:
+            hit = {"server": name, "tool": tool["name"]}
+            if tool.get("title"):
+                hit["title"] = tool["title"]
+            hit["description"] = _trim(tool.get("description") or "", 300)
+            if len(chosen) <= 10:
+                hit["inputSchema"] = tool.get("inputSchema") or {}
+            hits.append(hit)
+        instructions = {}
+        for hit in hits:
+            text = self.cache[key_of(self.specs[hit["server"]])].get("instructions")
+            if text and hit["server"] not in instructions:
+                instructions[hit["server"]] = _trim(text, 2000)
+        reply = {"hits": hits, "instructions": instructions}
+        if len(scored) > limit:
+            reply["more"] = len(scored) - limit
+        if pending:
+            reply["pending"] = pending
+        return reply
+
+    def call(self, server, tool, arguments, timeout_seconds, session, cancel):
+        spec = self._spec(server)
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise RuntimeFault("invalid_arguments", "arguments must be an object (or a JSON string of one)")
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or
+                                            not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0):
+            raise RuntimeFault("invalid_arguments", "timeout_seconds must be a positive number")
+        limit = min(float(timeout_seconds or spec["timeout_seconds"]), MAX_CALL_SECONDS)
+        deadline = time.monotonic() + limit
+        inst = self._instance(server, session)
+        with self._lock:
+            inst.busy += 1
+        try:
+            conn = self._ready(inst, limit, cancel)
+            definition = self._find(server, self.cache[inst.key]["tools"], tool)
+            errors = []
+            properties = (definition.get("inputSchema") or {}).get("properties")
+            if isinstance(properties, dict):
+                arguments = self.coerce(properties, arguments, "arguments.", errors)
+            if errors:
+                raise RuntimeFault("invalid_arguments", "Invalid argument value(s): " + "; ".join(errors) + ".")
+            result = conn.request("tools/call", {"name": tool, "arguments": arguments},
+                                  max(0.0, deadline - time.monotonic()), cancel)
+        except Failure as e:
+            return {"success": False, "error_type": e.kind, "error": e.message}
+        finally:
+            with self._lock:
+                inst.busy -= 1
+                inst.last_used = time.monotonic()
+        return self._result(result)
+
+    def _result(self, result):
+        out = {"success": not result.get("isError")}
+        texts, resources, images, notes = [], [], [], []
+        for block in result.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                texts.append(str(block.get("text", "")))
+            elif kind == "image":
+                images.append(block)
+            elif kind == "audio":
+                notes.append("An audio block was left out: the hub passes no audio.")
+            else:
+                resources.append(block)
+        parsed = _NONE
+        if len(texts) == 1:
+            try:
+                parsed = json.loads(texts[0])
+            except ValueError:
+                pass
+        # One copy only: every byte the model reads costs tokens.
+        if "structuredContent" in result:
+            out["structuredContent"] = result["structuredContent"]
+            if parsed is not _NONE and parsed == result["structuredContent"]:
+                texts = []
+        elif parsed is not _NONE:
+            out["value"] = parsed
+            texts = []
+        if texts:
+            out["content"] = texts
+        if resources:
+            out["resources"] = resources
+        if notes:
+            out["note"] = " ".join(notes)
+        return out

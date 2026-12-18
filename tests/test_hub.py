@@ -1,0 +1,161 @@
+"""The mcp tool: other MCP servers' tools behind one LocalForge tool."""
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from agent_runtime.errors import RuntimeFault
+from test_runtime import make
+
+FAKE = str(Path(__file__).with_name("fake_mcp_server.py"))
+made = []
+
+
+@pytest.fixture(autouse=True)
+def stop_hub_servers():
+    yield
+    while made:
+        made.pop().cleanup()
+
+
+def hub(tmp_path, servers, key="mcpServers", **kwargs):
+    path = tmp_path / "localforge.mcp.json"
+    path.write_text(json.dumps({key: servers}))
+    kwargs.setdefault("mcp_servers_file", str(path))
+    kwargs.setdefault("state_file", str(tmp_path / "state.json"))
+    server = make(tmp_path, **kwargs)
+    made.append(server)
+    return server
+
+
+def fake(**extra):
+    return {"command": sys.executable, "args": ["-u", FAKE], **extra}
+
+
+def mcp(lf, **args):
+    return lf.call("mcp", args)
+
+
+def entry(server, name):
+    return next(item for item in mcp(server, action="servers")["servers"] if item["name"] == name)
+
+
+def test_servers_lists_the_config_without_starting_anything(tmp_path):
+    server = hub(tmp_path, {"fake": fake(description="A fake server."),
+                            "web": {"url": "https://example.invalid/mcp", "enabled": False}})
+    fake_entry, web = entry(server, "fake"), entry(server, "web")
+    assert fake_entry["type"] == "stdio" and fake_entry["description"] == "A fake server."
+    assert fake_entry["state"] == "stopped" and fake_entry["enabled"] is True and fake_entry["per_session"] is False
+    assert web["type"] == "http" and web["enabled"] is False
+
+
+def test_the_vs_code_servers_key_works_too(tmp_path):
+    server = hub(tmp_path, {"fake": fake()}, key="servers")
+    assert entry(server, "fake")["type"] == "stdio"
+
+
+def test_search_starts_the_server_lists_every_page_and_ranks_by_name_first(tmp_path):
+    server = hub(tmp_path, {"fake": fake(description="Test tools.")})
+    found = mcp(server, action="search", query="screenshot")
+    assert found["hits"][0]["server"] == "fake" and found["hits"][0]["tool"] == "screenshot"
+    assert "inputSchema" in found["hits"][0]
+    assert found["instructions"] == {"fake": "Fake server: use echo to test."}
+    assert entry(server, "fake")["state"] == "running" and entry(server, "fake")["tools"] == 10
+    # A word in the name beats the same word in a description; an exact name comes first.
+    assert mcp(server, action="search", query="add numbers")["hits"][0]["tool"] == "add_numbers"
+    assert mcp(server, action="search", query="echo")["hits"][0]["tool"] == "echo"
+    assert mcp(server, action="search", query="nothing-like-this")["hits"] == []
+    # An empty query lists the server's tools, across all three pages.
+    assert len(mcp(server, action="search", query="", server="fake", limit=50)["hits"]) == 10
+
+
+def test_schemas_come_inline_only_for_ten_hits_or_fewer(tmp_path):
+    server = hub(tmp_path, {"one": fake(), "two": fake()})
+    hits = mcp(server, action="search", query="", limit=50)["hits"]
+    assert len(hits) == 20 and not any("inputSchema" in hit for hit in hits)
+    assert all(len(hit["description"]) <= 300 for hit in hits)
+    hits = mcp(server, action="search", query="", server="one")["hits"]
+    assert len(hits) == 10 and all("inputSchema" in hit for hit in hits)
+
+
+def test_describe_gives_the_whole_tool(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    tool = mcp(server, action="describe", server="fake", tool="add_numbers")
+    assert tool["title"] == "Adder" and tool["inputSchema"]["properties"]["a"] == {"type": "integer"}
+    with pytest.raises(RuntimeFault, match="echo"):
+        mcp(server, action="describe", server="fake", tool="ecko")
+
+
+def test_call_returns_text_json_and_errors(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "hi"}) == {
+        "success": True, "content": ["hi"]}
+    added = mcp(server, action="call", server="fake", tool="add_numbers", arguments={"a": 1, "b": 2})
+    # One JSON text block comes back parsed, once.
+    assert added == {"success": True, "value": {"sum": 3, "loud": None, "tags": None}}
+    failed = mcp(server, action="call", server="fake", tool="fail")
+    assert failed["success"] is False and failed["content"] == ["it broke"]
+    mixed = mcp(server, action="call", server="fake", tool="mixed")
+    assert mixed["structuredContent"] == {"n": 1}
+    assert [item["type"] for item in mixed["resources"]] == ["resource_link", "resource"]
+    assert "audio" in mixed["note"]
+
+
+def test_an_unknown_server_names_the_known_ones(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    with pytest.raises(RuntimeFault, match="Known servers: fake"):
+        mcp(server, action="call", server="nope", tool="echo")
+
+
+def test_arguments_sent_as_text_are_fixed_to_the_tool_schema(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    added = mcp(server, action="call", server="fake", tool="add_numbers",
+                arguments=json.dumps({"a": "2", "b": "3", "loud": "true", "tags": '["x"]'}))
+    assert added["value"] == {"sum": 5, "loud": True, "tags": ["x"]}
+
+
+def test_server_requests_get_answers(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    asked = mcp(server, action="call", server="fake", tool="ask_client")["value"]
+    assert asked["ping"] == {} and asked["roots"] == {"roots": []} and asked["sampling"]["code"] == -32601
+
+
+def test_list_changed_refreshes_the_tool_list(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    def names():
+        return [hit["tool"] for hit in mcp(server, action="search", query="late")["hits"]]
+    assert "late" not in names()
+    mcp(server, action="call", server="fake", tool="grow")
+    for _ in range(50):
+        if "late" in names():
+            break
+        time.sleep(0.1)
+    assert names()[0] == "late"
+
+
+def test_a_server_that_fails_to_start_shows_why(tmp_path):
+    broken = {"command": sys.executable, "args": ["-c", "print('oops, no MCP here'); import sys; sys.exit(1)"]}
+    server = hub(tmp_path, {"broken": broken, "fake": fake()})
+    found = mcp(server, action="search", query="echo")
+    assert found["hits"][0]["server"] == "fake"
+    assert [item["server"] for item in found["pending"]] == ["broken"]
+    assert found["pending"][0]["state"] == "failed"
+    assert "oops, no MCP here" in entry(server, "broken")["last_error"]
+
+
+def test_bad_entries_are_refused_with_a_clear_message(tmp_path, monkeypatch):
+    monkeypatch.delenv("HUB_TEST_UNSET", raising=False)
+    server = hub(tmp_path, {"old": {"type": "sse", "url": "https://example.invalid/sse"},
+                            "unset": fake(env={"X": "${HUB_TEST_UNSET}"})})
+    assert "sse" in entry(server, "old")["last_error"] and entry(server, "old")["state"] == "failed"
+    with pytest.raises(RuntimeFault, match="HUB_TEST_UNSET"):
+        mcp(server, action="call", server="unset", tool="echo")
+
+
+def test_mcp_is_listed_with_the_configured_servers_and_can_be_turned_off(tmp_path):
+    server = hub(tmp_path, {"fake": fake(description="A fake server.")})
+    tool = next(item for item in server.tools() if item["name"] == "mcp")
+    assert "search" in tool["description"] and tool["description"].endswith("fake: A fake server.")
+    off = make(tmp_path, mcp_hub=False)
+    assert "mcp" not in [item["name"] for item in off.tools()]

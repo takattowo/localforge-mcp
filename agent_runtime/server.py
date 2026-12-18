@@ -22,6 +22,7 @@ from .errors import RuntimeFault
 from .security import PathPolicy, Policy, READ_ACTIONS
 from .processes import ProcessManager
 from .capabilities import Capabilities, IMAGE_KEY, _clip
+from .hub import ACTIONS as MCP_ACTIONS, Hub
 from . import program
 from .state import StateStore
 from .todos import TodoStore
@@ -36,6 +37,7 @@ STDOUT_WRITE_TIMEOUT_SECONDS = 30
 MAX_PENDING_REQUESTS = 128
 # A read's image goes only in a tools/call reply's own content; batch and program results are JSON.
 NESTED_IMAGE_NOTE = "Call filesystem read directly to see the image: batch and program results carry no images."
+NESTED_MCP_IMAGE_NOTE = "Call mcp call directly to see the image(s): batch and program results carry no images."
 # Sent in the initialize result; MCP clients may show it to the model.
 INSTRUCTIONS = (
     "LocalForge rules: "
@@ -455,7 +457,7 @@ SCHEMAS = {
         "calls": {"type": "array", "minItems": 1, "maxItems": 16,
             "description": "Tool calls to run in parallel (or in order, with sequential), e.g. [{\"tool\": \"search\", \"arguments\": {\"query\": \"todo\"}}, {\"tool\": \"git\", \"arguments\": {\"action\": \"status\"}}].",
             "items": {"type": "object", "properties": {
-                "tool": {"type": "string", "description": "Tool to run: workspace, filesystem, search, multi_search, git, execute, or process. bash/shell/powershell/cmd run as execute (string commands in the configured default_shell, not that shell) and grep/rg as search, with a note."},
+                "tool": {"type": "string", "description": "Tool to run: workspace, filesystem, search, multi_search, git, execute, process, or mcp. bash/shell/powershell/cmd run as execute (string commands in the configured default_shell, not that shell) and grep/rg as search, with a note."},
                 "arguments": {"type": "object", "description": "Arguments for the tool; same shape as a tools/call request."},
                 "label": {"type": "string", "description": "Optional label echoed back with this call's result."}},
                 "required": ["tool"]}},
@@ -466,6 +468,17 @@ SCHEMAS = {
         "timeout_seconds": {"type": "number", "description": "Time limit for this program in seconds (default {program_timeout}, max {program_max_timeout})."},
         "session": {"type": "string", "description": "Whose kept values the program gets (default \"default\"); background tasks pass a unique one."}},
         "required": ["code"]},
+    "mcp": {"type": "object", "properties": {
+        "action": {"enum": list(MCP_ACTIONS), "description": "servers: every configured server with its state, tool count, last error and instructions. search: tools across servers by query words (optional server, limit default 10, max 50). describe: one tool's full definition (server, tool). call: run a tool (server, tool, arguments). add: write an entry to the servers file (name, server: the entry object). remove: delete one (name) and stop it. stop: stop a running server (server, optional session)."},
+        "server": {"description": "Server name, as servers and search show it. For add, the entry object instead: {\"command\": \"npx\", \"args\": [...], \"env\": {...}, \"cwd\": ...} or {\"url\": \"https://.../mcp\", \"headers\": {\"Authorization\": \"Bearer ${TOKEN_VAR}\"}}, plus optional description, enabled, per_session, timeout_seconds, startup_timeout_seconds, idle_seconds; ${NAME} expands from LocalForge's environment.", "oneOf": [{"type": "string"}, {"type": "object"}]},
+        "tool": {"type": "string", "description": "Tool name on that server, as search shows it."},
+        "arguments": {"type": "object", "description": "The tool's arguments, matching its inputSchema."},
+        "query": {"type": "string", "description": "search: words to look for in tool names, server names and descriptions, e.g. \"navigate screenshot\"; empty lists a server's tools."},
+        "limit": {"type": "integer", "description": "search: most hits, default 10, max 50."},
+        "timeout_seconds": {"type": "number", "description": "call: seconds to wait, default the server's timeout_seconds (120), max 280."},
+        "session": {"type": "string", "description": "Instance of a per_session server to use (default \"default\"); background tasks pass a unique one, the same on every call."},
+        "name": {"type": "string", "description": "add and remove: the server's name in the servers file."}},
+        "required": ["action"]},
 }
 DESCRIPTIONS = {
     "workspace": "Inspect workspace, Git root and repo state (branch, dirty, recent_commits; not in modes that forbid running git), or change runtime current directory. Call get once at the start of a task: it also returns the project's AGENTS.md/CLAUDE.md rules (project_instructions, from the Git root down to the cwd, outermost first), which you must follow; set_cwd returns them for the new folder too.",
@@ -483,6 +496,16 @@ DESCRIPTIONS = {
         "Edit files only through lf.filesystem: open(), os, shutil and subprocess skip LocalForge's checks. print() goes to logs; os.system and uncaptured subprocess output can break the reply channel.\n"
         "keep(name=value): pickled copies, ready variables in the session's later programs (sets stay sets; functions and classes a program defines can't be kept); forget(name, ...?) drops. Background tasks: pass a unique session.\n"
         "Limits: {program_timeout} s (timeout_seconds, up to {program_max_timeout}), {program_max_calls} calls; a blocking call outside lf (time.sleep) can't be stopped until it returns. Reply: ok, value|error, logs, warnings, kept, calls [{tool, status, input}] (interrupted may still finish); if ok, completed calls only as completed {tool: n}. Over 30000 bytes: spilled {path, bytes}, a 4000-byte preview, the first and last 5 calls (all in the file); or return less."),
+    "mcp": (
+        "Use the tools of other MCP servers (LocalForge's hub servers file) through this one tool. "
+        "First search (query words, e.g. \"navigate screenshot\"; optional server), then call with server, tool and "
+        "arguments (an object). search includes each hit's inputSchema when 10 or fewer come back, and each server's "
+        "instructions; else describe (server, tool) gives the schema. servers lists every server with its state and "
+        "last error. Servers start on first use and stop when idle; stop frees one (a browser, say). A per_session "
+        "server runs one instance per session: pass the same unique session (your task name) on every call. call "
+        "returns success, content (text blocks) or value (one JSON block, parsed), structuredContent and resources; "
+        "images come back on direct calls only, not in batch or program. add (name, server: the entry object) and "
+        "remove (name) change the servers file. Configured servers: {mcp_servers}"),
 }
 
 # Filled into the execute description from default_shell.
@@ -529,6 +552,8 @@ def _switch_off_surface():
         " Several searches: use multi_search (or batch) in one call, not one search per turn.",
         " Several patterns: one regex with | and fixed_string false (e.g. \"foo|bar\"), or several searches sent "
         "in the same turn."))
+    descriptions["mcp"] = _cut(descriptions["mcp"], (
+        "resources; images come back on direct calls only, not in batch or program.", "resources and images."))
     return schemas, descriptions
 
 SWITCH_OFF_SCHEMAS, SWITCH_OFF_DESCRIPTIONS = _switch_off_surface()
@@ -540,6 +565,9 @@ class Server:
         self.schemas = SCHEMAS if advanced else SWITCH_OFF_SCHEMAS
         self.descriptions = DESCRIPTIONS if advanced else SWITCH_OFF_DESCRIPTIONS
         self.instructions = INSTRUCTIONS if advanced else SWITCH_OFF_INSTRUCTIONS
+        if not cfg.mcp_hub:
+            self.schemas = {name: schema for name, schema in self.schemas.items() if name != "mcp"}
+            self.descriptions = {name: text for name, text in self.descriptions.items() if name != "mcp"}
         if cfg.require_absolute_paths:
             self.instructions = self.instructions.replace("Long runs", ABSOLUTE_RULE + "Long runs", 1)
         self.paths = PathPolicy(cfg)
@@ -548,6 +576,7 @@ class Server:
         self.state = StateStore(cfg.state_file) if cfg.state_file else None
         self.cap = Capabilities(cfg, self.paths, self.policy, self.processes, self.state)
         self.todos = TodoStore(self.state)
+        self.hub = Hub(cfg, self.policy, self.processes, self.cap.images, _coerce_fields) if cfg.mcp_hub else None
         # The program tool's keep() values, shared by every session's programs.
         self.kept = program.Kept()
         # tools/call requests in flight, by JSON request id: notifications/cancelled sets the event, and the
@@ -571,6 +600,8 @@ class Server:
             self._client_log(level, message)
 
     def cleanup(self):
+        if self.hub is not None:
+            self.hub.close_all()
         self.processes.cleanup()
         self.pool.shutdown(wait=False)
 
@@ -580,7 +611,8 @@ class Server:
                  # A default over the most a program may ask for is that most, which is what a run gets.
                  "{program_timeout}": f"{min(cfg.program_timeout_seconds, cfg.program_max_timeout_seconds):g}",
                  "{program_max_timeout}": f"{cfg.program_max_timeout_seconds:g}",
-                 "{program_max_calls}": str(cfg.program_max_calls)}
+                 "{program_max_calls}": str(cfg.program_max_calls),
+                 "{mcp_servers}": self.hub.summary if self.hub else ""}
 
         def fill(text):
             for key, value in fills.items():
@@ -612,6 +644,7 @@ class Server:
         "batch": ("calls", "sequential"),
         "todo": ("action", "id", "title", "status"),
         "program": ("code", "timeout_seconds", "session"),
+        "mcp": ("action", "server", "tool", "arguments", "query", "limit", "timeout_seconds", "session", "name"),
     }
 
     # Model-facing aliases: Quick's model is not trained on these
@@ -700,7 +733,7 @@ class Server:
             value = self._dispatch(name, arguments)
             if not images and isinstance(value, dict) and IMAGE_KEY in value:
                 del value[IMAGE_KEY]
-                self.cap._noted(value, NESTED_IMAGE_NOTE)
+                self.cap._noted(value, NESTED_MCP_IMAGE_NOTE if name == "mcp" else NESTED_IMAGE_NOTE)
             return value
         except RuntimeFault as e:
             fault, failure = e.code, e
@@ -771,6 +804,8 @@ class Server:
         if name == "git" and action == "run" and isinstance(args, list) and args:
             if isinstance(args[0], str) and not args[0].startswith("-"):
                 logged["git_command"] = word(args[0])
+        if name == "mcp" and isinstance(arguments.get("server"), str):
+            logged["server"] = word(arguments["server"])
         return logged
 
     @staticmethod
@@ -836,6 +871,7 @@ class Server:
         if name == "execute": return self.cap.execute(**args, cancel=getattr(self._request, "cancel", None))
         if name == "todo": return self._todo(args)
         if name == "program": return program.run(self, **args, cancel=getattr(self._request, "cancel", None))
+        if name == "mcp": return self.hub.run(**args, cancel=getattr(self._request, "cancel", None))
         action = args.pop("action")
         required_by_action = {
             "start": ["command"], "read": ["process_id"], "wait": ["process_id"], "write": ["process_id", "text"],
@@ -1093,7 +1129,7 @@ class Server:
                 # MCP: the receiver of a cancel sends no reply to that request.
                 return None
             # An image goes in its own content block, after the text.
-            image = value.pop(IMAGE_KEY, None) if isinstance(value, dict) else None
+            images = value.pop(IMAGE_KEY, None) if isinstance(value, dict) else None
             # Compact separators: the model reads this text, so every
             # byte costs tokens. structuredContent repeats the whole
             # result; Quick showed both copies on failed calls, so it
@@ -1101,7 +1137,8 @@ class Server:
             text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             value, text = self._fit_result(params["name"], value, text)
             result = {"content": [{"type": "text", "text": text}]}
-            if image:
+            # filesystem read gives one image, mcp call a list.
+            for image in images if isinstance(images, list) else [images] if images else []:
                 result["content"].append({"type": "image", **image})
             if params["name"] == "program" and value.get("ok") is False:
                 result["isError"] = True

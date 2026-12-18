@@ -6,6 +6,8 @@ __pycache__/
 build/
 dist/
 localforge.json
+localforge.mcp.json
+.localforge-mcp-cache.json
 .localforge-state.json
 .localforge-calls.jsonl
 .superpowers/

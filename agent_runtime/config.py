@@ -79,6 +79,10 @@ class Config:
     require_absolute_paths: bool = True
     # Secret path segment for --http: MCP is served only at /mcp/<http_token>.
     http_token: str = ""
+    # The mcp tool (MCP hub), and the JSON file listing its servers; relative to this config's folder,
+    # default localforge.mcp.json there.
+    mcp_hub: bool = True
+    mcp_servers_file: str | None = None
 
     def __post_init__(self):
         # Resolved once, so the rest of the server only sees real shells.
@@ -132,6 +136,12 @@ class Config:
             raise ValueError("require_absolute_paths must be true or false")
         if not isinstance(cfg.call_log_errors, bool):
             raise ValueError("call_log_errors must be true or false")
+        if not isinstance(cfg.mcp_hub, bool):
+            raise ValueError("mcp_hub must be true or false")
+        if cfg.mcp_servers_file is not None and (not isinstance(cfg.mcp_servers_file, str) or not cfg.mcp_servers_file):
+            raise ValueError("mcp_servers_file must be a file path or null")
+        servers = Path(cfg.mcp_servers_file or "localforge.mcp.json").expanduser()
+        cfg.mcp_servers_file = str(servers if servers.is_absolute() else Path(cfg.config_path).parent / servers)
         interval = cfg.progress_interval_seconds
         if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not 0 <= interval <= 86400:
             raise ValueError("progress_interval_seconds must be 0 (off) or a number of seconds, at most 86400")

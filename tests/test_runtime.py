@@ -39,7 +39,7 @@ def test_mcp_protocol(tmp_path):
     assert "logging" in init["result"]["capabilities"]
     assert init["result"]["instructions"].startswith("LocalForge rules:")
     tools = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-    assert {item["name"] for item in tools} == {"workspace", "filesystem", "search", "multi_search", "batch", "git", "execute", "process", "todo", "program"}
+    assert {item["name"] for item in tools} == {"workspace", "filesystem", "search", "multi_search", "batch", "git", "execute", "process", "todo", "program", "mcp"}
     assert server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     assert server.handle({"jsonrpc": "2.0", "method": "unknown-notification"}) is None
     assert server.handle({"jsonrpc": "2.0", "id": 3, "method": "bogus"})["error"]["code"] == -32601
@@ -5517,7 +5517,7 @@ def test_switch_off_tools_list(tmp_path):
     init = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]
     tools = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
     by_name = {tool["name"]: tool for tool in tools}
-    assert set(by_name) == {"workspace", "filesystem", "search", "git", "execute", "process", "todo"}
+    assert set(by_name) == {"workspace", "filesystem", "search", "git", "execute", "process", "todo", "mcp"}
     props = {name: tool["inputSchema"]["properties"] for name, tool in by_name.items()}
     assert "multi_edit" not in props["filesystem"]["action"]["enum"]
     assert "wait" in props["process"]["action"]["enum"]
