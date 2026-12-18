@@ -119,6 +119,55 @@ def _guarded_write(emit, timeout):
         return False
     return ok
 
+def _progress_token(params):
+    """The progressToken (a string or an integer) in a tools/call request's params._meta, else None."""
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
+    return token if isinstance(token, (str, int)) and not isinstance(token, bool) else None
+
+class _Progress:
+    """notifications/progress every interval seconds, from one timer thread, for the stdio calls in
+    flight that sent a progressToken. A call gets none once its cancel event is set or stop() returns."""
+
+    def __init__(self, write, interval):
+        self._write, self._interval = write, interval
+        self._calls = {}  # key -> [token, start, cancel event, ticks sent]
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def start(self, token, cancel):
+        key = object()
+        with self._lock:
+            self._calls[key] = [token, time.monotonic(), cancel, 0]
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="localforge-progress", daemon=True)
+                self._thread.start()
+        return key
+
+    def stop(self, key):
+        # Notifications are written under the lock, so none can follow the reply written after this.
+        with self._lock:
+            self._calls.pop(key, None)
+
+    def _run(self):
+        while True:
+            with self._lock:
+                if not self._calls:
+                    self._thread = None
+                    return
+                now, wait = time.monotonic(), self._interval
+                for call in self._calls.values():
+                    token, start, cancel, sent = call
+                    ticks = int((now - start) // self._interval)
+                    if ticks > sent and not cancel.is_set():
+                        call[3] = ticks
+                        seconds = round(ticks * self._interval, 3)
+                        self._write({"jsonrpc": "2.0", "method": "notifications/progress",
+                                     "params": {"progressToken": token, "progress": seconds,
+                                                "message": f"running {seconds:g} s"}})
+                    wait = min(wait, start + (ticks + 1) * self._interval - now)
+            time.sleep(max(wait, 0.01))
+
 def _bare_tool_name(name):
     """Strip a host prefix from a tool name.
 
@@ -621,6 +670,8 @@ class Server:
 
     def call(self, name, arguments, images=False):
         start = time.monotonic()
+        # Only the request's own call logs progress, not the calls a batch or program makes on this thread.
+        progress, self._request.progress = getattr(self._request, "progress", False), False
         fault = "ok"
         value = failure = None
         dropped = getattr(self.cap.images, "dropped", False)
@@ -651,9 +702,9 @@ class Server:
             if self.cfg.log_to_client:
                 self._log_to_client("info", f"tool={name} ms={elapsed} {fault}")
             if self.cfg.call_log and not self._call_log_off:
-                self._log_call(name, elapsed, fault, value, arguments, failure)
+                self._log_call(name, elapsed, fault, value, arguments, failure, progress)
 
-    def _log_call(self, name, ms, fault, value, arguments=None, failure=None):
+    def _log_call(self, name, ms, fault, value, arguments=None, failure=None, progress=False):
         # Tool, action, outcome, time and size only: arguments can hold paths, commands and secrets. call_log_errors
         # adds the start of what went wrong, which can hold them too, so it is off by default.
         failed = fault == "ok" and isinstance(value, dict) and (
@@ -661,6 +712,7 @@ class Server:
         entry = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                  **({"client": self.client} if self.client else {}),
                  "tool": name, **self._log_action(name, arguments),
+                 **({"progress": True} if progress else {}),
                  "result": "failed" if failed else fault, "ms": ms}
         # Logging must never fail a call: on the first failure it warns and stays off, so the log has no silent gap.
         try:
@@ -1007,6 +1059,7 @@ class Server:
                 if not isinstance(params, dict) or not isinstance(params.get("name"), str):
                     raise RuntimeFault("invalid_arguments", "tools/call requires params.name")
                 self._request.cancel = cancel
+                self._request.progress = _progress_token(params) is not None
                 # One cancelled while it waited for a worker does not run at all.
                 value = None if cancel.is_set() else self.call(params["name"], params.get("arguments", {}), images=True)
             except Exception:
@@ -1014,6 +1067,7 @@ class Server:
                     raise
             finally:
                 self._request.cancel = None
+                self._request.progress = False
                 with self._cancels_lock:
                     self._cancels.pop(json.dumps(request_id), None)
             if cancel.is_set():
@@ -1119,13 +1173,21 @@ class Server:
                                "data": message}})
 
         self._client_log = _notify
+        interval = self.cfg.progress_interval_seconds
+        progress = _Progress(_write, interval) if interval > 0 else None
 
         pending_lock = threading.Lock()
         pending = 0
 
-        def _handle(raw):
+        def _handle(raw, token=None, request_id=None):
             nonlocal pending
-            response = self.respond(raw)
+            # Only a request that sent a token gets progress (MCP forbids it otherwise), and none after its reply.
+            key = progress.start(token, self._cancel_event(request_id)) if progress and token is not None else None
+            try:
+                response = self.respond(raw)
+            finally:
+                if key is not None:
+                    progress.stop(key)
             if response is not None:
                 _write(response)
             with pending_lock:
@@ -1168,11 +1230,13 @@ class Server:
                                       f"Server overloaded: more than {MAX_PENDING_REQUESTS} "
                                       "requests pending. Slow down or raise max_concurrency."}})
                 return
+            token = None
             if method == "tools/call" and not is_notification and request.get("jsonrpc") == "2.0":
                 # Known from now on, so a cancel that comes before the call starts still stops it.
                 self._cancel_event(request_id)
+                token = _progress_token(request.get("params"))
             try:
-                self.pool.submit(_handle, raw)
+                self.pool.submit(_handle, raw, token, request_id)
             except RuntimeError:
                 with pending_lock:
                     pending -= 1

@@ -55,6 +55,8 @@ class Config:
     # File that gets one JSON line per tool call (tool, outcome, time, size, never arguments); unset logs nothing.
     call_log: str | None = None
     call_log_errors: bool = False
+    # stdio tools/call requests with a progressToken get notifications/progress this often; 0 sends none.
+    progress_interval_seconds: float = 10
     structured_content: bool = False
     kill_children_on_exit: bool = True
     max_inline_output_bytes: int = 30_000
@@ -130,6 +132,9 @@ class Config:
             raise ValueError("require_absolute_paths must be true or false")
         if not isinstance(cfg.call_log_errors, bool):
             raise ValueError("call_log_errors must be true or false")
+        interval = cfg.progress_interval_seconds
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval < 0:
+            raise ValueError("progress_interval_seconds must be 0 (off) or a positive number of seconds")
         if not isinstance(cfg.edit_checks, dict) or not all(
                 isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
                 for argv in cfg.edit_checks.values()):

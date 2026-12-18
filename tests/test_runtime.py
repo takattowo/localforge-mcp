@@ -2429,6 +2429,105 @@ def test_run_stdio_bounds_pending_requests(tmp_path, monkeypatch):
     assert all("overloaded" in r["error"]["message"] for r in rejected)
 
 
+def _stdio_run(server, monkeypatch, messages, wait_after=0.0):
+    """Run server.run_stdio on messages (a number there pauses that many seconds); returns what was
+    fed and what was written, each as [(seconds since start, message)]."""
+    started = time.monotonic()
+    fed = []
+
+    def feed():
+        for message in messages:
+            if isinstance(message, (int, float)):
+                time.sleep(message)
+                continue
+            fed.append((time.monotonic() - started, message))
+            yield (json.dumps(message) + "\n").encode()
+
+    class _Stdin:
+        buffer = feed()
+
+    class _Out:
+        lines = []
+
+        def write(self, text):
+            self.lines.extend((time.monotonic() - started, json.loads(line)) for line in text.splitlines())
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "stdin", _Stdin())
+    out = _Out()
+    server.run_stdio(out)
+    time.sleep(wait_after)  # a notification sent after the reply would show up here
+    return fed, out.lines
+
+
+def _sleep_call(request_id, seconds, token=None, tool="execute"):
+    code = f"import time; time.sleep({seconds})"
+    arguments = {"command": [sys.executable, "-c", code]} if tool == "execute" else {"code": code}
+    params = {"name": tool, "arguments": arguments}
+    if token is not None:
+        params["_meta"] = {"progressToken": token}
+    return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params}
+
+
+def _progress(lines):
+    return [(at, m["params"]) for at, m in lines if m.get("method") == "notifications/progress"]
+
+
+def test_stdio_sends_progress_while_a_call_with_a_token_runs(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.2)
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 1.2, token="t1")], wait_after=0.6)
+    progress = _progress(lines)
+    assert len(progress) >= 3
+    assert all(p["progressToken"] == "t1" and p["message"] == f"running {p['progress']:g} s" for _, p in progress)
+    values = [p["progress"] for _, p in progress]
+    assert all(a < b for a, b in zip(values, values[1:])) and values[0] == 0.2
+    # The reply comes last: nothing after it.
+    assert lines[-1][1]["id"] == 1 and "result" in lines[-1][1]
+
+
+def test_stdio_sends_no_progress_without_a_token_or_with_interval_0(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.2)
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 0.8)], wait_after=0.3)
+    assert [m["id"] for _, m in lines] == [1]
+    server = make(tmp_path, progress_interval_seconds=0)
+    _, lines = _stdio_run(server, monkeypatch, [_sleep_call(2, 0.8, token=2)], wait_after=0.3)
+    assert [m["id"] for _, m in lines] == [2]
+
+
+def test_stdio_sends_no_progress_after_a_cancel(tmp_path, monkeypatch):
+    server = make(tmp_path, progress_interval_seconds=0.2)
+    # A blocking sleep: the program runs on for a while after the cancel.
+    cancel = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}
+    fed, lines = _stdio_run(server, monkeypatch, [_sleep_call(1, 1.5, token="c", tool="program"), 0.5, cancel],
+                            wait_after=0.5)
+    cancelled_at = fed[1][0]
+    progress = _progress(lines)
+    assert progress and all(at < cancelled_at for at, _ in progress)
+    assert not any(m.get("id") == 1 for _, m in lines)
+
+
+def test_call_log_says_when_a_request_asked_for_progress(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    read = {"tool": "todo", "arguments": {"action": "get"}}
+    server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "batch", "arguments": {"calls": [read]}, "_meta": {"progressToken": 7}}})
+    server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "todo", "arguments": {"action": "get"}}})
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [(e["tool"], e.get("progress")) for e in entries] == [("todo", None), ("batch", True), ("todo", None)]
+    assert list(entries[1]) == ["at", "tool", "progress", "result", "ms", "chars"]
+
+
+def test_progress_interval_must_not_be_negative(tmp_path):
+    config = tmp_path / "localforge.json"
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "progress_interval_seconds": -1}))
+    with pytest.raises(ValueError, match="progress_interval_seconds"):
+        Config.load(str(config))
+
+
 def test_process_write_times_out_on_full_stdin(tmp_path, monkeypatch):
     from agent_runtime import processes as processes_module
     monkeypatch.setattr(processes_module, "STDIN_WRITE_TIMEOUT_SECONDS", 0.5)
