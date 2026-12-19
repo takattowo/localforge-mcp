@@ -5963,6 +5963,10 @@ def test_per_call_cwd_reaches_every_change_and_keeps_the_path_policy(tmp_path):
 def test_files_only_with_a_query_lists_the_files_that_match(tmp_path, monkeypatch, python_engine):
     if python_engine:
         monkeypatch.setattr("agent_runtime.capabilities.find_rg", lambda: None)
+    else:
+        from agent_runtime.security import find_rg
+        if find_rg() is None:
+            pytest.skip("ripgrep unavailable")
     (tmp_path / "a.py").write_text("x = 1\nTODO one\nTODO two\n")
     (tmp_path / "b.py").write_text("nothing here\n")
     (tmp_path / "c.txt").write_text("TODO three\n")
