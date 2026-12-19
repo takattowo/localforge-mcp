@@ -496,13 +496,16 @@ def _placeholder(sp):
 
 def _frame_lines(frame, zf, rels, bad):
     """A graphicFrame's lines: table rows, "[chart: title]", or SmartArt text one line per point.
-    A chart or SmartArt whose part can't be read adds its kind to bad."""
+    A chart or SmartArt whose part can't be read, or any other graphic object, adds its kind to bad."""
     data = next((c for c in frame.iter() if _local(c) == "graphicData"), None)
     uri = (data.get("uri") or "") if data is not None else ""
     kind = "chart" if uri.endswith("/chart") else "SmartArt" if uri.endswith("/diagram") else None
     if kind is None:
-        return ["| " + " | ".join(_tc_text(tc) for tc in tr if _local(tc) == "tc") + " |"
+        rows = ["| " + " | ".join(_tc_text(tc) for tc in tr if _local(tc) == "tc") + " |"
                 for t in frame.iter() if _local(t) == "tbl" for tr in t if _local(tr) == "tr"]
+        if not rows and not uri.endswith("/table"):  # chartex, OLE and the like
+            bad.append("graphic object")
+        return rows
     ref = next((c for c in data if _local(c) in ("chart", "relIds")), None)
     rel = rels.get(_attr(ref, "dm" if kind == "SmartArt" else "id")) if ref is not None else None
     try:

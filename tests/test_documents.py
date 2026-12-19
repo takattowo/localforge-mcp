@@ -704,6 +704,13 @@ def test_pptx_alternate_content_and_footer_placeholders(tmp_path):
     assert body_of(extract(make_pptx(tmp_path, [{"shapes": shapes}]))) == "Body\nnew"
 
 
+def test_pptx_unknown_graphic_object_gets_a_note(tmp_path):
+    shapes = (sp("Body", x=0, y=0) + frame("http://schemas.microsoft.com/office/drawing/2014/chartex", "", y=100)
+              + frame("http://schemas.openxmlformats.org/presentationml/2006/ole", "", y=200))
+    r = extract(make_pptx(tmp_path, [{"shapes": shapes}]))
+    assert body_of(r) == "Body" and r["notes"] == ["slide 1 has a graphic object that couldn't be read"]
+
+
 # ---- pdf ----
 
 def make_pdf(path, texts):
