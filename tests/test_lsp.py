@@ -1535,6 +1535,52 @@ def test_a_late_pull_registration_still_pulls(manager, tmp_path):
     assert (r["status"], r["total"]) == ("ok", 1) and pulls(tmp_path)
 
 
+def test_content_modified_or_server_cancelled_pulls_again(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, pull_errors=[-32801, -32802])})
+    ok(m, a)
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 1) and len(pulls(tmp_path)) >= 3
+
+
+def test_no_pull_once_the_deadline_has_passed(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, wait=0)})
+    ok(m, a)
+    wait_until(lambda: m.client_for(a).pull_diagnostics)
+    assert m.diagnostics(a)["status"] == "timeout" and not pulls(tmp_path)
+
+
+# --- prefetch ---
+
+def test_prefetch_caches_the_baseline_for_check_edit(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    assert m.prefetch(a)
+    wait_until(lambda: ((m.document(a) or {}).get("diag") or {}).get("fresh"), 10)
+    touch(a, "E1\nE2\n")
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["new_count"]) == ("ok", 1)
+    assert changes(tmp_path) == ["E1\nE2\n"]  # the old text was never pushed again
+
+
+def test_prefetch_without_a_ready_server_does_nothing(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    assert m.prefetch(a) is False and m.prefetch(touch(tmp_path / "notes.xyz", "")) is False
+    time.sleep(0.5)
+    assert m.status() == [] and not logged(tmp_path, "initialize")
+
+
+def test_prefetch_returns_at_once_while_the_pull_is_slow(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 6}})})
+    ok(m, a)
+    started = time.monotonic()
+    assert m.prefetch(a) and time.monotonic() - started < 2
+
+
 # --- check_edit ---
 
 def changes(tmp_path):
@@ -1646,6 +1692,21 @@ def test_check_edit_two_files_at_once(manager, tmp_path):
     for t in threads:
         t.join(10)
     assert [(out[n]["status"], out[n]["new_count"]) for n in ("a.py", "b.py")] == [("ok", 2), ("ok", 1)]
+    assert m._doc_locks == {}  # an entry lives only while its file is held or awaited
+
+
+def test_a_late_push_after_a_close_does_not_block_the_reopen(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path, pull=False, late_on_close=True)}, max_open=1)
+    ok(m, a)
+    m.sync(a)
+    assert m.set_text(a, "E1\nE2\n")["version"] == 2
+    m.sync(b)  # the LRU closes a; the fake then pushes a late set for a at version 2
+    wait_until(lambda: logged(tmp_path, "textDocument/didClose"))
+    time.sleep(0.5)
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 1)
+    assert logged(tmp_path, "textDocument/didOpen")[-1]["params"]["textDocument"]["version"] == 3
 
 
 # --- the per-document lock ---

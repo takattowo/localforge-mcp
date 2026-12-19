@@ -134,7 +134,9 @@ def main():
             publish(td["uri"], d["version"], [])
         args = (td["uri"], d["version"], lint(d["text"]))
         if linting.get("push_delay"):
-            threading.Timer(linting["push_delay"], publish, args).start()
+            timer = threading.Timer(linting["push_delay"], publish, args)
+            timer.daemon = True
+            timer.start()
         else:
             publish(*args)
         if linting.get("stale_push"):  # a late push for the old version
@@ -158,6 +160,11 @@ def main():
             send(with_jsonrpc(fill(out, doc)))
         if linting and method in ("textDocument/didOpen", "textDocument/didChange"):
             changed(params)
+        if linting.get("late_on_close") and method == "textDocument/didClose" and doc.get("uri") in docs:
+            d = docs[doc["uri"]]  # a late set from the closed session, at its last version
+            timer = threading.Timer(0.1, publish, (doc["uri"], d["version"], lint(d["text"])))
+            timer.daemon = True
+            timer.start()
         if method == "exit":
             if sc.get("ignore_exit"):
                 continue
@@ -168,7 +175,9 @@ def main():
                     "registrations": [{"id": "pull-1", "method": "textDocument/diagnostic", "registerOptions": {
                         "identifier": "fake", "interFileDependencies": True, "workspaceDiagnostics": False}}]}})
                 if sc.get("pull_delay"):
-                    threading.Timer(sc["pull_delay"], send, [reg]).start()
+                    timer = threading.Timer(sc["pull_delay"], send, [reg])
+                    timer.daemon = True
+                    timer.start()
                 else:
                     send(reg)
             for out in sc.get("after_initialized", []):
@@ -186,6 +195,8 @@ def main():
         elif method == "initialize":
             reply["result"] = {"capabilities": sc.get("capabilities", {"textDocumentSync": 1}),
                                "serverInfo": {"name": "fake-lsp"}}
+        elif linting.get("pull_errors") and method == "textDocument/diagnostic":  # codes for the first pulls
+            reply["error"] = {"code": linting["pull_errors"].pop(0), "message": "not now"}
         elif linting and method == "textDocument/diagnostic" and params["textDocument"]["uri"] in docs:
             d = docs[params["textDocument"]["uri"]]
             text, version = d["text"], d["version"]

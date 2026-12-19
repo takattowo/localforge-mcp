@@ -645,6 +645,21 @@ class LspClient:
             with self._lock:
                 self.changed.notify_all()
 
+    def close_document(self, uri):
+        """didClose, and forget the file's pushed diagnostics."""
+        self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        with self.changed:  # the reader thread writes diagnostics under this lock
+            self.diagnostics.pop(uri_key(uri), None)
+
+    def check_exited(self):
+        """Mark the client dead when its process exited though EOF never came; returns dead."""
+        code = self.proc.poll() if self.proc is not None else None
+        if not self.dead and code is not None:
+            # shortcut: a child can keep the pipes open after the root exits, so EOF never comes; an op
+            # already waiting then times out instead of failing at once.
+            self._die(f"the server exited (exit code {code})" + self.tail())
+        return self.dead
+
     def progress_active(self):
         with self._lock:
             return any(not entry["done"] for entry in self.progress.values())
@@ -880,12 +895,6 @@ def _has_marker(folder, marker):
     return (folder / marker).exists()
 
 
-def _close_doc(client, uri):
-    client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
-    with client.changed:  # the reader thread writes diagnostics under this lock
-        client.diagnostics.pop(uri_key(uri), None)
-
-
 class _Server:
     """The manager's record of one (language, root) server."""
 
@@ -899,6 +908,14 @@ class _Server:
         self.started_at = self.last_used = 0
         self.stderr = []  # stderr tail kept from a client that is gone
         self.docs = OrderedDict()  # uri_key -> {uri, version, hash, text, last_used}, least recent first
+        self.floor = OrderedDict()  # uri_key -> last version sent before a close: a reopen goes above it
+
+
+class _DocLock:
+    """One file's re-entrant lock, with the number of threads holding or waiting for it."""
+
+    def __init__(self):
+        self.lock, self.users = threading.RLock(), 0
 
 
 class LspManager:
@@ -915,8 +932,7 @@ class LspManager:
         self._servers = {}  # (language, root key) -> _Server
         self._lock = threading.RLock()
         self._closers = []  # threads running client.close()
-        self._doc_locks = {}  # uri_key -> RLock, kept across restarts: one file's ops run one at a time
-        self._pinned = Counter()  # uri_keys whose lock is held: the LRU never closes them
+        self._doc_locks = {}  # uri_key -> _DocLock while held or awaited: one file's ops run one at a time
         self._closed = threading.Event()
         idle = min((s.idle_timeout for s in self.specs.values()), default=600)
         threading.Thread(target=self._reaper, args=(min(30, max(0.5, idle / 2)),), daemon=True).start()
@@ -1055,12 +1071,7 @@ class LspManager:
         client = s.client
         if client is None or s.state != "running":
             return
-        code = client.proc.poll() if client.proc is not None else None
-        if not client.dead and code is not None:
-            # shortcut: a child can keep the pipes open after the root exits, so EOF never comes; an op
-            # already waiting then times out instead of failing at once.
-            client._die(f"the server exited (exit code {code})" + client.tail())
-        if not client.dead:
+        if not client.check_exited():
             return
         if self.clock() - s.started_at >= CRASH_EPISODE:  # it ran long: a new episode, with its own restart
             s.crashes = 0
@@ -1074,6 +1085,7 @@ class LspManager:
         """Under the lock: forget s's client and close it in the background (close can take ~5 s)."""
         client, s.client, s.state = s.client, None, state
         s.docs.clear()
+        s.floor.clear()  # a new client may start at version 1 again
         if client is not None:
             self._close_later(client)
 
@@ -1179,15 +1191,29 @@ class LspManager:
         try:
             return Path(path).read_bytes().decode("utf-8-sig", "replace")
         except OSError as e:
-            key = _key(path)
-            with self._doc_lock(key), self._lock:
-                for s in self._servers.values():
-                    if s.docs.pop(key, None) is not None and s.client is not None:
-                        try:
-                            _close_doc(s.client, path_to_uri(path))
-                        except LspError:
-                            pass
+            try:
+                with self._hold(path, 1):
+                    key = _key(path)
+                    with self._lock:
+                        for s in self._servers.values():
+                            if key in s.docs and s.client is not None:
+                                try:
+                                    self._close(s, s.client, key)
+                                except LspError:
+                                    pass
+            except LspError:
+                pass  # an edit check holds it: a later op closes it
             raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
+
+    def _close(self, s, client, key):
+        """Under the lock: close key on client, keeping its last version so a reopen goes above it
+        (a late push from this session must not hide the new one's)."""
+        doc = s.docs.pop(key)
+        s.floor[key] = doc["version"]
+        s.floor.move_to_end(key)
+        while len(s.floor) > 4 * self.max_open:
+            s.floor.popitem(last=False)
+        client.close_document(doc["uri"])
 
     def _check_client(self, s, client):
         """Under the lock: client must still be s's running client, else LspError dead."""
@@ -1207,14 +1233,15 @@ class LspManager:
                     "seq0": client.diagnostics_seq}
             if doc is None:
                 language_id = LANGUAGE_IDS.get(Path(path).suffix.lower(), s.language)
+                version = s.floor.pop(key, 0) + 1
                 client.notify("textDocument/didOpen", {"textDocument": {
-                    "uri": uri, "languageId": language_id, "version": 1, "text": text}})
-                doc = s.docs[key] = {"uri": uri, "version": 1, "hash": digest, "text": text, **mark}
+                    "uri": uri, "languageId": language_id, "version": version, "text": text}})
+                doc = s.docs[key] = {"uri": uri, "version": version, "hash": digest, "text": text, **mark}
                 while len(s.docs) > self.max_open:
-                    old = next((k for k in s.docs if k != key and k not in self._pinned), None)
+                    old = next((k for k in s.docs if k != key and k not in self._doc_locks), None)
                     if old is None:
                         break  # all held: closed by a later push
-                    _close_doc(client, s.docs.pop(old)["uri"])
+                    self._close(s, client, old)
             elif doc["hash"] != digest:  # send first: after an encode error the record stays as it was
                 version = doc["version"] + 1
                 client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
@@ -1234,7 +1261,7 @@ class LspManager:
             return early
         result = {"status": "ok", "language": s.language, "root": str(s.root)}
         try:
-            with self._hold(s, path):
+            with self._hold(path, 2 * s.spec.edit_wait + 1):
                 result.update(work(s, client))
         except LspInputError:
             raise
@@ -1279,31 +1306,29 @@ class LspManager:
 
     # --- diagnostics ---
 
-    def _doc_lock(self, key):
-        with self._lock:
-            return self._doc_locks.setdefault(key, threading.RLock())
-
     @contextmanager
-    def _hold(self, s, path):
-        """path's document lock (nothing without a path), pinning it against LRU closes; a waiter gives up
-        after 2 x edit_wait + 1 s, the longest a check_edit holds it."""
+    def _hold(self, path, timeout):
+        """path's document lock (nothing without a path); held or awaited files are never LRU-closed.
+        A waiter gives up after timeout: ops pass 2 x edit_wait + 1 s, the longest a check_edit holds it."""
         if path is None:
             yield
             return
         key = _key(path)
-        lock = self._doc_lock(key)
-        if not lock.acquire(timeout=2 * s.spec.edit_wait + 1):
-            raise LspError("timeout", "busy: an edit check holds this file")
         with self._lock:
-            self._pinned[key] += 1
+            entry = self._doc_locks.setdefault(key, _DocLock())
+            entry.users += 1
         try:
-            yield
+            if not entry.lock.acquire(timeout=timeout):
+                raise LspError("timeout", "busy: an edit check holds this file")
+            try:
+                yield
+            finally:
+                entry.lock.release()
         finally:
             with self._lock:
-                self._pinned[key] -= 1
-                if not self._pinned[key]:
-                    del self._pinned[key]
-            lock.release()
+                entry.users -= 1
+                if not entry.users:
+                    del self._doc_locks[key]
 
     def _fresh_diag(self, s, client, path, deadline):
         """Diagnostics of path's open version by deadline: (diag record or None, fresh); kept as doc["diag"]."""
@@ -1325,20 +1350,26 @@ class LspManager:
             raise LspError("dead", client.dead)
         with self._lock:
             self._check_client(s, client)  # replaced while it waited: the record is the new client's
-            doc["diag"] = diag
+            if diag and s.docs.get(key) is doc and doc["version"] == diag["version"]:  # still that version
+                doc["diag"] = diag
         return diag, fresh
 
     def _pull_fresh(self, s, client, doc, deadline):
         """Pull until fresh: sent after a refresh that followed the change, or diag_settle after it."""
         version, diag = doc["version"], doc.get("diag")
         while True:
+            if self.clock() >= deadline:  # never a pull past it: check_edit stays within 2 x edit_wait
+                return diag, False
             seen = client.diagnostics_refreshed
             fresh = seen > doc["refreshed0"] or self.clock() >= doc["changed_at"] + s.spec.diag_settle
             prev = (diag or {}).get("result_id")
             params = {"textDocument": {"uri": doc["uri"]}, **({"previousResultId": prev} if prev else {})}
             try:
-                reply = client.request("textDocument/diagnostic", params, max(0.1, deadline - self.clock())) or {}
+                reply = client.request("textDocument/diagnostic", params, deadline - self.clock()) or {}
             except LspError as e:
+                if e.kind == "error" and e.code in (-32801, -32802):  # ContentModified, ServerCancelled: not yet
+                    time.sleep(0.1)
+                    continue
                 if e.kind != "timeout":
                     raise
                 return diag, False
@@ -1442,6 +1473,28 @@ class LspManager:
             return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(base.values()),
                     "error_count": len(errors), "ms": ms}
         return self._run(path, 0, work)
+
+    def prefetch(self, path):
+        """Warm path's diagnostics in the background when a ready server already serves it, so the next
+        check_edit has a cached baseline. Never starts a server and never blocks; True when it started."""
+        spec, root = self.route(path)
+        if spec is None:
+            return False
+        with self._lock:
+            s = self._servers.get((spec.language, _key(root)))
+            client = s.client if s is not None and not self._closed.is_set() else None
+        if client is None or self._state(s) != "ready":
+            return False
+        threading.Thread(target=self._prefetch, args=(s, client, path), daemon=True).start()
+        return True
+
+    def _prefetch(self, s, client, path):
+        try:
+            with self._hold(path, 2 * s.spec.edit_wait + 1):  # only the push: a slow pull must not make checks busy
+                self._push(s, client, path, self._read(path), True)
+            self._fresh_diag(s, client, path, self.clock() + s.spec.ready_timeout)  # stored if still current
+        except Exception:  # noqa: BLE001 - a warm-up only: the next real call reports any problem
+            pass
 
     def definition(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
         return self._at("textDocument/definition", path, line, symbol, column, occurrence, wait)
