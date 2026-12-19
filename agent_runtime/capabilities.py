@@ -1614,7 +1614,16 @@ class Capabilities:
                     # A deleted folder still lists: a gone path with no entries of its own is taken as one.
                     file, folder = ((None, where) if where.is_dir() or (not where.exists() and not store.list(path=where, limit=1))
                                     else (where, None))
-                entries = store.list(path=file, folder=folder, group=group, limit=max(1, min(int(limit), 1000)))
+
+                def readable(p):  # the read roots as they are now: the store may hold other configs' files
+                    try:
+                        self.paths.resolve(p, access="read", must_exist=False)
+                        return True
+                    except RuntimeFault:
+                        return False
+
+                entries = store.list(path=file, folder=folder, group=group, limit=max(1, min(int(limit), 1000)),
+                                     where=readable)
                 stats = store.stats()
                 return {"checkpoints": entries, "root": stats["root"], "entries": stats["entries"], "bytes": stats["bytes"]}
             if action == "restore":

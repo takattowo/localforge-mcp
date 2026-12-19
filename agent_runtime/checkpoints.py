@@ -408,8 +408,9 @@ class CheckpointStore:
             raise CheckpointError("not_found", f"No checkpoint {entry_id}")
         return entry
 
-    def list(self, *, path=None, folder=None, group=None, limit=50):
-        """Entries newest first, filtered by file, folder (key prefix) or group."""
+    def list(self, *, path=None, folder=None, group=None, limit=50, where=None):
+        """Entries newest first, filtered by file, folder (key prefix) or group, and by where
+        (a test of each entry's path, such as the caller's read policy) before the limit."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise CheckpointError("invalid_arguments", "limit must be a positive integer")
         self._require()
@@ -423,6 +424,8 @@ class CheckpointStore:
                 if prefix is not None and not entry["key"].startswith(prefix):
                     continue
                 if group is not None and entry["group"] != group:
+                    continue
+                if where is not None and not where(entry["path"]):
                     continue
                 out.append(self._entry_view(entry))
                 if len(out) >= limit:

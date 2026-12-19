@@ -419,6 +419,23 @@ def test_read_only_mode_lists_checkpoints_but_cannot_restore(tmp_path):
     assert (tmp_path / "a.txt").read_text() == "x"
 
 
+def test_checkpoints_lists_only_files_under_the_read_roots(tmp_path):
+    ck = str(beside(tmp_path, "-shared"))
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    dev = make(tmp_path / "one", checkpoint_dir=ck)
+    other = fs(dev, action="write", path="a.txt", content="x")
+    dev.cleanup()
+    dev = make(tmp_path / "two", checkpoint_dir=ck)
+    mine = fs(dev, action="write", path="b.txt", content="y")
+    dev.cleanup()
+    readonly = make(tmp_path / "two", "READ_ONLY", checkpoint_dir=ck)
+    assert [e["id"] for e in fs(readonly, action="checkpoints")["checkpoints"]] == [mine["checkpoint"]]
+    group = readonly.cap.checkpoints.get(other["checkpoint"])["group"]
+    assert fs(readonly, action="checkpoints", group=group)["checkpoints"] == []
+    assert len(fs(readonly, action="checkpoints", limit=1)["checkpoints"]) == 1  # the limit counts only what it shows
+
+
 def test_a_restore_outside_the_write_roots_is_refused(tmp_path):
     ck = str(beside(tmp_path, "-shared"))
     dev = make(tmp_path, checkpoint_dir=ck)
