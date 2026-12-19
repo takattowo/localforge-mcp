@@ -605,7 +605,7 @@ class CheckpointStore:
             total = sum(stored.values())
             if total > self.max_bytes:  # save would refuse part way through
                 raise CheckpointError("restore_failed", "nothing was restored: backing up the current files "
-                                      f"would need more than checkpoint_max_bytes ({total / 1e6:.1f} MB of "
+                                      f"would need more than checkpoint_max_bytes (at least {total / 1e6:.1f} MB of "
                                       "current files); restore single checkpoints, or raise checkpoint_max_bytes")
         undo_group = self.begin(what)
         own = undo_group if skipped is not None else None

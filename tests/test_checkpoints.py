@@ -1334,6 +1334,7 @@ def test_restore_size_check_stops_hashing_once_it_is_over_the_limit(tmp_path, wo
     with pytest.raises(CheckpointError) as caught:
         store.restore(group=group)
     assert caught.value.code == "restore_failed"
+    assert "(at least 0.0 MB of current files)" in caught.value.message  # it stopped counting early
     assert len(hashed) <= 4  # the fourth file takes the total over 100
     store.close()
 
