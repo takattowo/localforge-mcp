@@ -2,7 +2,8 @@
 so an edit can be undone or restored. Kept outside the user's repos.
 
 Layout under root: blobs/<first 2 hex>/<sha256> holds each content once, and
-index.jsonl is an append-only log of entries (plus settle records).
+index.jsonl is an append-only log of entries (plus settle and undo records), and .lock
+keeps a second LocalForge process off the same root.
 Only LocalForge's own edits are covered, not files that shell commands change.
 """
 from __future__ import annotations
@@ -36,7 +37,8 @@ _REQUIRED = ("id", "group", "time", "path", "key", "action", "existed")
 
 
 class CheckpointError(Exception):
-    """An error callers must see; code is not_found, blob_missing, invalid_arguments or restore_failed."""
+    """An error callers must see; code is not_found, blob_missing, blob_corrupt, invalid_arguments,
+    restore_failed or in_use."""
 
     def __init__(self, code, message):
         super().__init__(message)
