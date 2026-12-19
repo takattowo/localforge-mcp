@@ -6273,6 +6273,37 @@ def test_an_idle_stop_that_raises_after_the_process_exited_sets_no_stop_error(tm
     assert out["error_type"] == "idle_timeout" and "stop_error" not in out, out
 
 
+class _LingeringPump:
+    """A pump that reports alive until it is joined, as one still reading the last of a dead process's output."""
+
+    def __init__(self, real):
+        self.real, self.alive = real, True
+
+    def is_alive(self):
+        return self.alive
+
+    def join(self, timeout=None):
+        self.real.join(timeout)
+        self.alive = False
+
+
+def test_an_idle_stop_that_raises_waits_for_the_output_pumps_before_it_calls_the_process_held(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    real, items = server.processes._stop, []
+
+    def raises_after(item, force):
+        items.append(item)
+        real(item, force)
+        item.pumps = [_LingeringPump(p) for p in item.pumps]  # the process is gone; its pumps are about to end
+        raise OSError("job already closed")
+    monkeypatch.setattr(server.processes, "_stop", raises_after)
+    out = server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
+    for watcher in [t for t in threading.enumerate() if "_watch_idle" in t.name]:
+        watcher.join(30)
+    assert items and items[0].proc.poll() is not None and items[0].stop_error is None, items[0].stop_error
+    assert out["error_type"] == "idle_timeout" and "stop_error" not in out, out
+
+
 def test_execute_whose_idle_stop_is_still_running_keeps_the_command_as_a_process(tmp_path, monkeypatch):
     server = make(tmp_path)
     release = threading.Event()

@@ -301,6 +301,8 @@ class ProcessManager:
                 # Tried once more (a hung taskkill included): a watcher that died here would leave the tree
                 # running unseen.
                 error = e
+        for pump in item.pumps:  # an exited process's pumps end within moments: don't take them for a holder
+            pump.join(1)
         with item.lock:
             # Only news while it may still run: a stop can raise after the tree is gone, and a process stop
             # that worked meanwhile has the last word.
