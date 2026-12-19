@@ -533,6 +533,41 @@ def test_a_save_replaces_a_damaged_blob_of_the_same_size(store, work):
     assert f.read_bytes() == b"good"
 
 
+def test_a_deferred_prune_that_fails_does_not_fail_the_restore(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    real = store._restore
+
+    def late(*args, **kwargs):
+        store.prune()  # due now: it runs as the restore ends
+        monkeypatch.setattr(store, "prune", lambda: 1 / 0)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_restore", late)
+    assert store.restore(entry_id=entry["id"])["restored"][0]["result"] == "written" and f.read_bytes() == b"v0"
+
+
+def test_a_temp_file_windows_holds_does_not_hide_why_a_restore_failed(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"good")
+    entry = edit(store, f, b"v1")
+    blob = store.root / "blobs" / entry["sha256"][:2] / entry["sha256"]
+    os.chmod(blob, stat.S_IWRITE | stat.S_IREAD)
+    blob.write_bytes(b"bad!")
+    unlink = os.unlink
+
+    def held(path, *args, **kwargs):
+        if os.path.basename(path).startswith(".localforge-"):
+            raise PermissionError(13, "Access is denied", path)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", held)
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(entry_id=entry["id"])
+    assert caught.value.code == "blob_corrupt" and f.read_bytes() == b"v1"
+
+
 def test_undo_after_a_restore_undoes_the_restore_then_steps_back(store, work):
     f = work / "a.txt"
     f.write_bytes(b"v0")

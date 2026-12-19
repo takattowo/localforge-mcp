@@ -339,8 +339,8 @@ class CheckpointStore:
         """The prune every PRUNE_EVERY saves. While a restore runs, prune waits and runs after it."""
         try:
             self.prune()
-        except OSError:
-            pass  # the next prune tries again; the save still counts
+        except Exception:
+            pass  # the next prune tries again; the save or restore it follows still counts
 
     def save(self, path, *, group, action, _undone=None):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
@@ -683,8 +683,9 @@ class CheckpointStore:
             _writable(lambda: os.replace(temp, dest), dest, again=lambda: _replace(temp, dest))
         finally:
             if os.path.exists(temp):
-                os.chmod(temp, stat.S_IWRITE | stat.S_IREAD)
-                os.unlink(temp)
+                with contextlib.suppress(OSError):  # a leftover temp must not hide how the restore ended
+                    os.chmod(temp, stat.S_IWRITE | stat.S_IREAD)
+                    _retry(lambda: os.unlink(temp))
 
     def settle(self, entry_id):
         """Record the file's hash after a successful edit (None if the edit removed it)."""
