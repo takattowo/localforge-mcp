@@ -297,6 +297,25 @@ def test_range_text_reads_each_file_once(tmp_path, monkeypatch):
     assert sorted(reads) == ["a.txt", "b.txt"]
 
 
+def test_range_text_keeps_only_the_lines_its_ranges_need(tmp_path, monkeypatch):
+    import agent_runtime.capabilities as capabilities
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("".join("hit\n" if n in (10, 99990) else f"x{n}\n" for n in range(1, 100001)))
+    read, kept = capabilities._file_lines, []
+
+    def counted(path, *args):
+        lines = read(path, *args)
+        kept.append(len(lines))
+        return lines
+    monkeypatch.setattr(capabilities, "_file_lines", counted)
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
+                                       "range_pad": 2})
+    assert sorted((r["start"], r["end"], r["text"]) for r in out["ranges"]) == [
+        (8, 12, "8\tx8\n9\tx9\n10\thit\n11\tx11\n12\tx12"),
+        (99988, 99992, "99988\tx99988\n99989\tx99989\n99990\thit\n99991\tx99991\n99992\tx99992")]
+    assert kept and max(kept) <= 20, kept
+
+
 def test_ranges_from_a_crashed_search_are_marked_incomplete(tmp_path, monkeypatch):
     if not find_rg():
         pytest.skip("ripgrep unavailable")

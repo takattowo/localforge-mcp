@@ -386,17 +386,21 @@ def _mtime(path):
         return 0
 
 
-def _file_lines(path, first, last):
-    """Lines first..last of a file (1-based), LF only like the search engines; reads no further than last.
-    None when the file can't be read."""
-    lines = []
+def _file_lines(path, windows):
+    """{line number: text} for the lines inside windows, sorted (first, last) pairs (1-based), LF only like
+    the search engines; keeps no other line and reads no further than the last window. None when the file
+    can't be read."""
+    lines, windows = {}, iter(windows)
+    first, last = next(windows, (1, 0))
     try:
         with open(path, "rb") as handle:
             for number, raw in enumerate(handle, 1):
+                while number > last:
+                    first, last = next(windows, (None, None))
+                    if first is None:
+                        return lines
                 if number >= first:
-                    lines.append(raw.rstrip(b"\n").decode("utf-8", "replace").rstrip("\r"))
-                if number >= last:
-                    break
+                    lines[number] = raw.rstrip(b"\n").decode("utf-8", "replace").rstrip("\r")
     except OSError:
         return None
     return lines
@@ -2458,18 +2462,18 @@ class Capabilities:
         if incomplete:
             out["incomplete"] = True
         if with_text:
-            # One read per file, up to the furthest end any of its ranges asks for.
-            ends = {}
+            # One read per file, keeping only the lines its ranges cover.
+            windows = {}
             for file, r in shown:
-                ends[file] = max(ends.get(file, 0), r["end"])
-            read = {file: _file_lines(file, 1, end) for file, end in ends.items()}
+                windows.setdefault(file, []).append((r["start"], r["end"]))
+            read = {file: _file_lines(file, sorted(spans)) for file, spans in windows.items()}
             left, bare = RANGE_TEXT_CHARS, 0
             for file, r in shown:
                 if read[file] is None:
                     # Gone or unreadable since the search: no text rather than an empty one.
                     bare += 1
                     continue
-                lines = read[file][r["start"] - 1:r["end"]]
+                lines = [read[file][n] for n in range(r["start"], r["end"] + 1) if n in read[file]]
                 text = "\n".join(f"{n}\t{_cap_line(line)}" for n, line in enumerate(lines, r["start"]))
                 if len(text) > left:
                     # Too long for what is left: a smaller range after it may still fit.
