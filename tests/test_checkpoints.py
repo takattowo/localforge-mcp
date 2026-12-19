@@ -438,7 +438,23 @@ def test_a_restore_too_big_to_keep_its_own_backup_is_refused_and_writes_nothing(
     with pytest.raises(CheckpointError) as caught:
         store.restore(group=group)  # its own backup of the two files is 12 bytes
     assert caught.value.code == "restore_failed" and caught.value.message.startswith("nothing was restored")
+    assert caught.value.message.endswith("restore single checkpoints, or raise checkpoint_max_bytes")
     assert (a.read_bytes(), b.read_bytes()) == (b"a" * 6, b"b" * 6) and len(store.list()) == 2
+    store.close()
+
+
+def test_a_restore_counts_only_the_files_it_must_back_up_against_max_bytes(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, max_file_bytes=10)
+    a, b = work / "a", work / "b"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b" * 6)
+    group = store.begin()
+    edit(store, a, b"a" * 6, group)
+    edit(store, b, b"B" * 6, group)
+    b.write_bytes(b"b" * 6)  # changed back by hand: already what its backup holds, so nothing to back up
+    restored = store.restore(group=group)["restored"]
+    assert {os.path.basename(r["path"]): r["result"] for r in restored} == {"a": "written", "b": "unchanged"}
+    assert a.read_bytes() == b"a0"
     store.close()
 
 

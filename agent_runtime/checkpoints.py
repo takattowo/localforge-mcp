@@ -588,12 +588,20 @@ class CheckpointStore:
         for entry in targets:
             self._check_target(entry["path"])
             try:
-                sizes[entry["key"]] = os.path.getsize(entry["path"])
+                sizes[entry["id"]] = os.path.getsize(entry["path"])
             except OSError:
                 pass  # no file there: nothing to back up
-        if sum(sizes.values()) > self.max_bytes:  # save would refuse part way through
-            raise CheckpointError("restore_failed", "nothing was restored: backing up the current files "
-                                  "would need more than checkpoint_max_bytes")
+        if sum(sizes.values()) > self.max_bytes:  # over at a glance: count what save would store
+            stored = {}
+            for entry in targets:
+                sha256 = self._hash_now(entry["path"]) if entry["id"] in sizes else None
+                if sha256 not in (None, entry["sha256"]):  # an unchanged file is not backed up
+                    stored[sha256] = sizes[entry["id"]]  # the same content is stored once
+            total = sum(stored.values())
+            if total > self.max_bytes:  # save would refuse part way through
+                raise CheckpointError("restore_failed", "nothing was restored: backing up the current files "
+                                      f"would need more than checkpoint_max_bytes ({total / 1e6:.1f} MB of "
+                                      "current files); restore single checkpoints, or raise checkpoint_max_bytes")
         undo_group = self.begin(what)
         own = undo_group if skipped is not None else None
         with self._lock:
