@@ -1532,6 +1532,31 @@ def test_the_age_limit_leaves_a_group_a_call_is_still_building(tmp_path, work):
     store.close()
 
 
+def test_a_prune_skipped_for_a_restore_does_not_hold_back_the_next_retry(tmp_path, work, monkeypatch):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
+    for name in ("a", "b", "c"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    assert store.prune()["entries_removed"] == 0  # busy groups leave it over the limit: a retry is due
+    real, results = store.prune, []
+    monkeypatch.setattr(store, "prune", lambda: results.append(real()) or results[-1])
+    monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
+    store._prune_paused = 1  # a restore is running
+    (work / "d").write_bytes(b"d" * 6)
+    store.save(work / "d", group=store.begin(), action="write")
+    assert results == [{"skipped": "restore_running"}]
+    store._prune_paused = 0
+    monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1_000_000)
+    clock.now += 120  # the retry is due, 1 monotonic second after the skipped prune
+    clock.mono += 1
+    (work / "e").write_bytes(b"e" * 6)
+    store.save(work / "e", group=store.begin(), action="write")
+    assert len(results) == 2 and "skipped" not in results[1]
+    store.close()
+
+
 def test_the_store_reads_the_monotonic_source_it_is_given_and_patches_no_global(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)

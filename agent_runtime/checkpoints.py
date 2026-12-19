@@ -354,9 +354,10 @@ class CheckpointStore:
 
     def _auto_prune(self):
         """The prune every PRUNE_EVERY saves. While a restore runs, prune waits and runs after it."""
-        self._last_auto_prune = self._monotonic()
+        stamp, self._last_auto_prune = self._last_auto_prune, self._monotonic()
         try:
-            self.prune()
+            if self.prune().get("skipped"):  # it waits for a restore: no prune ran, so no retry is held back
+                self._last_auto_prune = stamp
         except Exception:
             pass  # the next prune tries again; the save or restore it follows still counts
 
