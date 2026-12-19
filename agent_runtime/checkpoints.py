@@ -290,6 +290,9 @@ class CheckpointStore:
         self._needs_newline = True  # until the write is known whole: a failed one can leave a partial line
         with open(self._index, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(lead + json.dumps(record, separators=(",", ":")) + "\n")
+            if "entry" in record:  # a backup must outlast a crash; a lost settle or undo mark costs far less
+                handle.flush()
+                os.fsync(handle.fileno())
         self._needs_newline = False
 
     def _mark(self, ids, by, cleared=()):

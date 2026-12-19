@@ -505,6 +505,17 @@ def test_a_restore_flushes_the_file_to_disk_before_it_replaces_the_old_one(store
     assert events[at - 1] == ("fsync", 17)  # a power cut can't leave a truncated file in its place
 
 
+def test_a_backup_record_is_on_disk_before_the_edit_goes_ahead(store, work, monkeypatch):
+    synced, fsync = [], os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), fsync(fd)))
+    f = work / "new.txt"
+    entry = store.save(f, group=store.begin(), action="write")  # no file yet: no blob to write
+    assert len(synced) == 1
+    f.write_bytes(b"x")
+    store.settle(entry["id"])
+    assert len(synced) == 1  # a lost settle only costs the overwrote_later_changes flag
+
+
 def test_undo_after_a_restore_undoes_the_restore_then_steps_back(store, work):
     f = work / "a.txt"
     f.write_bytes(b"v0")
