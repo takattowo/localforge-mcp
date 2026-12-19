@@ -654,7 +654,7 @@ GIT_STATE_TIMEOUT_SECONDS = 5
 GIT_STATE_MAX_DIRTY = 50
 # workspace map: git ls-files, which takes ~2 s on a 40,000-file repo.
 REPO_MAP_GIT_TIMEOUT_SECONDS = 10
-PATH_LOCK_STRIPES = 256
+PATH_LOCK_STRIPES = 4096
 # Saved outputs kept in the spill folder; older ones are pruned.
 SPILL_KEEP = 100
 # Every spill file starts with this; pruning touches nothing else.

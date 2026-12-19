@@ -229,12 +229,15 @@ def _check_lsp(cfg):
     cfg.lsp_opt_in = {lang: [str(Path(r).expanduser()) for r in roots] for lang, roots in cfg.lsp_opt_in.items()}
     if "csharp" in langs and not cfg.lsp_opt_in.get("csharp"):
         raise ValueError('csharp needs its repos in lsp_opt_in, e.g. {"csharp": ["D:/repo"]}: its server runs the repo\'s build')
-    for name in ("lsp_idle_timeout", "lsp_edit_wait"):
+    # An edit holds its path-lock stripe for up to twice lsp_edit_wait, so it is capped.
+    for name, most in (("lsp_idle_timeout", None), ("lsp_edit_wait", 15)):
         value = getattr(cfg, name)
         if not isinstance(value, dict) or not all(
                 lang in known and not isinstance(s, bool) and isinstance(s, (int, float)) and s > 0
+                and (most is None or s <= most)
                 for lang, s in value.items()):
-            raise ValueError(f'{name} must map a language to a positive number of seconds, e.g. {{"python": 3}}')
+            cap = f", at most {most}" if most else ""
+            raise ValueError(f'{name} must map a language to a positive number of seconds{cap}, e.g. {{"python": 3}}')
 
 
 # ${NAME} anywhere, %NAME% on Windows, bare $NAME. One pass checks and expands, unlike os.path.expandvars, which on

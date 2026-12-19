@@ -2447,11 +2447,11 @@ def test_replace_text_and_multi_edit_size_guard(tmp_path):
 
 def test_path_locks_are_bounded_stripes(tmp_path):
     server = make(tmp_path)
-    assert len(server.cap._path_locks) == 256
-    for i in range(300):
+    assert len(server.cap._path_locks) == 4096
+    for i in range(5000):
         with server.cap._locked_paths([tmp_path / f"f{i}.txt"]):
             pass
-    assert len(server.cap._path_locks) == 256
+    assert len(server.cap._path_locks) == 4096
 
 
 def test_guarded_write_completes_fails_and_times_out():
@@ -2671,6 +2671,16 @@ def test_progress_interval_must_be_a_sane_number(tmp_path, value):
     config.write_text('{"workspace_root": %s, "progress_interval_seconds": %s}' % (json.dumps(str(tmp_path)), value))
     with pytest.raises(ValueError, match="progress_interval_seconds"):
         Config.load(str(config))
+
+
+def test_lsp_edit_wait_is_capped(tmp_path):
+    # The edit holds its path-lock stripe while the language server catches up, up to twice this.
+    config = tmp_path / "localforge.json"
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "lsp_edit_wait": {"python": 15.5}}))
+    with pytest.raises(ValueError, match="lsp_edit_wait .* at most 15"):
+        Config.load(str(config))
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "lsp_edit_wait": {"python": 15}}))
+    assert Config.load(str(config)).lsp_edit_wait == {"python": 15}
 
 
 @pytest.mark.parametrize("value", [0, 0.05])
