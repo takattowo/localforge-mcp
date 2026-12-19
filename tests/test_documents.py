@@ -154,6 +154,32 @@ def test_deep_docx_nesting_is_corrupt(tmp_path):
     assert e.value.code == "corrupt" and "can't read this docx: RecursionError" in e.value.message
 
 
+def test_doctype_late_in_a_part_is_refused(tmp_path):
+    doc = (f'<?xml version="1.0"?><!--{" " * 4096}--><!DOCTYPE w:document [<!ENTITY e "boom">]>'
+           f'<w:document xmlns:w="{W}"><w:body>{wp("&e;")}</w:body></w:document>')
+    path = zipped(tmp_path / "late.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": doc})
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "corrupt" and "DOCTYPE" in e.value.message
+
+
+@pytest.mark.parametrize("declared,codec", [("UTF-16", "utf-16"), ("UTF-16LE", "utf-16-le"),
+                                            ("UTF-32", "utf-32"), ("ISO-8859-1", "latin-1")])
+def test_part_that_is_not_utf8_is_refused(tmp_path, declared, codec):
+    doc = f'<?xml version="1.0" encoding="{declared}"?><w:document xmlns:w="{W}"><w:body>{wp("hi")}</w:body></w:document>'
+    path = zipped(tmp_path / "u.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": doc.encode(codec)})
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "unsupported" and e.value.message == "a part of this file isn't UTF-8"
+
+
+def test_utf8_bom_and_declaration_are_read(tmp_path):
+    doc = f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:body>{wp("caf\u00e9")}</w:body></w:document>'
+    path = zipped(tmp_path / "b.docx", {"[Content_Types].xml": CONTENT_TYPES,
+                                        "word/document.xml": b"\xef\xbb\xbf" + doc.encode("utf-8")})
+    assert body_of(extract(path)) == "caf\u00e9"
+
+
 # ---- page selectors (through docx with three pages) ----
 
 @pytest.fixture

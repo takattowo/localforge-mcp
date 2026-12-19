@@ -103,10 +103,19 @@ def _member(zf, name):
     return data
 
 
+_XML_ENCODING = re.compile(rb"<\?xml[^>]*?encoding\s*=\s*[\"']([A-Za-z0-9._-]+)")
+
+
 def _xml(zf, name):
     data = _member(zf, name)
+    # UTF-8 only, so the DOCTYPE check below can't be dodged by another encoding.
+    head = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+    m = _XML_ENCODING.match(head[:200])
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in head[:4] or (
+            m and m[1].lower() not in (b"utf-8", b"utf8", b"us-ascii", b"ascii")):
+        raise DocumentError("unsupported", "a part of this file isn't UTF-8")
     # Office files have no DOCTYPE; refusing one rules out entity tricks.
-    if b"<!DOCTYPE" in data[:2048] or b"<!ENTITY" in data[:2048]:
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise DocumentError("corrupt", f"{name} has a DOCTYPE, which Office files never do")
     try:
         return ET.fromstring(data)
