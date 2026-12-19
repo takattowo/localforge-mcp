@@ -1211,6 +1211,26 @@ def test_writes_onto_a_file_locked_for_good_fail_fast(tmp_path, monkeypatch):
     assert len(calls) > 1 and (tmp_path / "a.txt").read_text() == "old"
     assert not [n for n in os.listdir(tmp_path) if n.startswith(".localforge-")]
 
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_delete_and_move_refuse_a_junction_and_leave_its_folder_alone(tmp_path):
+    import _winapi
+    server = make(tmp_path)
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "keep.txt").write_text("mine")
+    try:
+        _winapi.CreateJunction(str(tmp_path / "real"), str(tmp_path / "j"))
+    except OSError:
+        pytest.skip("junction creation unavailable")
+    for action, extra in (("delete", {"recursive": True}), ("delete", {}), ("move", {"destination": "k"})):
+        with pytest.raises(RuntimeFault, match="is a link") as fault:
+            server.cap.filesystem(action, "j", **extra)
+        assert fault.value.code == "invalid_arguments"
+        assert (tmp_path / "real" / "keep.txt").read_text() == "mine" and (tmp_path / "j" / "keep.txt").exists()
+        assert not (tmp_path / "k").exists()
+    # A plain folder still goes.
+    server.cap.filesystem("delete", "real", recursive=True)
+    assert not (tmp_path / "real").exists()
+
 def test_move_across_drives_skips_a_file_deleted_while_checking_for_links(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "proj").mkdir()

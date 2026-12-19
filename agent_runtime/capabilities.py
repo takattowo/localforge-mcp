@@ -124,6 +124,14 @@ def _replace_retrying(src, dest, seconds=None):
             time.sleep(0.1)
 
 
+def _refuse_link(path, work_dir):
+    """Refuse a symlink or junction as the path to delete or move: resolving it would act on the folder it points to."""
+    raw = os.path.abspath(os.path.join(work_dir, os.path.expandvars(os.path.expanduser(str(path)))))
+    if os.path.lexists(raw) and repomap._is_link(raw):
+        raise RuntimeFault("invalid_arguments", f"{raw} is a link (symlink or junction); delete or move the folder "
+                                                "it points to by its real path, or remove the link with execute")
+
+
 def _first_link(folder):
     """The first symlink or junction inside folder, else None: copying a folder follows them."""
     for root, dirs, files in os.walk(folder):
@@ -2179,6 +2187,7 @@ class Capabilities:
                     _fs_error("mkdir", target, e)
             return {"path": str(target)}
         if action == "delete":
+            _refuse_link(path, work_dir)
             saved = {}
             with self._locked_paths([target]):
                 try:
@@ -2200,6 +2209,7 @@ class Capabilities:
         if action == "move":
             if not destination:
                 raise RuntimeFault("invalid_arguments", "move requires destination")
+            _refuse_link(path, work_dir)
             dest = self.paths.resolve(destination, cwd=work_dir, access="write", must_exist=False)
             self.policy.authorize_path("move")
             saved = {}
