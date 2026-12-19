@@ -193,8 +193,9 @@ class LspBridge:
     def after_edit(self, path, before, check=True):
         """After a write, inside its path lock: tell the servers (files_changed), then check the edit, or sync an
         open file that gets no check (check false too). Returns the edit result's lsp block, or None; with check
-        false {status: skipped} when a check would have run (no UTF-16, NUL, over-size or unread file) and a server
-        is running for path (it is never started here). Never raises: a failure is a status error block."""
+        false {status: skipped} when a check would have run (no UTF-16, NUL, over-size or unread file) and path's
+        server would answer it (starting, running or stopped; it is never started here). Never raises: a failure is
+        a status error block."""
         if before is None:
             return None
         existed, old = before
@@ -211,9 +212,9 @@ class LspBridge:
             if new is None or not check:
                 if m.document(path) is not None:
                     m.sync(path)  # over 5 MB it refuses and closes the doc instead
-                # skipped only where a server is up for path: with none (not installed, not started) the check
-                # would have shown nothing either, and it is never started here
-                return {"status": "skipped"} if new is not None and m.client_for(path) is not None else None
+                # skipped only where path's server would answer a check: one not installed or failed would show
+                # nothing new, and none is started here
+                return {"status": "skipped"} if new is not None and m.served(path) else None
             # Decoded exactly as the manager reads files, so its cached baseline's hash matches.
             return self._block(m.check_edit(path, old.decode("utf-8-sig", "replace"),
                                             new.decode("utf-8-sig", "replace")))

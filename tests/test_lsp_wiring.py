@@ -514,6 +514,19 @@ def test_apply_patch_counts_no_skipped_file_when_no_server_is_ready_for_it(lsp_s
 
 
 @pytest.mark.lsp
+def test_apply_patch_on_a_server_still_starting_skips_the_rest_and_says_so(lsp_server, tmp_path):
+    server, ws = lsp_server(tl.lint_spec(tmp_path, extra={"delays": {"initialize": 3}}))
+    bridge = server.cap.lsp
+    paths = [tl.touch(ws / f"{name}.py", "x = 1\n") for name in "abcd"]
+    items = [(p, bridge.before(p)) for p in paths]
+    for p in paths:
+        p.write_text("x = 2\n")
+    blocks, note = bridge.after_patch(items)  # the first check starts the server: a cold start
+    assert blocks[0]["status"] == "starting" and blocks[1:] == [{"status": "skipped"}] * 3
+    assert note == "edit checks skipped for 3 files (server busy or not answering); call lsp diagnostics for them"
+
+
+@pytest.mark.lsp
 def test_apply_patch_skips_what_is_left_once_the_deadline_passes_after_ok_results(lsp_server, monkeypatch):
     server, ws = lsp_server()
     bridge = server.cap.lsp

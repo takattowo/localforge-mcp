@@ -1305,6 +1305,16 @@ class LspManager:
             s = self._servers.get((spec.language, _key(root)))
             return s.client if s is not None and s.state == "running" and not s.client.dead else None
 
+    def served(self, path):
+        """True when path's server would answer a check: starting, running, or stopped (a check starts it again).
+        False with none known yet, one unavailable or failed, or after close_all. Never starts one."""
+        spec, root = self.route(path)
+        if spec is None:
+            return False
+        with self._lock:
+            s = self._servers.get((spec.language, _key(root)))
+            return not self._closed.is_set() and s is not None and s.state in ("starting", "running", "stopped")
+
     def files_changed(self, changes):
         """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted.
         A deleted file open on a server is closed there first."""
