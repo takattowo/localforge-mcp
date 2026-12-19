@@ -144,6 +144,20 @@ def test_unreadable_files_keep_the_page_complete(tmp_path, monkeypatch):
 
 
 @ENGINES
+def test_multiline_block_keeps_its_blank_last_line(tmp_path, request, engine):
+    # Only the block's own line break goes: a match ending in an empty line ends on that line.
+    pick(request, engine)
+    server = make(tmp_path)
+    args = {"fixed_string": False, "multiline": True, "context_lines": 1}
+    (tmp_path / "a.txt").write_bytes(b"foo\n\nbar\n")
+    one = server.call("search", {**args, "query": r"foo\s+"})["results"][0]["matches"][0]
+    assert (one["line"], one["end_line"], one["text"], one["after"]) == (1, 2, "foo\n", ["3\tbar"])
+    (tmp_path / "a.txt").write_bytes(b"foo\n\nfoo\n\nzz")
+    two = server.call("search", {**args, "query": "foo\n\n"})["results"][0]["matches"]
+    assert [(m["line"], m["end_line"], m["text"], m["after"]) for m in two] == [(1, 4, "foo\n\nfoo\n", ["5\tzz"])]
+
+
+@ENGINES
 def test_multiline_match_is_a_block_of_consecutive_lines(tmp_path, request, engine):
     # ripgrep reports matches on consecutive lines as one: the Python engine does too.
     pick(request, engine)

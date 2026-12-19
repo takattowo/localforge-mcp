@@ -354,6 +354,13 @@ def _path_order(path):
     return Path(path).parts
 
 
+def _rg_lines(data):
+    """A ripgrep event's lines as text: only its own final line break dropped (a block may end in an empty
+    line), and each line's CR."""
+    text = _rg_text(data["lines"]) or ""
+    return "\n".join(line.rstrip("\r") for line in (text[:-1] if text.endswith("\n") else text).split("\n"))
+
+
 def _cap_events(events, per_file):
     """Paths whose matches max_per_file cut. ripgrep ran with -m per_file + 1 (multiline: without -m, so
     every match is there): the matches past the cap only mark the cut, so they become context lines
@@ -2628,8 +2635,7 @@ class Capabilities:
             seen[path] = seen.get(path, 0) + 1
             if per_file is not None and seen[path] > per_file:
                 continue
-            # A multiline match holds several lines: drop each one's CR, not only the last.
-            text = "\n".join(line.rstrip("\r") for line in (_rg_text(data["lines"]) or "").rstrip("\r\n").split("\n"))
+            text = _rg_lines(data)
             entry = {"path": path, "line": data["line_number"], "text": _cap_line(text)}
             if multiline:
                 entry["end_line"] = data["line_number"] + text.count("\n")
@@ -2649,7 +2655,7 @@ class Capabilities:
         lines, j = [], i + step
         while 0 <= j < len(events) and len(lines) < limit and events[j].get("type") in ("context", "match"):
             data = events[j]["data"]
-            lines.append(f"{data['line_number']}\t" + _cap_line((_rg_text(data["lines"]) or "").rstrip("\r\n")))
+            lines.append(f"{data['line_number']}\t" + _cap_line(_rg_lines(data)))
             j += step
         return lines[::-1] if step < 0 else lines
 
