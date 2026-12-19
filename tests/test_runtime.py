@@ -6041,3 +6041,23 @@ def test_process_ends_a_silent_process_at_its_idle_timeout(tmp_path):
     assert out["error_type"] == "backgrounded", out
     later = server.processes.wait(out["process_id"], wait_ms=20000)
     assert later["state"] == "exited" and later["ended"] == "idle_timeout", later
+
+
+READY_THEN_SLEEP = "import time; print('ready', flush=True); time.sleep(30)"
+
+
+@pytest.mark.parametrize("call", [{"action": "interrupt"}, {"action": "write", "text": "\u0003"}])
+def test_process_interrupt_sends_ctrl_c(tmp_path, call):
+    server = make(tmp_path)
+    pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", READY_THEN_SLEEP]})["process_id"]
+    try:
+        assert server.processes.wait(pid, pattern="ready", wait_ms=20000)["reason"] == "matched"
+        started = time.monotonic()
+        out = server.call("process", {**call, "process_id": pid})
+        assert out["interrupted"] is True and out["exited"] is True and out["state"] == "exited", out
+        assert time.monotonic() - started < 5
+        with pytest.raises(RuntimeFault) as exc:
+            server.call("process", {"action": "interrupt", "process_id": pid})
+        assert exc.value.code == "process_exited"
+    finally:
+        server.processes.stop(pid, True)

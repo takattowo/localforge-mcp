@@ -427,7 +427,7 @@ SCHEMAS = {
         "env": {"type": "object", "description": "Extra environment variables; denied names raise environment_denied."},
         "input": {"type": "string", "description": "Optional stdin text, max 65536 chars."}}, "required": ["command"]},
     "process": {"type": "object", "properties": {
-        "action": {"enum": ["start", "read", "wait", "write", "status", "list", "restart", "stop"], "description": "start, read, wait, write, status, list, restart, or stop. start needs command; the others except list need process_id. wait blocks until the process exits, an output line after `after` (default 0: all kept output) matches pattern, or wait_ms passes (default and max 60000), and returns reason (matched, exited, timeout), matched, tail (last tail_lines lines), and next_after (after a match, a wait from it goes on with the line after the matched one; output_held true when it exited but something it started still holds its output; without a pattern that ends the wait after ~1 s): use it instead of polling read during builds and tests."},
+        "action": {"enum": ["start", "read", "wait", "write", "status", "list", "restart", "stop", "interrupt"], "description": "start, read, wait, write, status, list, restart, stop, or interrupt. start needs command; the others except list need process_id. interrupt sends Ctrl+C (SIGINT to the process group; on Windows Ctrl+Break to its process group), as does write with text exactly \"\\u0003\", and returns interrupted and exited (whether it ended within ~2 s); interrupt: unsupported means Ctrl+C could not be sent, so use stop. wait blocks until the process exits, an output line after `after` (default 0: all kept output) matches pattern, or wait_ms passes (default and max 60000), and returns reason (matched, exited, timeout), matched, tail (last tail_lines lines), and next_after (after a match, a wait from it goes on with the line after the matched one; output_held true when it exited but something it started still holds its output; without a pattern that ends the wait after ~1 s): use it instead of polling read during builds and tests."},
         "process_id": {"type": "string", "description": "Stable id; auto-generated when start omits it."},
         "command": {"description": "Command to start. Prefer an argv array: no shell parsing, no quoting bugs. A string runs through the configured default_shell, so match its syntax.", "oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
         "cwd": {"type": "string", "description": "Working directory, absolute; required (for process: on start) unless require_absolute_paths is off, then defaults to runtime cwd (shared by every chat)."},
@@ -893,6 +893,7 @@ class Server:
         required_by_action = {
             "start": ["command"], "read": ["process_id"], "wait": ["process_id"], "write": ["process_id", "text"],
             "status": ["process_id"], "restart": ["process_id"], "stop": ["process_id"], "list": [],
+            "interrupt": ["process_id"],
         }
         if action not in required_by_action:
             raise RuntimeFault("invalid_action", f"Unknown process action: {action}")
@@ -907,6 +908,7 @@ class Server:
         if action == "list": return self.processes.list()
         if action == "restart": return self.processes.restart(args["process_id"])
         if action == "stop": return self.processes.stop(args.pop("process_id"), **args)
+        if action == "interrupt": return self.processes.interrupt(args["process_id"])
         raise RuntimeFault("invalid_action", f"Unknown process action: {action}")
 
     def _todo(self, args):

@@ -23,6 +23,8 @@ MAX_WAIT_TAIL_LINES = 1000
 MAX_WAIT_MARKS = 32
 # How long wait gives output still held after the process exits.
 EXIT_GRACE_SECONDS = 1.0
+# How long interrupt waits to see the process exit.
+INTERRUPT_WAIT_SECONDS = 2
 
 @dataclass
 class Chunk:
@@ -469,6 +471,9 @@ class ProcessManager:
             del item.marks[min(item.marks)]
 
     def write(self, process_id, text, append_newline=True):
+        if text == "\x03":
+            # Ctrl+C typed as text: a pipe can't carry it as a signal.
+            return self.interrupt(process_id)
         item = self._get(process_id)
         if item.proc.poll() is not None:
             raise RuntimeFault("process_exited", "Process already exited")
@@ -505,6 +510,27 @@ class ProcessManager:
         if "ok" not in outcome:
             raise RuntimeFault("stdin_closed", "Process stdin is closed")
         return {"process_id": process_id, "written_bytes": len(data)}
+
+    def interrupt(self, process_id):
+        """Ctrl+C: SIGINT to the process group on POSIX; on Windows CTRL_BREAK_EVENT
+        to its process group (each child starts in its own, see _creation, which
+        ignores CTRL_C_EVENT), which reaches it when it shares this server's console."""
+        item = self._get(process_id)
+        if item.proc.poll() is not None:
+            raise RuntimeFault("process_exited", "Process already exited")
+        try:
+            if os.name == "nt":
+                os.kill(item.proc.pid, signal.CTRL_BREAK_EVENT)
+            else:
+                os.killpg(item.proc.pid, signal.SIGINT)
+        except OSError as e:
+            return {**self.status(process_id), "interrupted": False, "interrupt": "unsupported",
+                    "note": f"Could not send Ctrl+C ({e}); use process stop."}
+        try:
+            item.proc.wait(timeout=INTERRUPT_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        return {**self.status(process_id), "interrupted": True, "exited": item.proc.poll() is not None}
 
     def _terminate_tree(self, item, force=False):
         # An exited process may have left children running (holding its
