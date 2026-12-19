@@ -1263,6 +1263,8 @@ def test_a_folder_lstat_cannot_read_is_not_taken_for_a_link(tmp_path, monkeypatc
         links.append("s")
     except (OSError, NotImplementedError):
         pass  # no right to make symlinks (Windows without developer mode)
+    if not links:
+        pytest.skip("no junction or symlink could be made here")
     real = os.lstat
 
     def denied(path, *args, **kwargs):
@@ -1330,9 +1332,20 @@ def test_a_patch_stopped_right_after_a_write_still_tells_the_servers(tmp_path, m
         server.cap.filesystem("apply_patch", ".", patch=patch)
     assert (tmp_path / "a.txt").read_text() == "new\n" and told == [("a.txt", "before", False)]
 
-def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
+def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path, monkeypatch):
     import tracemalloc
     server = make(tmp_path)
+    steps, real = [], type(server.cap)._ranges
+
+    def measured(self, *args, **kwargs):
+        # Only the range-text step counts: without ripgrep the Python engine reads the whole file in this process.
+        before = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        try:
+            return real(self, *args, **kwargs)
+        finally:
+            steps.append(tracemalloc.get_traced_memory()[1] - before)
+    monkeypatch.setattr(type(server.cap), "_ranges", measured)
     (tmp_path / "big.txt").write_text("hit\n" + "".join(f"line {n:07d} {'x' * 40}\n" for n in range(100_000)) + "hit\n")
     with pytest.raises(RuntimeFault, match="range_pad") as fault:
         server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_pad": 1_000_000})
@@ -1342,13 +1355,12 @@ def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
         # One range over the whole file: far over the text budget, so it comes back bare.
         out = server.call("multi_search", {"searches": [{"query": "hit", "max_file_size_bytes": 10_000_000}],
                                            "ranges": True, "range_text": True, "range_pad": 200, "range_gap": 10**9})
-        peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     [r] = out["ranges"]
     assert "text" not in r and "1 of the ranges came back without text" in out["note"]
-    if find_rg():  # without ripgrep the Python engine reads the file in this process, and that read shows in the peak
-        assert peak < 2_000_000, peak
+    [peak] = steps
+    assert peak < 2_000_000, peak
 
 def test_range_text_skips_a_range_over_its_budget_and_reads_on(tmp_path):
     server = make(tmp_path)
@@ -1382,7 +1394,11 @@ def test_a_file_named_like_a_glob_error_is_no_invalid_glob(tmp_path, monkeypatch
         assert "Invalid glob" not in e.message
     else:
         assert out["incomplete"] is True and "Access is denied" in out["error"], out
-    monkeypatch.undo()
+
+
+def test_a_bad_glob_is_an_invalid_glob_error(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n")
     with pytest.raises(RuntimeFault, match="Invalid glob") as fault:
         server.cap.search("hit", ".", glob=["["])
     assert fault.value.code == "invalid_arguments"
@@ -5233,11 +5249,22 @@ def _exec_entries(server):
     return [p["process_id"] for p in server.processes.list() if p["process_id"].startswith("exec-")]
 
 
+def _python_child_timeout(server):
+    """A timeout in seconds a Python child can be trusted to print its first line within, even on a loaded PC:
+    3 times the slower of two bare starts right now, plus 1, at least 3."""
+    slowest = 0
+    for _ in range(2):
+        started = time.monotonic()
+        assert server.call("execute", {"command": [sys.executable, "-c", "pass"]})["success"]
+        slowest = max(slowest, time.monotonic() - started)
+    return max(3, int(3 * slowest) + 1)
+
+
 def test_execute_moves_to_background_on_timeout(tmp_path):
     server = make(tmp_path)
     # A loaded PC can take seconds to start a Python child, so the timeout comes from what a start costs now
     # (at least 3 s), and 'later' comes 2 s past it.
-    timeout = max(3, int(3 * _start_seconds(server)) + 1)
+    timeout = _python_child_timeout(server)
     code = (f"import time\nprint('started', flush=True)\ntime.sleep({timeout + 2})\n"
             "print('later', flush=True)\ntime.sleep(30)")
     out = server.cap.execute([sys.executable, "-c", code], timeout=timeout)
@@ -6302,21 +6329,16 @@ def test_a_cancelled_execute_stops_its_command(tmp_path):
 SILENT = "import time; print('asking', flush=True); time.sleep(30)"
 
 
-def _start_seconds(server):
-    """How long a Python child takes to start and exit right now."""
-    started = time.monotonic()
-    assert server.call("execute", {"command": [sys.executable, "-c", "pass"]})["success"]
-    return time.monotonic() - started
-
-
 def test_execute_stops_a_command_silent_past_its_idle_timeout(tmp_path):
     server = make(tmp_path)
     # The idle clock starts at spawn, so a child's start counts as silence, and on a loaded PC a Python child can
     # take over 3 s to print its first line (then the idle stop's taskkill /F gives it exit code 1). So the timeout
-    # comes from what a start costs now, at least 3 s; SILENT stays quiet for 30 s.
-    idle = max(3, int(3 * _start_seconds(server)) + 1)
+    # comes from what a start costs now, at least 3 s; the child stays quiet for 10 times that, so a slow start
+    # can't make it exit before the idle stop.
+    idle = _python_child_timeout(server)
+    silent = f"import time; print('asking', flush=True); time.sleep({10 * idle})"
     started = time.monotonic()
-    out = server.call("execute", {"command": [sys.executable, "-c", SILENT], "idle_timeout": idle})
+    out = server.call("execute", {"command": [sys.executable, "-c", silent], "idle_timeout": idle})
     assert out["success"] is False and out["error_type"] == "idle_timeout", out
     assert "asking" in out["stdout"] and f"no output for {idle} s" in out["hint"], out
     assert "process write" in out["hint"] and time.monotonic() - started < 4 * idle and _exec_entries(server) == []
