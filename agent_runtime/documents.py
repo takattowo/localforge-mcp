@@ -58,8 +58,9 @@ _SHEET_MESSAGE = "spreadsheets aren't supported; export it as PDF"
 
 def detect(path):
     """Return "pdf", "docx", "pptx", "ole" (an Office file extract refuses) or None, by
-    content; the extension only settles unclear cases. Reads the first 1 KB, and the zip directory
-    of a zip that looks like Office (by extension or first member name). Raises DocumentError("corrupt") for a damaged Office zip."""
+    content; the extension only settles unclear cases. Reads the first 1 KB, and the zip
+    directory of a zip that looks like Office (by extension or first member name). Raises
+    DocumentError("corrupt") for a damaged Office zip."""
     ext = os.path.splitext(str(path))[1].lower()
     with open(path, "rb") as f:
         head = f.read(1024)
@@ -187,8 +188,8 @@ def _cell(text):
 _BREAK = object()  # an explicit page break in a stream of paragraph text
 _SOFT = object()   # Word's rendered page break: a new page only if this one has something on it
 _PIC = object()    # a picture: content on the page, though not text
-_WRAP = {"ins", "hyperlink", "smartTag", "sdt", "sdtContent", "fldSimple", "moveTo", "customXml"}
 _CONTAINERS = ("sdt", "sdtContent", "customXml", "ins", "moveTo")  # walked through; never del or moveFrom
+_WRAP = set(_CONTAINERS) | {"hyperlink", "smartTag", "fldSimple"}
 _SKIP = ("Fallback", "del", "moveFrom")  # mc:Fallback copies the Choice; the others are deleted text
 _BLOCK = ("body",) + _CONTAINERS
 # Symbol-font glyphs in the private use area, by (font, char)

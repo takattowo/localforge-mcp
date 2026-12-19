@@ -382,7 +382,7 @@ SCHEMAS = {
         "offset": {"type": "integer", "description": "Byte offset for legacy read mode; for a document read, characters to skip in the first page returned (next_offset); list page offset when action is list. Ignored in line mode."},
         "max_bytes": {"type": "integer", "description": "Byte cap for legacy read mode."},
         "pages": {"type": "string", "description": "read of a PDF, .docx or .pptx only: pages (slides) to return, such as 3, 1-5, 2,4,7-9 or 5- (page 5 on), at most 20 per call; default 1-. A range running past the end is clamped. A .docx is split at its page breaks. PDF needs the pdf extra."},
-        "max_chars": {"type": "integer", "description": "read of a document only: most characters returned, at least 100; default and most max_read_chars."},
+        "max_chars": {"type": "integer", "description": "read of a document only: most characters returned, at least 100; default and at most max(100, max_read_chars)."},
         "old_text": {"type": "string", "description": "Text to find for replace_text; exact, else retried ignoring typographic quotes/dashes/spaces, then trailing whitespace per line, then without read's N<TAB> line-number prefixes (the result then has match); an exact match that could be those numbered lines instead is refused."},
         "new_text": {"type": "string", "description": "Replacement text for replace_text."},
         "expected_occurrences": {"type": "integer", "description": "Required match count for replace_text, default 1."},
