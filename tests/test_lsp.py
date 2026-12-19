@@ -1554,6 +1554,18 @@ def test_unchanged_pull_reuses_the_stored_items(manager, tmp_path):
     assert "previousResultId" not in sent[0] and sent[-1]["previousResultId"] == "1"
 
 
+def test_a_full_pull_without_a_result_id_forgets_the_old_one(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "x\n")
+    full = {"kind": "full", "items": []}
+    spec = fake_spec(tmp_path, pull=True, sequences={"textDocument/diagnostic": [{**full, "resultId": "r1"}, full]})
+    spec.diag_settle = 0
+    m = manager({"python": spec})
+    ok(m, a)
+    for _ in range(3):
+        assert m.diagnostics(a)["status"] == "ok"
+    assert [p.get("previousResultId") for p in pulls(tmp_path)] == [None, "r1", None]
+
+
 def test_no_fresh_set_in_time_is_a_timeout_with_the_last_one(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.6)})  # no refresh, settle never comes

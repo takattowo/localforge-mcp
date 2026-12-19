@@ -1428,9 +1428,11 @@ class LspManager:
                 if e.kind != "timeout":
                     raise
                 return diag, False
-            items = (diag or {}).get("items", []) if reply.get("kind") == "unchanged" else reply.get("items") or []
+            unchanged = reply.get("kind") == "unchanged"
+            items = (diag or {}).get("items", []) if unchanged else reply.get("items") or []
             diag = {"version": want["version"], "text": want["text"], "epoch": want["epoch"], "items": items,
-                    "fresh": fresh, "at": self.clock(), "result_id": reply.get("resultId") or prev}
+                    "fresh": fresh, "at": self.clock(),
+                    "result_id": (reply.get("resultId") or prev) if unchanged else reply.get("resultId")}
             if fresh:
                 return diag, True
             until = min(deadline, mark["at"] + s.spec.diag_settle, self.clock() + 1.0)
