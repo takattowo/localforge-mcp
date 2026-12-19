@@ -339,6 +339,23 @@ def test_a_folder_backup_does_not_follow_a_junction_out_of_it(tmp_path):
     done = server.call("filesystem", {"action": "move", "path": "d", "destination": "m"})
     assert done["checkpoint_files"] == 2
     assert sorted(Path(e["path"]).name for e in server.cap.checkpoints.list()) == ["a.txt", "a.txt", "b.txt", "b.txt"]
+    assert "1 link not backed up; undo won't recreate it" in done["note"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_folder_delete_with_a_junction_in_it_says_undo_will_not_recreate_the_link(tmp_path):
+    from test_workspace_map import _junction
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    tree(root / "d")
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"s")
+    _junction(root / "d" / "j", outside)
+    server = make(root)
+    done = fs(server, action="delete", path="d", recursive=True)
+    assert done["checkpoint_files"] == 2 and "1 link not backed up; undo won't recreate it" in done["note"]
+    assert (outside / "secret.txt").read_bytes() == b"s"
+    fs(server, action="restore", group=done["checkpoint_group"])
+    assert files_under(root / "d") == ["a.txt", "sub/b.txt"] and not os.path.lexists(root / "d" / "j")
 
 
 def test_a_folder_past_the_file_cap_is_deleted_without_a_checkpoint(tmp_path, monkeypatch):

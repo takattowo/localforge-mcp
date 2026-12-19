@@ -1578,9 +1578,11 @@ class Capabilities:
             out["checkpoint_skipped"] = "link"
             self._skip_note(out, "link")
             return []
-        files, total = [], 0
+        files, total, links = [], 0, 0
         for root, dirs, names in os.walk(folder):
-            dirs[:] = [d for d in dirs if not repomap._is_link(os.path.join(root, d))]  # a junction leads out of it
+            kept = [d for d in dirs if not repomap._is_link(os.path.join(root, d))]  # a junction leads out of it
+            links += len(dirs) - len(kept)
+            dirs[:] = kept
             for name in names:
                 path = Path(root) / name
                 try:
@@ -1588,6 +1590,7 @@ class Capabilities:
                 except OSError:
                     continue
                 if not stat.S_ISREG(info.st_mode):
+                    links += stat.S_ISLNK(info.st_mode)
                     continue
                 files.append(path)
                 total += info.st_size
@@ -1598,6 +1601,9 @@ class Capabilities:
                     out["checkpoint_skipped"] = why
                     self._skip_note(out, why)
                     return []
+        if links:
+            self._noted(out, f"{links} link{'s' if links > 1 else ''} not backed up; "
+                             f"undo won't recreate {'them' if links > 1 else 'it'}.")
         if not files:
             out["checkpoint_files"] = 0
             return []
