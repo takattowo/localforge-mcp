@@ -1366,3 +1366,34 @@ def test_a_prune_skipped_for_busy_groups_runs_at_the_first_save_after_a_minute(t
     store.save(work / "e", group=store.begin(), action="write")
     assert len(store.list()) == 2  # the newest group of the prune, and the save after it
     store.close()
+
+
+def test_a_group_saved_to_before_and_after_a_clock_step_back_stays_busy(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    a, b = store.begin(), store.begin()
+    for name in ("a1", "a2", "b1", "b2"):
+        (work / name).write_bytes(name.encode() * 3)
+    b1 = store.save(work / "b1", group=b, action="write")
+    clock.now -= 1000  # the clock stepped back while group B was being built
+    store.save(work / "a1", group=a, action="write")
+    store.save(work / "a2", group=a, action="write")
+    b2 = store.save(work / "b2", group=b, action="write")
+    assert store.prune()["entries_removed"] == 0  # both saved to a moment ago
+    clock.now += 61
+    assert store.prune()["entries_removed"] == 2
+    assert [e["id"] for e in store.list()] == [b2["id"], b1["id"]]  # A goes; B, saved to last, stays
+    store.close()
+
+
+def test_a_prune_for_space_never_drops_the_group_saved_to_last(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    for name in ("a", "b"):
+        (work / name).write_bytes(name.encode() * 6)
+    store.save(work / "a", group=store.begin(), action="write")
+    clock.now += 30
+    store.save(work / "b", group=store.begin(), action="write")
+    clock.now -= 20  # stepped back: a looks busy, b is stamped ahead yet is the group saved to last
+    assert store.prune()["entries_removed"] == 0
+    store.close()

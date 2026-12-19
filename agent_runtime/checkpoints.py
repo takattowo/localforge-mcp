@@ -777,7 +777,8 @@ class CheckpointStore:
         """Drop whole groups, never part of one: first any group over max_bytes or MAX_ENTRIES on
         its own, then those whose newest entry is past max_age_seconds (never the newest group),
         then the oldest while the blobs they reference total over max_bytes or the entries number
-        over MAX_ENTRIES, skipping any saved to in the last minute (a call may still be saving).
+        over MAX_ENTRIES, skipping any whose last entry was saved in the last minute and the group
+        saved to last (a call may still be saving).
         Then delete blobs nothing references."""
         self._require()
         with self._lock:
@@ -804,7 +805,8 @@ class CheckpointStore:
             for g in kept:
                 if total <= self.max_bytes and count <= MAX_ENTRIES:
                     break
-                if busy < max(e["_ts"] for e in members[g]) <= now:  # not one stamped ahead: the clock stepped back
+                # Its last entry, not its newest stamp: one from before a clock step back says nothing.
+                if g == order[-1] or busy < members[g][-1]["_ts"] <= now:
                     held = True
                     continue
                 for e in members[g]:
