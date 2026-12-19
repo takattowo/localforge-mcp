@@ -384,16 +384,17 @@ class CheckpointStore:
                 stored = self._stored(sha256, size)
                 mode = stat.S_IMODE(info.st_mode)
             with self._lock:
-                # A group must fit whole, else prune would drop it, or part of it mid-call.
-                shas, total, count = self._tally.get(group, ({}, 0, 0))
-                total += size if info is not None and sha256 not in shas else 0
-                if total > self.max_bytes or count >= MAX_ENTRIES:
-                    return {"skipped": "too_large_group"}
                 self._saves += 1
                 if self._saves >= PRUNE_EVERY:
                     # Before this save's blob is placed, so it is never taken for an orphan.
                     self._saves = 0
                     self._auto_prune()
+                # A group must fit whole, else prune would drop it, or part of it mid-call. Read after
+                # the prune, which may have dropped the group's older entries.
+                shas, total, count = self._tally.get(group, ({}, 0, 0))
+                total += size if info is not None and sha256 not in shas else 0
+                if total > self.max_bytes or count >= MAX_ENTRIES:
+                    return {"skipped": "too_large_group"}
                 if temp is not None:
                     self._place_blob(temp, sha256, size, stored)
                     temp = None
@@ -765,7 +766,8 @@ class CheckpointStore:
         """Drop whole groups, never part of one: first any group over max_bytes or MAX_ENTRIES on
         its own, then those whose newest entry is past max_age_seconds (never the newest group),
         then the oldest while the blobs they reference total over max_bytes or the entries number
-        over MAX_ENTRIES. Then delete blobs nothing references."""
+        over MAX_ENTRIES, skipping any saved to in the last minute (a call may still be saving).
+        Then delete blobs nothing references."""
         self._require()
         with self._lock:
             if self._prune_paused:  # a restore is reading blobs: the prune runs when it ends
@@ -785,16 +787,21 @@ class CheckpointStore:
                     if e["existed"]:
                         refs[e["sha256"]] = refs.get(e["sha256"], 0) + 1
                         sizes[e["sha256"]] = e["size"] or 0
-            total, count, drop = sum(sizes.values()), sum(len(members[g]) for g in kept), 0
-            while drop < len(kept) and (total > self.max_bytes or count > MAX_ENTRIES):
-                for e in members[kept[drop]]:
+            total, count, drop = sum(sizes.values()), sum(len(members[g]) for g in kept), set()
+            busy = self.clock() - 60
+            for g in kept:
+                if total <= self.max_bytes and count <= MAX_ENTRIES:
+                    break
+                if max(e["_ts"] for e in members[g]) > busy:
+                    continue
+                for e in members[g]:
                     count -= 1
                     if e["existed"]:
                         refs[e["sha256"]] -= 1
                         if not refs[e["sha256"]]:
                             total -= sizes.pop(e["sha256"])
-                drop += 1
-            keep = set(kept[drop:])
+                drop.add(g)
+            keep = set(kept) - drop
             self._tally = {g: t for g, t in self._tally.items() if g in keep}
             kept = [e for e in self._entries.values() if e["group"] in keep]
             removed = len(self._entries) - len(kept)

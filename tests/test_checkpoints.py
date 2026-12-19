@@ -325,16 +325,19 @@ def test_prune_drops_the_oldest_entries_past_the_size_limit(tmp_path, work):
         (work / name).write_bytes(name.encode() * 6)
         saved.append(store.save(work / name, group=store.begin(), action="write"))
         clock.now += 1
+    clock.now += 60  # a group saved to in the last minute may be a call still saving: prune leaves it
     assert store.prune()["entries_removed"] == 2
     assert [e["id"] for e in store.list()] == [saved[2]["id"]]
     assert blob_files(store) == [sha(b"cccccc")]
 
 
 def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, monkeypatch):
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10)
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
+    clock.now += 60
     real, calls = os.replace, []
 
     def flaky(src, dst):
@@ -412,6 +415,18 @@ def test_a_save_that_would_put_its_group_over_max_bytes_is_skipped_so_prune_neve
     store.close()
 
 
+def test_a_prune_for_space_leaves_a_group_still_being_saved_whole(tmp_path, work, monkeypatch):
+    monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=Clock())
+    a, b = store.begin(), store.begin()
+    for name, group, size in (("a1", a, 600), ("b1", b, 500), ("a2", a, 100)):
+        (work / name).write_bytes(name.encode() * (size // 2))
+        assert "id" in store.save(work / name, group=group, action="apply_patch")
+    assert sorted(e["path"] for e in store.list(group=a)) == [str(work / "a1"), str(work / "a2")]
+    assert store._tally[a][1:] == (700, 2)  # what the next save of a checks its limits against
+    store.close()
+
+
 def test_a_restore_too_big_to_keep_its_own_backup_is_refused_and_writes_nothing(tmp_path, work):
     store = CheckpointStore(tmp_path / "ck", max_bytes=10, max_file_bytes=10)
     a, b = work / "a", work / "b"
@@ -429,7 +444,8 @@ def test_a_restore_too_big_to_keep_its_own_backup_is_refused_and_writes_nothing(
 
 def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch):
     monkeypatch.setattr(checkpoints, "MAX_ENTRIES", 3)
-    store = CheckpointStore(tmp_path / "ck")
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock)
     (work / "a").write_bytes(b"a")
     groups = []
     for count in (2, 1, 2):
@@ -437,6 +453,7 @@ def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch)
         for _ in range(count):
             store.save(work / "a", group=group, action="write")
         groups.append(group)
+    clock.now += 60
     assert store.prune()["entries_removed"] == 2
     assert [len(store.list(group=g)) for g in groups] == [0, 1, 2]
 
@@ -822,6 +839,7 @@ def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
         (work / "a").write_bytes(b"x%d" % i)
         last = store.save(work / "a", group=store.begin(), action="write")
     assert len(store.list(limit=500)) == 200
+    clock.now += 60
     newest = store.save(work / "a", group=store.begin(), action="write")
     # The blobs total far over the 4-byte limit; the prune runs before the 200th save's entry is
     # added, and keeps only the newest group there was (x198, 4 bytes).
