@@ -465,7 +465,7 @@ def test_zip_member_over_50mb_refused(tmp_path):
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
-R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+R = documents.R_NS
 RELS = "http://schemas.openxmlformats.org/package/2006/relationships"
 NS = f'xmlns:a="{A}" xmlns:p="{P}" xmlns:r="{R}"'
 
@@ -506,7 +506,7 @@ def make_pptx(tmp_path, slides, order=None, name="d.pptx", extra=None):
     rels += f'<Relationship Id="rId1" Type="{R}/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
     members["ppt/_rels/presentation.xml.rels"] = f'<Relationships xmlns="{RELS}">{rels}</Relationships>'
     for k, s in enumerate(slides, 1):
-        show = ' show="0"' if s.get("hidden") else ""
+        show = f' show="{s.get("show", "0")}"' if s.get("hidden") else ""
         members[f"ppt/slides/slide{k}.xml"] = (f"<p:sld {NS}{show}><p:cSld><p:spTree>{s.get('shapes', '')}</p:spTree></p:cSld></p:sld>")
         srels = f'<Relationship Id="rId1" Type="{R}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
         srels += s.get("rels", "")
@@ -574,6 +574,13 @@ def test_pptx_slide_past_the_end(tmp_path):
     with pytest.raises(DocumentError) as e:
         extract(make_pptx(tmp_path, [{"shapes": sp("a")}]), pages="2")
     assert e.value.code == "invalid_arguments" and "slides" in e.value.message
+
+
+def test_pptx_hidden_slide_show_values(tmp_path):
+    slides = [{"shapes": sp(v), "hidden": True, "show": v} for v in ("false", "off", "1", "true")]
+    markers = [l for l in extract(make_pptx(tmp_path, slides))["text"].split("\n") if l.startswith("---")]
+    assert markers == ["--- slide 1 (hidden) ---", "--- slide 2 (hidden) ---", "--- slide 3 ---", "--- slide 4 ---"]
+
 
 def test_pptx_with_no_slides(tmp_path):
     path = make_pptx(tmp_path, [])
@@ -801,5 +808,3 @@ def test_pdf_garbage_is_corrupt(tmp_path, pypdf_mod):
     with pytest.raises(DocumentError) as e:
         extract(str(p))
     assert e.value.code == "corrupt"
-
-# --- more tests below ---

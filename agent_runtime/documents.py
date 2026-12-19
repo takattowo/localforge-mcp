@@ -426,7 +426,7 @@ def _rels(zf, part):
     return out
 
 
-def _xy(el):
+def _yx(el):
     """(y, x) of a shape from its a:off; (0, 0) when it has none (it inherits from the layout).
     shortcut: layout positions are not resolved, so such a shape sorts first."""
     for c in el:
@@ -526,7 +526,7 @@ def _shape_items(tree, ctx):
         else:
             continue
         if lines:
-            items.append((_xy(el), lines, title))
+            items.append((_yx(el), lines, title))
     return items
 
 
@@ -546,7 +546,7 @@ def _slide_text(zf, part):
         if notes:
             body = (body + "\n\n" if body else "") + "Notes:\n" + "\n".join(notes)
     pics = tree is not None and any(_local(e) == "pic" for e in tree.iter())
-    return body, root.get("show") == "0", bad, pics
+    return body, root.get("show") in ("0", "false", "off"), bad, pics
 
 
 def _pptx(path, stack):
