@@ -1,5 +1,4 @@
 """File checkpoints: backups taken before LocalForge changes a file, undo and restore."""
-import contextlib
 import hashlib
 import os
 import shutil
@@ -461,7 +460,19 @@ def test_a_settle_whose_append_fails_leaves_the_entry_unsettled(store, work, mon
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(store, "_append", fail)
-    with contextlib.suppress(OSError):
-        store.settle(entry["id"])
+    assert store.settle(entry["id"])["skipped"] == "error"
     assert store.list()[0]["after_sha256"] is None
+
+
+def test_settle_reports_a_file_it_cannot_read_instead_of_raising(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = store.save(f, group=store.begin(), action="write")
+
+    def denied(path):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(checkpoints, "_hash_file", denied)
+    result = store.settle(entry["id"])
+    assert result["skipped"] == "error" and "PermissionError" in result["error"]
 

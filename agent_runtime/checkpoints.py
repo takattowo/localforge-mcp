@@ -473,11 +473,14 @@ class CheckpointStore:
             return {"skipped": "in_use"}
         with self._lock:
             entry = self._get(entry_id)
-        after = _hash_file(entry["path"])
-        with self._lock:
-            self._append({"settle": entry_id, "after_sha256": after})
-            entry["after_sha256"], entry["settled"] = after, True
-            return self._public(entry)
+        try:
+            after = _hash_file(entry["path"])
+            with self._lock:
+                self._append({"settle": entry_id, "after_sha256": after})
+                entry["after_sha256"], entry["settled"] = after, True
+                return self._public(entry)
+        except OSError as e:
+            return {"skipped": "error", "error": _one_line(e)}  # the entry stays unsettled
 
     # pruning ---------------------------------------------------------
 
