@@ -2271,7 +2271,10 @@ class Capabilities:
         if offset is not None and out.get("truncated"):
             out["next_offset"] = start + maximum
         elif out.get("truncated"):
-            out = self._noted(out, "More remain: pass offset 0, then each next_offset, to page through all of them in order.")
+            # A hint, not a note: a note on a cut page means something else (over the cap, rg -l mode).
+            out["hint"] = (f"Pass offset 0, then each next_offset, to page through every "
+                           f"{'file' if files_only or count else 'match'} in "
+                           f"{'count order' if count else 'newest-first order' if newest else 'path order'}.")
         if not count and not names_only:
             self._group_by_file(out)
         more = set(out.pop("more_in_file", ()))

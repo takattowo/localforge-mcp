@@ -104,7 +104,8 @@ def test_offset_pages_through_matches_in_path_order(tmp_path, request, engine):
     assert counts["next_offset"] == 3 and counts["total"] == 7
     # Without offset a cut page says how to get every match.
     cut = server.call("search", {"query": "hit", "max_results": 3})
-    assert "spread" in cut and "pass offset 0" in cut["note"]
+    assert "spread" in cut and "pass offset 0" in cut["hint"].lower() and "every match in path order" in cut["hint"]
+    assert "note" not in cut
 
 
 def test_offset_must_not_be_negative(tmp_path):
