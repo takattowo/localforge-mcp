@@ -24,8 +24,8 @@ def wr(text):
     return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
 
 
-def wp(*runs, style=None, num=None, before=False):
-    ppr = ""
+def wp(*runs, style=None, num=None, before=False, extra=""):
+    ppr = extra
     if style:
         ppr += f'<w:pStyle w:val="{style}"/>'
     if before:
@@ -63,7 +63,12 @@ def make_docx(tmp_path, body, footnotes=None, endnotes=None, name="d.docx"):
 
 
 PAGE_BREAK = '<w:r><w:br w:type="page"/></w:r>'
-RENDERED_BREAK = "<w:r><w:lastRenderedPageBreak/><w:t>x</w:t></w:r>"
+RENDERED_BREAK = "<w:r><w:lastRenderedPageBreak/></w:r>"
+DRAWING = "<w:r><w:drawing/></w:r>"
+
+
+def sect_pr(kind=None):
+    return "<w:sectPr>" + (f'<w:type w:val="{kind}"/>' if kind else "") + "</w:sectPr>"
 
 
 def body_of(result):
@@ -305,7 +310,7 @@ def test_docx_page_breaks_split_pages(tmp_path):
     r = extract(make_docx(tmp_path, body))
     assert r["pages_total"] == 4
     assert r["text"] == ("--- page 1 ---\np1 a\np1 b\n\n--- page 2 ---\np2 a\n\n--- page 3 ---\np3 a\n\n"
-                         "--- page 4 ---\nxrest of p4")
+                         "--- page 4 ---\nrest of p4")
     only = extract(make_docx(tmp_path, body), pages="3")
     assert only["text"] == "--- page 3 ---\np3 a" and only["pages"] == [3]
 
@@ -313,6 +318,40 @@ def test_docx_page_breaks_split_pages(tmp_path):
 def test_docx_rendered_break_right_after_explicit_break_counts_once(tmp_path):
     body = wp("one", PAGE_BREAK) + wp(RENDERED_BREAK, "two")
     assert extract(make_docx(tmp_path, body))["pages_total"] == 2
+
+
+def test_docx_two_breaks_make_a_blank_page(tmp_path):
+    r = extract(make_docx(tmp_path, wp("a", PAGE_BREAK, PAGE_BREAK, "b")))
+    assert r["pages_total"] == 3
+    assert r["text"] == "--- page 1 ---\na\n\n--- page 2 ---\n\n\n--- page 3 ---\nb"
+    assert r["notes"] == ["page 2 has no text"]
+
+
+def test_docx_picture_only_page_is_kept_and_noted(tmp_path):
+    path = make_docx(tmp_path, wp("a", PAGE_BREAK) + wp(DRAWING) + wp(RENDERED_BREAK, "b"))
+    r = extract(path)
+    assert r["pages_total"] == 3 and r["notes"] == ["page 2 has no text"]
+    assert body_of(extract(path, pages="3")) == "b"
+
+
+def test_docx_page_break_before_on_first_paragraph_adds_no_page(tmp_path):
+    assert extract(make_docx(tmp_path, wp("x", before=True) + wp("y")))["pages_total"] == 1
+
+
+@pytest.mark.parametrize("second,pages", [("nextPage", 2), (None, 2), ("oddPage", 2), ("evenPage", 2),
+                                          ("continuous", 1), ("nextColumn", 1)])
+def test_docx_section_break_takes_the_next_sections_type(tmp_path, second, pages):
+    # section 1's own type (continuous) is how section 1 starts, so it doesn't count here
+    body = wp("one", extra=sect_pr("continuous")) + wp("two") + sect_pr(second)
+    assert extract(make_docx(tmp_path, body))["pages_total"] == pages
+
+
+def test_docx_table_row_with_rendered_break_starts_a_page(tmp_path):
+    def row(*runs):
+        return "<w:tr><w:tc>" + wp(*runs) + "</w:tc></w:tr>"
+    body = "<w:tbl>" + row("r1") + row("r2") + row(RENDERED_BREAK, "r3") + row("r4") + "</w:tbl>"
+    r = extract(make_docx(tmp_path, body))
+    assert r["text"] == "--- page 1 ---\n| r1 |\n| r2 |\n\n--- page 2 ---\n| r3 |\n| r4 |"
 
 
 def test_docx_no_pages_gives_next_page_after_20(tmp_path):

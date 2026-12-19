@@ -161,13 +161,15 @@ def _cell(text):
 
 # ---- docx ----
 
-_BREAK = object()  # a page break in a stream of paragraph text
+_BREAK = object()  # an explicit page break in a stream of paragraph text
+_SOFT = object()   # Word's rendered page break: a new page only if this one has something on it
+_PIC = object()    # a picture: content on the page, though not text
 _WRAP = {"ins", "hyperlink", "smartTag", "sdt", "sdtContent", "fldSimple", "moveTo"}
 _STYLE = re.compile(r"heading\s*([1-9])", re.I)
 
 
 def _flow(el):
-    """Text pieces of a paragraph in order, with _BREAK where a new page starts.
+    """Text pieces of a paragraph in order, with _BREAK, _SOFT and _PIC markers.
     Deleted text (w:del, w:moveFrom) is skipped; inserted text is kept."""
     for child in el:
         tag = _local(child)
@@ -182,8 +184,12 @@ def _flow(el):
                     yield "-"
                 elif t == "cr" or (t == "br" and _attr(part, "type") in (None, "textWrapping", "column")):
                     yield "\n"
-                elif t == "lastRenderedPageBreak" or (t == "br" and _attr(part, "type") == "page"):
+                elif t == "lastRenderedPageBreak":
+                    yield _SOFT
+                elif t == "br" and _attr(part, "type") == "page":
                     yield _BREAK
+                elif t in ("drawing", "pict", "object", "AlternateContent"):
+                    yield _PIC
         elif tag in _WRAP:
             yield from _flow(child)
 
@@ -200,6 +206,7 @@ def _paragraph_prefix(p):
         elif t == "numPr":
             num = next((_attr(i, "val") for i in c if _local(i) == "ilvl"), "0")
         elif t == "pageBreakBefore":
+            # shortcut: a pageBreakBefore set by the style in styles.xml isn't read.
             before = _attr(c, "val") not in ("0", "false", "off")
     # shortcut: only the built-in style names; a custom style based on Heading is plain text.
     m = _STYLE.fullmatch(style or "")
@@ -211,25 +218,34 @@ def _paragraph_prefix(p):
 
 
 class _Pages:
-    """Lines grouped into pages. A break only counts when the page already has text, so
-    Word's lastRenderedPageBreak right after an explicit break does not make an empty page."""
+    """Lines grouped into pages. `fresh` is True while the page has nothing on it (no text,
+    picture or table), so a soft break there (Word's rendered marker right after an
+    explicit break, a pageBreakBefore on page 1) makes no empty page.
+    shortcut: a docx not saved by Word has no rendered markers and splits only at explicit breaks."""
 
-    def __init__(self):
-        self.pages, self.lines, self.has_text = [], [], False
+    def __init__(self, sections):
+        self.pages, self.lines, self.fresh = [], [], True
+        self.sections, self.section = sections, 0  # w:type of each sectPr, in document order
 
     def line(self, text):
         self.lines.append(text)
-        self.has_text = True
+        self.fresh = False
 
-    def new_page(self):
-        # shortcut: breaks that would only make an empty page are dropped.
-        if self.has_text:
+    def new_page(self, soft=False):
+        if not (soft and self.fresh):
             self.pages.append("\n".join(self.lines))
-            self.lines, self.has_text = [], False
+            self.lines, self.fresh = [], True
+
+    def end_section(self):
+        """A paragraph holding a sectPr ends a section; the next section's type says how it starts.
+        shortcut: odd/even starts don't add Word's blank padding page."""
+        self.section += 1
+        if self.section < len(self.sections) and self.sections[self.section] in (
+                None, "nextPage", "oddPage", "evenPage"):
+            self.new_page()
 
     def finish(self):
-        if self.lines or not self.pages:
-            self.pages.append("\n".join(self.lines))
+        self.pages.append("\n".join(self.lines))
         return self.pages
 
 
@@ -239,7 +255,7 @@ def _docx_walk(parent, out):
         if tag == "p":
             prefix, before = _paragraph_prefix(el)
             if before:
-                out.new_page()
+                out.new_page(soft=True)
             buf = ""
 
             def flush():
@@ -250,15 +266,24 @@ def _docx_walk(parent, out):
                     out.line(prefix + text)
                     prefix = ""  # only the first line of a paragraph is a heading or item
             for piece in _flow(el):
-                if piece is _BREAK:
+                if piece is _BREAK or piece is _SOFT:
                     flush()
-                    out.new_page()
+                    out.new_page(soft=piece is _SOFT)
+                elif piece is _PIC:
+                    out.fresh = False
                 else:
                     buf += piece
             flush()
+            ppr = next((c for c in el if _local(c) == "pPr"), None)
+            if ppr is not None and any(_local(c) == "sectPr" for c in ppr):
+                out.end_section()
         elif tag == "tbl":
             for tr in el:
                 if _local(tr) == "tr":
+                    # Word's marker (or a break) in a row: the row starts the next page
+                    if any(_local(x) == "lastRenderedPageBreak" or (_local(x) == "br" and _attr(x, "type") == "page")
+                           for x in tr.iter()):
+                        out.new_page(soft=True)
                     cells = [_cell(" ".join(_flat(p) for p in tc.iter() if _local(p) == "p"))
                              for tc in tr if _local(tc) == "tc"]
                     if cells:
@@ -268,7 +293,7 @@ def _docx_walk(parent, out):
 
 
 def _flat(p):
-    return "".join(x for x in _flow(p) if x is not _BREAK)
+    return "".join(x for x in _flow(p) if isinstance(x, str))
 
 
 def _docx_notes(zf, part, tag, heading):
@@ -287,14 +312,18 @@ def _docx_notes(zf, part, tag, heading):
 
 def _docx(path, stack):
     zf = stack.enter_context(_open_zip(path))
-    out = _Pages()
-    _docx_walk(_xml(zf, "word/document.xml"), out)
+    root = _xml(zf, "word/document.xml")
+    body = next((c for c in root if _local(c) == "body"), root)
+    sects = [c for ppr in root.iter() if _local(ppr) == "pPr" for c in ppr if _local(c) == "sectPr"]
+    sects += [c for c in body if _local(c) == "sectPr"]
+    out = _Pages([next((_attr(t, "val") for t in s if _local(t) == "type"), None) for s in sects])
+    _docx_walk(root, out)
     pages = out.finish()
     pages[-1] += _docx_notes(zf, "word/footnotes.xml", "footnote", "footnotes")
     pages[-1] += _docx_notes(zf, "word/endnotes.xml", "endnote", "endnotes")
 
     def get(n):
-        return f"--- page {n} ---", pages[n - 1], None
+        return f"--- page {n} ---", pages[n - 1], None if pages[n - 1].strip() else f"page {n} has no text"
     return len(pages), get
 
 
