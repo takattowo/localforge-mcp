@@ -572,7 +572,10 @@ class CheckpointStore:
                                       "matches its sha256); that file was left as it is")
             if mode is not None:
                 os.chmod(temp, mode)  # the file's permissions from before the edit
-            _forcing(lambda: os.replace(temp, dest), dest)
+            try:
+                _forcing(lambda: os.replace(temp, dest), dest)
+            except PermissionError:
+                _replace(temp, dest)  # a virus scanner may still hold the file an edit just wrote
         finally:
             if os.path.exists(temp):
                 os.chmod(temp, stat.S_IWRITE | stat.S_IREAD)

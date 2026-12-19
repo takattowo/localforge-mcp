@@ -585,6 +585,23 @@ def test_prune_sweeps_temp_files_a_crash_left_once_a_day_old(tmp_path):
     store.close()
 
 
+def test_a_restore_retries_when_windows_briefly_holds_the_file(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    real, calls = os.replace, []
+
+    def flaky(src, dst):
+        if str(dst) == str(f) and not calls:  # a virus scanner still reading the file just written
+            calls.append(dst)
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    store.restore(entry_id=entry["id"])
+    assert f.read_bytes() == b"v0" and calls
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)
