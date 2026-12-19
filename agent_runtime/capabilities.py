@@ -1268,36 +1268,53 @@ class Capabilities:
     def _repo_map_files(self, root):
         """The source files under root to map, as / paths, and notes on what was left out.
 
-        git lists them (tracked plus untracked, not ignored) with the hardened call workspace get uses;
-        where the mode forbids git, or git fails, the folder is walked. Each folder goes through the read
-        policy once, so a junction or link out of the read roots is dropped, and one inside them too (else a
-        loop would list the same files again and again); each file is checked against denied_paths.
-        Resolving every file would cost seconds on a big repo.
+        One git call lists them (tracked plus untracked, not ignored) with the hardened call workspace get
+        uses. Untracked folders come back whole (--directory): links and nested repositories among them are
+        skipped, the rest walked pruned (git itself would follow a junction loop in one until its timeout)
+        until repo_map_max_files names in all or half the time budget from the start of this call, with a
+        note when cut; git check-ignore then drops what the walk found that .gitignore hides, and names
+        that are not UTF-8. Where the mode forbids git, or git fails, the folder is walked instead. Each
+        folder goes through the read policy once, so a junction or link out of the read roots is dropped,
+        and one inside them too (else a loop would list the same files again and again); each file is
+        checked against denied_paths. Resolving every file would cost seconds on a big repo.
         """
-        names = None
-        # Untracked folders come back whole (--directory) and are walked pruned: git itself would follow a junction
-        # loop in one until its timeout.
-        tracked = self._repo_map_git(root, "ls-files", "-z", "-c")
-        others = (self._repo_map_git(root, "ls-files", "-z", "-o", "--directory", "--exclude-standard")
-                  if tracked is not None and tracked.returncode == 0 else None)
-        if tracked is not None and others is not None and others.returncode == 0:
-            names = [name for name in tracked.stdout.decode("utf-8", "replace").split("\0") if name]
-            walked = []
-            for name in others.stdout.decode("utf-8", "replace").split("\0"):
-                if name.endswith("/"):
-                    walked += [name + part.replace(os.sep, "/") for part in repomap.iter_files(str(root / name))]
-                elif name:
-                    names.append(name)
+        names, cut = None, False
+        listed = self._repo_map_git(root, "ls-files", "-z", "-c", "-o", "--directory", "--exclude-standard")
+        if listed is not None and listed.returncode == 0:
+            entries = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
+            names = [name for name in entries if not name.endswith("/")]
+            walked, cap = [], int(self.cfg.repo_map_max_files)
+            end = time.monotonic() + self.cfg.repo_map_time_budget_seconds / 2
+
+            def over():  # iter_files calls it before each folder and file
+                nonlocal cut
+                cut = cut or len(names) + len(walked) >= cap or time.monotonic() >= end
+                return cut
+            for name in entries:
+                folder = root / name
+                if not name.endswith("/") or repomap._is_link(folder) or (folder / ".git").exists():
+                    continue
+                for part in repomap.iter_files(str(folder), on_entry=over):
+                    rel = name + part.replace(os.sep, "/")
+                    try:
+                        rel.encode("utf-8")
+                    except UnicodeEncodeError:
+                        continue  # a lone surrogate from an NTFS name: check-ignore can't take it
+                    walked.append(rel)
+                if cut:
+                    break
             if walked:
                 # The walk doesn't know .gitignore: git drops what it ignores.
                 ignored = self._repo_map_git(root, "check-ignore", "--stdin", "-z",
-                                             input="\0".join(walked).encode("utf-8"))
+                                             data="\0".join(walked).encode("utf-8"))
                 if ignored is None or ignored.returncode not in (0, 1):
                     names = None
                 else:
                     drop = set(ignored.stdout.decode("utf-8", "replace").split("\0"))
                     names += [name for name in walked if name not in drop]
         notes = []
+        if cut and names is not None:
+            notes.append("untracked folders were listed in part (file cap or time limit)")
         if names == []:
             # Only when git ignores the folder itself, not when it merely ignores the files in it.
             ignored = self._repo_map_git(root, "check-ignore", "-q", "--", str(root))
@@ -1333,16 +1350,17 @@ class Capabilities:
             notes.append(f"left out {linked} files reached through links")
         return kept, notes
 
-    def _repo_map_git(self, root, *args, input=None):
-        """The hardened git call workspace get uses, run in root; None where the mode forbids git or git can't run."""
+    def _repo_map_git(self, root, *args, data=None):
+        """The hardened git call workspace get uses, run in root with data (bytes) on stdin; None where the mode
+        forbids git or git can't run."""
         if not self._may_run_git(root):
             return None
         env = {**safe_environment(self.cfg), **git_environment(self.cfg, True)}
-        feed = None if input is not None else subprocess.DEVNULL
+        feed = None if data is not None else subprocess.DEVNULL
         try:
             return subprocess.run([_git_program(), "-c", "core.fsmonitor=false", "-C", str(root), *args],
                                   capture_output=True, timeout=REPO_MAP_GIT_TIMEOUT_SECONDS, env=env,
-                                  input=input, stdin=feed)
+                                  input=data, stdin=feed)
         except (OSError, subprocess.TimeoutExpired, RuntimeFault):
             return None
 

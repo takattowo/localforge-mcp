@@ -391,8 +391,8 @@ def test_a_git_listing_past_a_junction_loop_leaves_out_the_linked_paths(tmp_path
     _junction(repo / "loop", repo)
     result = _map(make(tmp_path), repo)
     assert sorted(f["path"] for f in result["files"]) == ["app.py", "core/engine.py"]
-    assert any(note.startswith("left out ") and note.endswith(" files reached through links")
-               for note in result["notes"])
+    # An untracked link is skipped unwalked and silently, as the walk mode does.
+    assert not any(note.endswith(" files reached through links") for note in result["notes"])
 
 
 def _paths(result):
@@ -463,6 +463,88 @@ def test_a_git_listing_that_times_out_falls_back_to_a_walk(tmp_path, monkeypatch
 
     monkeypatch.setattr(subprocess, "run", stuck_git)
     assert _paths(_map(make(tmp_path), repo)) == ["app.py", "core/engine.py"]
+
+
+def _tracked(tmp_path):
+    """A repo with f.txt, app.py and core/engine.py in git's index."""
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])("add", "-A")
+    return repo
+
+
+@needs_git
+def test_untracked_folders_stop_at_repo_map_max_files_and_say_so(tmp_path):
+    repo = _tracked(tmp_path)
+    (repo / "new").mkdir()
+    for n in range(5):
+        (repo / "new" / f"m{n}.py").write_text(f"def made_{n}():\n    pass\n")
+    result = _map(make(tmp_path, repo_map_max_files=4), repo)
+    assert "untracked folders were listed in part (file cap or time limit)" in result["notes"]
+    assert len([p for p in _paths(result) if p.startswith("new/")]) < 5
+    assert "untracked folders were listed in part (file cap or time limit)" not in _map(make(tmp_path), repo)["notes"]
+
+
+@needs_git
+def test_an_untracked_nested_repo_is_left_out(tmp_path):
+    repo = _tracked(tmp_path)
+    (repo / "nested").mkdir()
+    _git_repo(repo / "nested", [])
+    (repo / "nested" / "n.py").write_text("def nested_function():\n    pass\n")
+    assert _paths(_map(make(tmp_path), repo)) == ["app.py", "core/engine.py"]
+
+
+@needs_git
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_an_untracked_junction_is_not_walked(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "far.py").write_text("def far_function():\n    pass\n")
+    repo = _tracked(tmp_path)
+    _junction(repo / "junc", outside)
+    (repo / "newdir").mkdir()
+    (repo / "newdir" / "fresh.py").write_text("def fresh_function():\n    pass\n")
+    walked, real = [], repomap.iter_files
+
+    def spy(root, *args, **kwargs):
+        walked.append(os.path.normcase(os.path.normpath(root)))
+        return real(root, *args, **kwargs)
+    monkeypatch.setattr(repomap, "iter_files", spy)
+    result = _map(make(tmp_path), repo)
+    assert walked == [os.path.normcase(str(repo / "newdir"))]
+    assert _paths(result) == ["app.py", "core/engine.py", "newdir/fresh.py"]
+    assert not [note for note in result["notes"] if "links" in note]
+
+
+@needs_git
+def test_a_failing_check_ignore_falls_back_to_the_walk(tmp_path, monkeypatch):
+    repo = _tracked(tmp_path)
+    (repo / ".gitignore").write_text("gen.py\n")
+    (repo / "new").mkdir()
+    (repo / "new" / "gen.py").write_text("def generated_function():\n    pass\n")
+    server = make(tmp_path)
+    real = server.cap._repo_map_git
+
+    def failing(root, *args, **kwargs):
+        if args[:1] == ("check-ignore",):
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: not a git repository")
+        return real(root, *args, **kwargs)
+    monkeypatch.setattr(server.cap, "_repo_map_git", failing)
+    # The walk does not read .gitignore, so the ignored file is back.
+    assert "new/gen.py" in _paths(_map(server, repo))
+
+
+@needs_git
+def test_an_untracked_name_that_is_not_utf8_is_left_out(tmp_path, monkeypatch):
+    repo = _tracked(tmp_path)
+    (repo / "new").mkdir()
+    (repo / "new" / "ok.py").write_text("def ok_function():\n    pass\n")
+    real = repomap.iter_files
+
+    def odd(root, on_entry=None):
+        yield from real(root, on_entry)
+        yield "bad\udc80.py"  # a lone surrogate, as os.walk gives for some NTFS names
+    monkeypatch.setattr(repomap, "iter_files", odd)
+    assert _paths(_map(make(tmp_path), repo)) == ["app.py", "core/engine.py", "new/ok.py"]
 
 
 def _parsed(server, repo, calls):
