@@ -247,6 +247,15 @@ def test_servers_get_the_environment_without_denied_variables(lsp_server, monkey
     assert not {"AWS_SECRET_ACCESS_KEY", "LF_TEST_TOKEN"} & {k.upper() for k in envs[0]}
 
 
+@pytest.mark.lsp
+def test_servers_get_extra_environment_minus_denied_names(lsp_server, monkeypatch):
+    server, ws = lsp_server(extra_environment={"LF_TEST_EXTRA": "yes", "LF_TEST_EXTRA_TOKEN": "no"})
+    envs, real_spawn = [], lsp.default_spawn
+    monkeypatch.setattr(lsp, "default_spawn", lambda argv, cwd, env: envs.append(env) or real_spawn(argv, cwd, env))
+    started(server, tl.touch(ws / "a.py"))
+    assert envs[0]["LF_TEST_EXTRA"] == "yes" and "LF_TEST_EXTRA_TOKEN" not in envs[0]
+
+
 def started(server, path):
     """Start path's server through the lsp tool and wait until it is ready."""
     assert server.call("lsp", {"action": "symbols", "path": str(path), "wait": 15})["status"] == "ok"

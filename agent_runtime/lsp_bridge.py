@@ -71,9 +71,10 @@ class LspBridge:
             return self._manager
 
     def _spawn(self, argv, cwd, env):
-        """A server runs repo code (plugins, import hooks, MSBuild): LocalForge's environment minus
-        deny_environment, the rule the MCP hub uses."""
+        """A server runs repo code (plugins, import hooks, MSBuild): LocalForge's environment plus extra_environment,
+        minus deny_environment, the rule the MCP hub uses."""
         env = {k: v for k, v in os.environ.items() if not _env_denied(self.cfg, k)}
+        env.update({str(k): str(v) for k, v in self.cfg.extra_environment.items() if not _env_denied(self.cfg, k)})
         return lsp.default_spawn(argv, cwd, env)
 
     def close(self):
