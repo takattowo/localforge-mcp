@@ -369,6 +369,34 @@ def test_prune_drops_even_the_newest_group_once_it_alone_is_over_max_bytes(tmp_p
     assert store.prune()["entries_removed"] == 0  # a newest group within max_bytes stays, however old
 
 
+def test_an_oversized_newest_group_does_not_take_older_groups_with_it(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=100, clock=clock)
+    (work / "old").write_bytes(b"o" * 10)
+    older = store.save(work / "old", group=store.begin(), action="write")
+    clock.now += 1
+    newest = store.begin()
+    for i in range(3):
+        (work / f"n{i}").write_bytes(b"%d" % i * 60)
+        store.save(work / f"n{i}", group=newest, action="apply_patch")  # 180 bytes, over max_bytes alone
+    assert store.prune()["entries_removed"] == 3
+    assert [e["id"] for e in store.list()] == [older["id"]]
+
+
+def test_a_restore_too_big_to_keep_its_own_backup_says_so_and_returns_no_undo_group(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, max_file_bytes=10)
+    a, b = work / "a", work / "b"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b0")
+    group = store.begin()
+    edit(store, a, b"a" * 6, group)
+    edit(store, b, b"b" * 6, group)
+    result = store.restore(group=group)  # its own backup of the two files is 12 bytes
+    assert "undo_group" not in result and "too big to keep a redo" in result["note"]
+    assert (a.read_bytes(), b.read_bytes()) == (b"a0", b"b0")
+    store.close()
+
+
 def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch):
     monkeypatch.setattr(checkpoints, "MAX_ENTRIES", 3)
     store = CheckpointStore(tmp_path / "ck")

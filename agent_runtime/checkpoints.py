@@ -561,6 +561,10 @@ class CheckpointStore:
                     self._mark(marks, undo_group, clears)
                 except OSError as e:
                     result["warning"] = f"the {what} worked but couldn't be recorded: {_one_line(e)}"
+                if self._over_limits([e for e in self._entries.values() if e["group"] == undo_group]):
+                    del result["undo_group"]  # the next prune drops it
+                    result["note"] = (f"too big to keep a redo: what this {what} replaced is over "
+                                      "checkpoint_max_bytes, so its backup goes at the next prune")
             return result
         finally:
             with self._lock:
@@ -704,12 +708,16 @@ class CheckpointStore:
 
     # pruning ---------------------------------------------------------
 
+    def _over_limits(self, entries):
+        """True if these entries (one group) alone are over max_bytes or MAX_ENTRIES: no prune can keep them."""
+        shas = {e["sha256"]: e["size"] or 0 for e in entries if e["existed"]}
+        return sum(shas.values()) > self.max_bytes or len(entries) > MAX_ENTRIES
+
     def prune(self):
-        """Drop whole groups, never part of one, and keep the newest group unless it alone is over
-        max_bytes or MAX_ENTRIES: those whose
-        newest entry is past max_age_seconds, then the oldest while the blobs they reference
-        total over max_bytes or the entries number over MAX_ENTRIES. Then delete blobs nothing
-        references."""
+        """Drop whole groups, never part of one: first any group over max_bytes or MAX_ENTRIES on
+        its own, then those whose newest entry is past max_age_seconds (never the newest group),
+        then the oldest while the blobs they reference total over max_bytes or the entries number
+        over MAX_ENTRIES. Then delete blobs nothing references."""
         self._require()
         with self._lock:
             if self._prune_paused:  # a restore is reading blobs: the prune runs when it ends
@@ -722,6 +730,7 @@ class CheckpointStore:
             order = sorted(members, key=last.get)  # oldest first, by each group's newest entry
             cutoff = self.clock() - self.max_age_seconds
             kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff] + order[-1:]
+            kept = [g for g in kept if not self._over_limits(members[g])]
             refs, sizes = {}, {}
             for g in kept:
                 for e in members[g]:
