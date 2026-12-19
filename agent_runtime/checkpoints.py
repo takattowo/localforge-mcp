@@ -386,7 +386,9 @@ class CheckpointStore:
                 mode = stat.S_IMODE(info.st_mode)
             with self._lock:
                 self._saves += 1
-                if self._saves >= PRUNE_EVERY or (self._prune_at is not None and self.clock() >= self._prune_at):
+                # A retry over a minute away can only follow a clock step back: run it now.
+                if self._saves >= PRUNE_EVERY or (self._prune_at is not None and not
+                                                  0 < self._prune_at - self.clock() <= 60):
                     # Before this save's blob is placed, so it is never taken for an orphan.
                     self._saves = 0
                     self._auto_prune()

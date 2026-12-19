@@ -1397,3 +1397,19 @@ def test_a_prune_for_space_never_drops_the_group_saved_to_last(tmp_path, work):
     clock.now -= 20  # stepped back: a looks busy, b is stamped ahead yet is the group saved to last
     assert store.prune()["entries_removed"] == 0
     store.close()
+
+
+def test_a_prune_retry_still_runs_after_the_clock_steps_back(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    for name in ("a", "b", "c"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.now += 1
+    assert store.prune()["entries_removed"] == 0  # busy groups leave it over the limit: a retry is due
+    clock.now -= 3600
+    clock.now += 61
+    (work / "d").write_bytes(b"d" * 6)
+    store.save(work / "d", group=store.begin(), action="write")
+    assert len(store.list()) == 2  # the retry ran: the group saved to last, and the save after it
+    store.close()
