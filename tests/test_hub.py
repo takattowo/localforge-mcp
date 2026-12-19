@@ -815,6 +815,26 @@ def test_a_stopper_that_fails_to_start_stops_the_replaced_instance_inline(tmp_pa
     server.hub.close_all()
 
 
+def test_a_start_thread_that_fails_to_start_leaves_a_failed_instance_the_next_call_replaces(tmp_path, monkeypatch):
+    import threading
+    server = hub(tmp_path, {"fake": fake()})
+    failed = []
+
+    class Flaky(threading.Thread):
+        def start(self):
+            if getattr(self._target, "__name__", "") == "_start" and not failed:
+                failed.append(True)
+                raise RuntimeError("can't start new thread")
+            super().start()
+    monkeypatch.setattr(threading, "Thread", Flaky)
+    with pytest.raises(RuntimeError):
+        server.hub._instance("fake")
+    inst = server.hub.instances[("fake", "default")]
+    assert inst.state == "failed" and inst.ready.is_set(), inst.state
+    assert int(mcp(server, action="call", server="fake", tool="whoami")["content"][0]) > 0
+    assert server.hub.instances[("fake", "default")] is not inst
+
+
 def test_a_server_stopped_before_its_start_runs_starts_no_process(tmp_path, monkeypatch):
     import agent_runtime.hub as hub_module
     pids = []

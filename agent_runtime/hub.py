@@ -815,8 +815,19 @@ class Hub:
                     self._stoppers.discard(stopper)
                     stopper = None
             if stopper is None:
-                self._stop(replaced)
-        threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
+                try:
+                    self._stop(replaced)
+                except Exception:
+                    pass  # best effort: the new instance must still start
+        try:
+            threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
+        except Exception as e:
+            # No thread: nothing would ever mark it failed or ready, so the next call could not replace it.
+            self._failed(inst, f"{type(e).__name__}: {e}")
+            with self._lock:
+                inst.busy -= hold  # the caller gets the error, not the instance, so it never releases it
+            inst.ready.set()
+            raise
         return inst
 
     def _start(self, inst, plan):
