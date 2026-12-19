@@ -6183,6 +6183,27 @@ def test_idle_stop_is_retried_once_and_a_failure_recorded(tmp_path, monkeypatch)
 GREP = "findstr" if os.name == "nt" else "grep"
 
 
+def test_idle_stop_that_times_out_is_retried_and_recorded(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    calls = []
+
+    def hung(item, force):
+        calls.append(force)
+        raise subprocess.TimeoutExpired("taskkill", 15)
+    monkeypatch.setattr(server.processes, "_stop", hung)
+    pid = server.processes.start([sys.executable, "-c", SILENT], idle_timeout=1)["process_id"]
+    try:
+        deadline = time.monotonic() + 20
+        while "stop_error" not in server.processes.status(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        status = server.processes.status(pid)
+        assert len(calls) == 2 and "TimeoutExpired" in status["stop_error"], (status, calls)
+        assert status["state"] == "running" and status["ended"] == "idle_timeout", status
+    finally:
+        monkeypatch.undo()
+        server.processes.stop(pid, True)
+
+
 def test_execute_counts_no_match_exits_as_success(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("hay\n")

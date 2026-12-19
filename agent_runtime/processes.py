@@ -293,10 +293,9 @@ class ProcessManager:
             try:
                 self._stop(item, True)
                 return
-            except subprocess.TimeoutExpired:
-                return
             except Exception as e:
-                # Tried once more: a watcher that died here would leave the tree running unseen.
+                # Tried once more (a hung taskkill included): a watcher that died here would leave the tree
+                # running unseen.
                 error = e
         item.stop_error = f"{type(error).__name__}: {error}"
 
