@@ -662,6 +662,7 @@ class Hub:
         self._stamp = _NONE
         self._reaper = None
         self._stoppers = set()  # threads stopping the instances a call replaced
+        self._unstopped = []  # replaced instances whose inline stop failed: close_all stops them
         self.cache = self._load_cache()
         self.reload()
         # Fixed until restart: Quick reads tool descriptions once.
@@ -818,7 +819,8 @@ class Hub:
                 try:
                     self._stop(replaced)
                 except Exception:
-                    pass  # best effort: the new instance must still start
+                    with self._lock:  # best effort: the new instance must still start
+                        self._unstopped.append(replaced)
         try:
             threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
         except Exception as e:
@@ -909,7 +911,8 @@ class Hub:
 
     def close_all(self):
         with self._lock:
-            every, stoppers = list(self.instances.values()), list(self._stoppers)
+            every, stoppers = [*self.instances.values(), *self._unstopped], list(self._stoppers)
+            self._unstopped = []
         for inst in every:
             try:
                 self._stop(inst)
