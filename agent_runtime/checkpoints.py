@@ -453,10 +453,11 @@ class CheckpointStore:
         return pos, by_key, last
 
     @staticmethod
-    def _marks_for(targets, skipped, pos, by_key):
+    def _marks_for(targets, skipped, revived, pos, by_key):
         """(marks, clears) of a restore of targets: the entries it undoes, and the ones it brings
-        back. skipped is set for an undo: the ids it skipped, marked along with its target."""
-        marks, clears = list(skipped or ()), []
+        back. skipped is set for an undo: the ids it skipped, marked along with its target.
+        revived: ids an earlier undo lost the marks of, live again and cleared with this one."""
+        marks, clears, live = list(skipped or ()), list(revived), set(revived)
         for t in targets:
             mine = by_key[t["key"]]
             if t["action"] == "restore":
@@ -467,10 +468,10 @@ class CheckpointStore:
             else:
                 # The file is back before t: t and its later edits are undone.
                 marks += [e["id"] for e in mine if pos[e["id"]] >= pos[t["id"]]
-                          and e["action"] != "restore" and e["undone"] is None]
+                          and e["action"] != "restore" and (e["undone"] is None or e["id"] in live)]
         return list(dict.fromkeys(marks)), clears
 
-    def _restore(self, targets, skipped=None):
+    def _restore(self, targets, skipped=None, revived=()):
         """Write targets back, every check done first, then mark what that undid. skipped is set
         for an undo. The store lock is taken per file and for the marking only, so saves go on
         while a big group is written."""
@@ -504,7 +505,7 @@ class CheckpointStore:
                                           f"restore group {undo_group} puts those back.") from e
             result = {"restored": restored, "undo_group": undo_group}
             with self._lock:
-                marks, clears = self._marks_for(targets, skipped, pos, by_key)
+                marks, clears = self._marks_for(targets, skipped, revived, pos, by_key)
                 try:
                     self._mark(clears, None)
                     self._mark(marks, undo_group)
@@ -542,21 +543,30 @@ class CheckpointStore:
         self._require()
         key = _path_key(path)
         with self._lock:
-            candidates = [e for e in reversed(self._entries.values()) if e["key"] == key and e["undone"] is None]
-            if not candidates:
+            queue = [e for e in reversed(self._entries.values()) if e["key"] == key and e["undone"] is None]
+            if not queue:
                 raise CheckpointError("not_found", f"No edit of {path} left to undo")
-            current = _hash_file(candidates[0]["path"])
-            skipped = []
-            for target in candidates:
+            pos = {i: n for n, i in enumerate(self._entries)}
+            current = _hash_file(queue[0]["path"])
+            skipped, revived, i = [], [], 0
+            while i < len(queue):
+                target = queue[i]
                 if target["sha256"] != current:  # both None means no file either way
                     break
                 skipped.append(target["id"])
+                if target["action"] == "restore":
+                    # Its own undo may have lost its marks: what it undid is live again.
+                    back = [e for e in self._entries.values() if e["key"] == key
+                            and e["undone"] == target["group"] and e["group"] != target["group"]]
+                    revived += [e["id"] for e in back]
+                    queue[i + 1:] = sorted(queue[i + 1:] + back, key=lambda e: -pos[e["id"]])
+                i += 1
             else:
                 raise CheckpointError("not_found", f"nothing to undo: every checkpoint of {path} matches it as it is now")
             # A move is undone whole: its source comes back and its destination goes.
             moved = target["action"] in ("move_source", "move_destination")
             targets = list(self._firsts(target["group"]).values()) if moved else [target]
-        return {**self._restore(targets, skipped), "undone": target["id"]}
+        return {**self._restore(targets, skipped, revived), "undone": target["id"]}
 
     def _restore_one(self, entry, last, undo_group, own=None):
         """Put back one file, holding the store lock for that file only. last: the file's last

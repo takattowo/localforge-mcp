@@ -826,3 +826,23 @@ def test_a_save_in_another_thread_does_not_wait_for_a_group_restore(store, work,
     assert len(store.restore(group=group)["restored"]) == 3
     thread.join(5)
     assert held_up == [False]
+
+
+def test_undo_of_a_restore_whose_marks_were_lost_still_steps_back(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    e1 = edit(store, f, b"v1")
+    e2 = edit(store, f, b"v2")
+    store.restore(entry_id=e1["id"])
+    real = store._append
+
+    def no_marks(record):
+        if "undone" in record:
+            raise OSError(28, "No space left on device")
+        return real(record)
+
+    monkeypatch.setattr(store, "_append", no_marks)
+    assert "couldn't be recorded" in store.undo(f)["warning"] and f.read_bytes() == b"v2"
+    monkeypatch.undo()
+    assert store.undo(f)["undone"] == e2["id"] and f.read_bytes() == b"v1"
+    assert store.undo(f)["undone"] == e1["id"] and f.read_bytes() == b"v0"
