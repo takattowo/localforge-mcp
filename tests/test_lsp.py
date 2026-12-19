@@ -1,4 +1,5 @@
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -260,3 +261,147 @@ def test_fake_server_answers_initialize(tmp_path):
         proc.kill()
         proc.communicate()
     assert [e.get("method") for e in read_log(tmp_path)] == ["initialize", "exit"]
+
+
+# --- the client ---
+
+def wait_until(predicate, timeout=5):
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, "condition not met in time"
+        time.sleep(0.02)
+
+
+def logged(tmp_path, method):
+    return [e for e in read_log(tmp_path) if e.get("method") == method]
+
+
+@pytest.fixture
+def make(tmp_path):
+    made = []
+
+    def make(settings=None, **keys):
+        client = lsp.LspClient(scenario(tmp_path, **keys), tmp_path, settings=settings,
+                               initialization_options={"opt": 1})
+        made.append(client)
+        client.start(10)
+        return client
+    yield make
+    for client in made:
+        client.close()
+
+
+def test_initialize_declares_capabilities(make, tmp_path):
+    client = make(capabilities={"hoverProvider": True})
+    assert client.server_capabilities == {"hoverProvider": True}
+    assert not client.pull_diagnostics
+    wait_until(lambda: logged(tmp_path, "initialized"))
+    assert [e["method"] for e in read_log(tmp_path)] == ["initialize", "initialized"]
+    params = logged(tmp_path, "initialize")[0]["params"]
+    caps = params["capabilities"]
+    assert caps["general"]["positionEncodings"] == ["utf-16"]
+    td = caps["textDocument"]
+    assert td["synchronization"]["didSave"] is True and td["synchronization"]["dynamicRegistration"] is False
+    assert td["publishDiagnostics"]["versionSupport"] is True
+    assert td["diagnostic"]["dynamicRegistration"] is True
+    assert td["hover"]["contentFormat"] == ["markdown", "plaintext"]
+    assert td["documentSymbol"]["hierarchicalDocumentSymbolSupport"] is True
+    for key in ("definition", "references", "implementation", "callHierarchy"):
+        assert key in td
+    assert caps["window"]["workDoneProgress"] is True
+    ws = caps["workspace"]
+    assert ws["configuration"] is True and ws["workspaceFolders"] is True and "symbol" in ws
+    assert params["rootUri"] == lsp.path_to_uri(tmp_path)
+    assert params["workspaceFolders"][0]["uri"] == params["rootUri"]
+    assert params["initializationOptions"] == {"opt": 1} and params["processId"] == os.getpid()
+
+
+def test_static_diagnostic_provider_means_pull(make):
+    assert make(capabilities={"diagnosticProvider": {"interFileDependencies": False}}).pull_diagnostics
+
+
+def test_request_results_and_errors(make):
+    client = make(responses={"textDocument/hover": {"contents": "hi"}},
+                  errors={"textDocument/definition": {"code": -32801, "message": "content modified"}})
+    assert client.request("textDocument/hover", {}, 5) == {"contents": "hi"}
+    with pytest.raises(lsp.LspError) as e:
+        client.request("textDocument/definition", {}, 5)
+    assert e.value.kind == "error" and e.value.code == -32801 and "content modified" in str(e.value)
+
+
+def test_timeout_sends_cancel_request(make, tmp_path):
+    client = make(delays={"slow/op": 1.0})
+    started = time.monotonic()
+    with pytest.raises(lsp.LspError) as e:
+        client.request("slow/op", {}, 0.2)
+    assert e.value.kind == "timeout" and time.monotonic() - started < 1
+    wait_until(lambda: logged(tmp_path, "$/cancelRequest"))
+    assert logged(tmp_path, "$/cancelRequest")[0]["params"] == {"id": logged(tmp_path, "slow/op")[0]["id"]}
+
+
+def test_server_death_fails_pending_requests(make):
+    client = make(crash_after=2, stderr=["boom on stderr"])  # initialize, initialized, then the crash
+    started = time.monotonic()
+    with pytest.raises(lsp.LspError) as e:
+        client.request("textDocument/hover", {}, 10)
+    assert e.value.kind == "dead" and time.monotonic() - started < 5
+    assert "boom on stderr" in str(e.value) and client.dead
+    with pytest.raises(lsp.LspError) as e:
+        client.request("textDocument/hover", {}, 10)
+    assert e.value.kind == "dead"
+
+
+class BlockingStdin(io.RawIOBase):
+    """Server stdin whose writes block until released, like a server that stopped reading."""
+
+    def __init__(self):
+        self.entered, self.release, self.written = threading.Event(), threading.Event(), []
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        self.entered.set()
+        self.release.wait(5)
+        self.written.append(bytes(data))
+        return len(data)
+
+
+class FakeProc:
+    def __init__(self):
+        read_end, self._write_end = os.pipe()
+        self.stdin, self.stdout, self.stderr = BlockingStdin(), open(read_end, "rb"), io.BytesIO()
+        self.pid, self.returncode = 0, None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        if self.returncode is None:
+            self.returncode = -9
+            os.close(self._write_end)
+
+
+def test_request_given_up_in_the_queue_is_never_written(tmp_path):
+    proc = FakeProc()
+    ticks = itertools.count()
+    # Time stands still until the writer is stuck on the first write, then each look moves it 1 s.
+    clock = lambda: next(ticks) if proc.stdin.entered.is_set() else 0  # noqa: E731
+    client = lsp.LspClient(["fake"], tmp_path, spawn=lambda argv, cwd, env: (proc, proc.kill), clock=clock)
+    client.connect()
+    try:
+        for method in ("first", "second"):
+            with pytest.raises(lsp.LspError) as e:
+                client.request(method, {}, 0.5)
+            assert e.value.kind == "timeout"
+        proc.stdin.release.set()
+        wait_until(lambda: len(proc.stdin.written) >= 2)
+        time.sleep(0.2)
+        sent = [lsp.read_message(io.BytesIO(data)) for data in proc.stdin.written]
+        assert [m["method"] for m in sent] == ["first", "$/cancelRequest"]
+        assert sent[1]["params"] == {"id": sent[0]["id"]}
+    finally:
+        client.close()

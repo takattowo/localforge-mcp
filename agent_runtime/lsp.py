@@ -3,11 +3,17 @@
 Part A of the lsp tool: transport and client only. The server manager, document sync and the
 operations build on LspClient.
 """
+import itertools
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -243,3 +249,293 @@ def read_message(stream):
             return None
         body += chunk
     return json.loads(body.decode("utf-8"))
+
+
+# --- the client ---
+
+LOG_LINES = 200
+
+
+class LspError(Exception):
+    """kind: timeout, dead (the server is gone), or error (it answered with an error; code holds its code)."""
+
+    def __init__(self, kind, message, code=None):
+        super().__init__(message)
+        self.kind, self.message, self.code = kind, message, code
+
+
+class _Slot:
+    __slots__ = ("event", "reply")
+
+    def __init__(self):
+        self.event, self.reply = threading.Event(), None
+
+
+def _reap(proc):
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def default_spawn(argv, cwd, env):
+    """(proc, kill_tree): the server in its own process group, and a stop for it and all it started."""
+    pipes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, creationflags=flags, **pipes)
+
+        def kill_tree():
+            # tsserver and MSBuild hosts outlive their parent: always the whole tree.
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            _reap(proc)
+    else:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, **pipes)
+
+        def kill_tree():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _reap(proc)
+    return proc, kill_tree
+
+
+class LspClient:
+    """One language server over stdio. start() spawns and initializes it; request() and notify() talk to it;
+    a reader thread answers its requests and keeps diagnostics, progress and logs; close() stops it."""
+
+    def __init__(self, spec_argv, root, *, spawn=default_spawn, settings=None, initialization_options=None,
+                 clock=time.monotonic):
+        self.argv, self.root = list(spec_argv), Path(root)
+        self.spawn, self.clock = spawn, clock
+        self.settings = settings or {}
+        self.initialization_options = initialization_options or {}
+        self.proc = self.kill_tree = None
+        self.dead = None  # why it stopped, once it has
+        self.server_capabilities = {}
+        self.pull_diagnostics = False
+        self.registrations = {}  # registration id -> {"method", "registerOptions"}
+        self.diagnostics = {}  # uri_key -> {"uri", "version", "diagnostics", "seq"}
+        self.diagnostics_seq = 0  # bumped on every publishDiagnostics
+        self.progress = {}  # token -> {"title", "message", "percentage", "done"}
+        self.logs = deque(maxlen=LOG_LINES)  # window/logMessage and showMessage
+        self.stderr = deque(maxlen=LOG_LINES)
+        self.dropped = None  # the last message that could not be handled
+        self._lock = threading.RLock()
+        self.changed = threading.Condition(self._lock)  # notified on diagnostics, progress and death
+        self._pending = {}
+        self._ids = itertools.count(1)
+        self._outbox = queue.SimpleQueue()
+        self._initialized = self._closed = False
+        self._stderr_thread = None
+
+    def folders(self):
+        return [{"uri": path_to_uri(self.root), "name": self.root.name or str(self.root)}]
+
+    def connect(self):
+        """Spawn the server and start the reader, writer and stderr threads; start() also initializes."""
+        self.proc, self.kill_tree = self.spawn(self.argv, str(self.root), None)
+        self._stderr_thread = threading.Thread(target=self._drain, daemon=True)
+        self._stderr_thread.start()
+        threading.Thread(target=self._write, daemon=True).start()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def request(self, method, params=None, timeout=5):
+        slot = _Slot()
+        with self._lock:
+            if self.dead:
+                raise LspError("dead", self.dead)
+            request_id = next(self._ids)
+            self._pending[request_id] = slot
+        message = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        self._outbox.put(message)
+        deadline = self.clock() + timeout
+        try:
+            while not slot.event.wait(0.05):
+                if self.clock() >= deadline:
+                    raise LspError("timeout", f"no answer to {method} in {timeout:g} s")
+        finally:
+            with self._lock:
+                self._pending.pop(request_id, None)
+            if not slot.event.is_set() and not self.dead:
+                # The writer drops it if it is still queued, and this cancel with it.
+                self._outbox.put({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": request_id}})
+        reply = slot.reply
+        if "_dead" in reply:
+            raise LspError("dead", reply["_dead"])
+        error = reply.get("error")
+        if error is not None:
+            raise LspError("error", f"{method}: {error.get('message')}", error.get("code"))
+        return reply.get("result")
+
+    def notify(self, method, params=None):
+        if self.dead:
+            raise LspError("dead", self.dead)
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        self._outbox.put(message)
+
+    def _write(self):
+        unsent = set()  # requests given up on while queued: their cancels stay unsent too
+        while True:
+            message = self._outbox.get()
+            if message is None:
+                try:
+                    self.proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+                return
+            method = message.get("method")
+            if method == "$/cancelRequest" and message["params"]["id"] in unsent:
+                unsent.discard(message["params"]["id"])
+                continue
+            if method is not None and "id" in message:
+                with self._lock:
+                    given_up = message["id"] not in self._pending
+                if given_up:
+                    unsent.add(message["id"])
+                    continue
+            try:
+                self.proc.stdin.write(encode_message(message))
+                self.proc.stdin.flush()
+            except (OSError, ValueError) as e:
+                self._die(f"cannot write to the server: {e}" + self.tail())
+                return
+
+    def _drain(self):
+        try:
+            for raw in self.proc.stderr:
+                self.stderr.append(raw.decode("utf-8", "replace").rstrip()[:500])
+        except (OSError, ValueError):
+            pass
+
+    def tail(self):
+        """The last stderr lines, for an error message."""
+        return ("; stderr: " + " | ".join(list(self.stderr)[-5:])) if self.stderr else ""
+
+    def _die(self, why):
+        with self._lock:
+            if self.dead:
+                return
+            self.dead = why
+            for slot in self._pending.values():
+                if not slot.event.is_set():
+                    slot.reply = {"_dead": why}
+                    slot.event.set()
+            self.changed.notify_all()
+
+    def _read(self):
+        try:
+            while True:
+                try:
+                    message = read_message(self.proc.stdout)
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:  # the frame is consumed: go on
+                    self.dropped = f"unreadable message: {e}"[:300]
+                    continue
+                if message is None:
+                    break
+                self._route(message)
+        except (OSError, ValueError):  # a closed pipe
+            pass
+        finally:
+            try:
+                code = self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = None
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(1)  # its last stderr lines say why it exited
+            self._die(f"the server exited (exit code {code})" + self.tail())
+
+    def _route(self, message):
+        try:
+            if not isinstance(message, dict):
+                return
+            method = message.get("method")
+            if isinstance(method, str):
+                if "id" in message:
+                    self._outbox.put({"jsonrpc": "2.0", "id": message["id"], **self._answer(method, message)})
+                else:
+                    self._notification(method, message.get("params") or {})
+                return
+            with self._lock:
+                slot = self._pending.get(message.get("id"))
+            if slot is not None:
+                slot.reply = message
+                slot.event.set()
+        except Exception as e:  # one bad message must not stop the reader
+            self.dropped = f"{str(message)[:200]}: {type(e).__name__}: {e}"
+
+    def _answer(self, method, message):
+        return {"error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+    def _notification(self, method, params):
+        pass
+
+    def _initialize_params(self):
+        return {
+            "processId": os.getpid(),
+            "clientInfo": {"name": "localforge"},
+            "rootUri": path_to_uri(self.root),
+            "rootPath": str(self.root),
+            "workspaceFolders": self.folders(),
+            "initializationOptions": self.initialization_options,
+            "capabilities": {
+                "general": {"positionEncodings": ["utf-16"]},
+                "textDocument": {
+                    "synchronization": {"didSave": True, "dynamicRegistration": False},
+                    "publishDiagnostics": {"versionSupport": True},
+                    "diagnostic": {"dynamicRegistration": True},
+                    "definition": {}, "references": {}, "implementation": {}, "callHierarchy": {},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                },
+                "window": {"workDoneProgress": True},
+                "workspace": {"configuration": True, "workspaceFolders": True, "symbol": {}},
+            },
+        }
+
+    def start(self, timeout=15):
+        """Spawn, initialize and send initialized; returns the server capabilities. Raises LspError."""
+        self.connect()
+        try:
+            result = self.request("initialize", self._initialize_params(), timeout) or {}
+        except LspError:
+            self.close()
+            raise
+        self._initialized = True
+        self.server_capabilities = result.get("capabilities") or {}
+        if self.server_capabilities.get("diagnosticProvider"):
+            self.pull_diagnostics = True
+        self.notify("initialized", {})
+        return self.server_capabilities
+
+    def close(self):
+        """shutdown (2 s), exit, up to 2 s to go, then the process tree. Never hangs."""
+        if self.proc is None or self._closed:
+            return
+        self._closed = True
+        if self._initialized and not self.dead:
+            try:
+                self.request("shutdown", None, 2)
+                self.notify("exit")
+            except LspError:
+                pass
+        self._outbox.put(None)  # the writer closes stdin once the rest is out
+        self._die("closed")
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        self.kill_tree()
