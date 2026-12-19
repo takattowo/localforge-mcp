@@ -686,6 +686,15 @@ def test_unreadable_frame_is_skipped_but_bad_length_is_fatal(make):
     assert "framing" in client.dead
 
 
+def test_connect_after_close_spawns_nothing(tmp_path):
+    spawned = []
+    client = lsp.LspClient(["no-such-server"], tmp_path, spawn=lambda *args: spawned.append(args))
+    client.close()
+    with pytest.raises(lsp.LspError, match="closed before it started"):
+        client.connect()
+    assert spawned == []
+
+
 def test_start_fails_cleanly(tmp_path):
     for keys, timeout, kind in [({"errors": {"initialize": {"code": -32603, "message": "no"}}}, 10, "error"),
                                 ({"delays": {"initialize": 3}}, 0.5, "timeout")]:
@@ -1159,6 +1168,35 @@ def test_content_modified_is_retried_once(manager, tmp_path):
     assert len(logged(tmp_path, "textDocument/definition")) == 4
 
 
+def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "foo\n")
+    item = {"name": "foo", "kind": 12, "uri": lsp.path_to_uri(a), "range": span(0, 0), "selectionRange": rng(0, 0)}
+    modified = {"$error": {"code": -32801, "message": "content modified"}}
+    spec = fake_spec(tmp_path, responses={"textDocument/prepareCallHierarchy": [item]},
+                     sequences={"callHierarchy/incomingCalls": [modified, []]},
+                     delays={"textDocument/prepareCallHierarchy": 0.6, "callHierarchy/incomingCalls": 0.6})
+    spec.query_timeout = 1.8  # 0.6 + 0.6 + 0.1 + 0.6 would pass it
+    m = manager({"python": spec})
+    ok(m, a)
+    started = time.monotonic()
+    r = m.calls(a, 1, symbol="foo")
+    assert r["status"] == "timeout" and time.monotonic() - started < 1.8 + 0.5
+    wait_until(lambda: len(logged(tmp_path, "callHierarchy/incomingCalls")) == 2)  # retried within it
+
+
+def test_no_content_modified_retry_when_the_pause_would_pass_the_deadline(manager, tmp_path):
+    modified = {"$error": {"code": -32801, "message": "content modified"}}
+    a = touch(tmp_path / "a.py", "foo\n")
+    spec = fake_spec(tmp_path, sequences={"textDocument/definition": [modified, []]},
+                     delays={"textDocument/definition": 0.88})
+    spec.query_timeout = 1.0
+    m = manager({"python": spec})
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] in ("error", "timeout")
+    time.sleep(0.3)
+    assert len(logged(tmp_path, "textDocument/definition")) == 1
+
+
 def test_slow_reply_is_a_timeout_status(manager, tmp_path):
     spec = fake_spec(tmp_path, delays={"textDocument/definition": 1})
     spec.query_timeout = 0.2
@@ -1404,6 +1442,33 @@ def test_a_clean_stop_resets_the_crash_count(manager, tmp_path):
     m.stop()
     ok(m, a)
     assert m.definition(a, 1, symbol="foo")["status"] == "starting"  # restarted, not failed
+
+
+def test_an_idle_stop_resets_the_crash_count(manager, tmp_path):
+    clock = Clock()
+    spec = fake_spec(tmp_path, crash_after=2)  # dies on the didOpen
+    spec.idle_timeout = 10
+    m = manager({"python": spec}, clock=clock)
+    a = touch(tmp_path / "a.py", "foo\n")
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"  # crashed once
+    ok(m, a)
+    clock.now = 20
+    m.reap()  # idle past 10 s: a clean stop
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"  # restarted, not failed
+
+
+def test_a_crash_episode_counts_from_the_first_death(manager, tmp_path):
+    clock = Clock()
+    m = manager({"python": fake_spec(tmp_path, crash_after=2)}, clock=clock)  # dies on its first notification
+    a = touch(tmp_path / "a.py", "foo\n")
+    for now in (0, 700):  # the restart waits for a use, at 700; that client dies at once
+        clock.now = now
+        ok(m, a)
+        m.files_changed([(a, 2)])
+        wait_until(lambda: m.status()[0]["state"] != "ready")
+    assert m.status()[0]["state"] == "stopped"  # 700 s after the first death: a new episode, not failed
 
 
 class RootExited:

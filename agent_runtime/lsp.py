@@ -763,7 +763,7 @@ class LspInputError(ValueError):
 
 MAX_LOCATIONS = 100
 MAX_NEW_ERRORS = 20
-CRASH_EPISODE = 600  # seconds a client must run before its crash counts as a new episode
+CRASH_EPISODE = 600  # seconds after an episode's first death; a death past it starts a new episode
 MAX_FILE_BYTES = 5_000_000  # bigger files are refused: servers refuse them too, and the encode holds the lock
 
 
@@ -951,6 +951,7 @@ class _Server:
         self.state = "stopped"  # stopped, starting, running (ready or loading), unavailable, failed
         self.reason = None
         self.crashes = 0
+        self.crashed_at = 0  # when the current crash episode's first death was noticed
         self.launches = 0  # bumped per launch: a launch thread whose number is old gives up
         self.started_at = self.last_used = 0
         self.stderr = []  # stderr tail kept from a client that is gone
@@ -1142,8 +1143,11 @@ class LspManager:
             return
         if not client.check_exited():
             return
-        if self.clock() - s.started_at >= CRASH_EPISODE:  # it ran long: a new episode, with its own restart
+        now = self.clock()
+        if s.crashes and now - s.crashed_at >= CRASH_EPISODE:  # the episode's first death was long ago
             s.crashes = 0
+        if not s.crashes:
+            s.crashed_at = now  # an episode starts at its first death, as noticed
         s.crashes += 1
         self._detach(s, "failed" if s.crashes > 1 else "stopped")
         s.stderr = list(client.stderr)[-5:]
@@ -1396,6 +1400,8 @@ class LspManager:
                 return client.request(method, params, max(0.05, deadline - self.clock()))
             except LspError as e:
                 if attempt == 2 or e.kind != "error" or e.code != -32801:
+                    raise
+                if deadline - self.clock() < 0.15:  # the 0.1 s pause plus a 0.05 s request would pass it
                     raise
             time.sleep(0.1)
 
