@@ -1250,6 +1250,19 @@ def test_delete_and_move_refuse_a_junction_and_leave_its_folder_alone(tmp_path):
 def test_a_folder_lstat_cannot_read_is_not_taken_for_a_link(tmp_path, monkeypatch):
     from agent_runtime.capabilities import _refuse_link
     (tmp_path / "plain").mkdir()
+    links = []
+    if os.name == "nt":
+        import _winapi
+        try:
+            _winapi.CreateJunction(str(tmp_path / "plain"), str(tmp_path / "j"))
+            links.append("j")
+        except OSError:
+            pass
+    try:
+        os.symlink(tmp_path / "plain", tmp_path / "s", target_is_directory=True)
+        links.append("s")
+    except (OSError, NotImplementedError):
+        pass  # no right to make symlinks (Windows without developer mode)
     real = os.lstat
 
     def denied(path, *args, **kwargs):
@@ -1258,6 +1271,10 @@ def test_a_folder_lstat_cannot_read_is_not_taken_for_a_link(tmp_path, monkeypatc
         return real(path, *args, **kwargs)
     monkeypatch.setattr(os, "lstat", denied)
     assert _refuse_link("plain", str(tmp_path)) is None
+    # A link it can read is still refused, so the None above comes from the denied lstat alone.
+    for name in links:
+        with pytest.raises(RuntimeFault, match=r"is a link \(symlink or junction\)"):
+            _refuse_link(name, str(tmp_path))
 
 def test_a_failed_patch_write_still_tells_the_servers_about_the_files_written(tmp_path, monkeypatch):
     server = make(tmp_path)
