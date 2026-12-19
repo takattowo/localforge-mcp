@@ -2170,13 +2170,15 @@ class Capabilities:
 
     def search(self, query=None, path=".", glob=None, exclude=None, case_sensitive=False,
                max_results=200, files_only=False, fixed_string=True, context_lines=0,
-               include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False):
+               include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False, multiline=False):
         if int(max_file_size_bytes) <= 0:
             raise RuntimeFault("invalid_arguments", "max_file_size_bytes must be positive")
         if count and files_only:
             raise RuntimeFault("invalid_arguments", "count and files_only do not go together: count lists files with "
                                                     "their match counts, files_only lists files only.")
         count = bool(count)
+        # Engine options beyond the shared positional ones.
+        opts = {"count": count, "multiline": bool(multiline)}
         context = 0 if count else max(0, min(int(context_lines or 0), 5))
         # files_only with a query lists the files whose content matches, like rg -l: one match per
         # file, so max_results counts files. An empty query counts as none.
@@ -2196,19 +2198,19 @@ class Capabilities:
         if root.is_file():
             if rg:
                 out = self._search_rg_file(rg, root, query, case_sensitive, maximum, names_only, fixed_string, context, applied,
-                                           first_only=by_content, count=count)
+                                           first_only=by_content, **opts)
             else:
                 out = self._search_python_file(root, query, case_sensitive, maximum, names_only, fixed_string, context,
-                                               int(max_file_size_bytes), applied, first_only=by_content, count=count)
+                                               int(max_file_size_bytes), applied, first_only=by_content, **opts)
         elif not root.is_dir():
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         elif rg:
             out = self._search_rg(rg, root, query, glob or [], applied, case_sensitive, maximum, names_only, fixed_string,
-                                  context, bool(include_hidden), first_only=by_content, count=count)
+                                  context, bool(include_hidden), first_only=by_content, **opts)
         else:
             out = self._search_python(root, query, glob or [], applied, case_sensitive, maximum, names_only, fixed_string,
                                       context, int(max_file_size_bytes), bool(include_hidden), first_only=by_content,
-                                      count=count)
+                                      **opts)
         if count:
             counts = sorted(({"path": p, "count": n} for p, n in out.pop("counts", {}).items()),
                             key=lambda c: (-c["count"], c["path"]))
@@ -2347,7 +2349,7 @@ class Capabilities:
         return result
 
     def _search_rg(self, rg, root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, include_hidden,
-                   first_only=False, count=False):
+                   first_only=False, count=False, multiline=False):
         command = [rg]
         if include_hidden:
             command.append("--hidden")
@@ -2380,6 +2382,8 @@ class Capabilities:
         if first_only:
             # One match per file: the caller lists files, like rg -l.
             command += ["-m", "1"]
+        if multiline:
+            command += ["-U", "--multiline-dotall"]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
         command += ["-e", query, str(root)]
         notes = []
@@ -2395,7 +2399,7 @@ class Capabilities:
         # Up to max_results per file and SEARCH_SPREAD_FACTOR times that in
         # all, so a cut page can be spread across files; ripgrep's output
         # is read whole, so the total is exact.
-        matches = self._rg_matches(events, maximum * SEARCH_SPREAD_FACTOR, context, per_file=maximum)
+        matches = self._rg_matches(events, maximum * SEARCH_SPREAD_FACTOR, context, per_file=maximum, multiline=multiline)
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "exit_code": result.returncode,
                "applied_excludes": excludes}
@@ -2424,7 +2428,7 @@ class Capabilities:
         return out
 
     @staticmethod
-    def _rg_matches(events, maximum, context, per_file=None):
+    def _rg_matches(events, maximum, context, per_file=None, multiline=False):
         matches, seen = [], {}
         for i, event in enumerate(events):
             if event.get("type") != "match":
@@ -2434,8 +2438,11 @@ class Capabilities:
             seen[path] = seen.get(path, 0) + 1
             if per_file is not None and seen[path] > per_file:
                 continue
-            entry = {"path": path, "line": data["line_number"],
-                     "text": _cap_line((_rg_text(data["lines"]) or "").rstrip("\r\n"))}
+            # A multiline match holds several lines: drop each one's CR, not only the last.
+            text = "\n".join(line.rstrip("\r") for line in (_rg_text(data["lines"]) or "").rstrip("\r\n").split("\n"))
+            entry = {"path": path, "line": data["line_number"], "text": _cap_line(text)}
+            if multiline:
+                entry["end_line"] = data["line_number"] + text.count("\n")
             if context > 0:
                 entry["before"] = Capabilities._rg_context(events, i, -1, context)
                 entry["after"] = Capabilities._rg_context(events, i, 1, context)
@@ -2457,7 +2464,7 @@ class Capabilities:
         return lines[::-1] if step < 0 else lines
 
     def _search_rg_file(self, rg, target, query, case_sensitive, maximum, files_only, fixed_string, context, applied,
-                        first_only=False, count=False):
+                        first_only=False, count=False, multiline=False):
         if files_only:
             return {"engine": "ripgrep", "results": [{"path": str(target)}], "exit_code": 0, "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2472,6 +2479,8 @@ class Capabilities:
         if first_only:
             # One match per file: the caller lists files, like rg -l.
             command += ["-m", "1"]
+        if multiline:
+            command += ["-U", "--multiline-dotall"]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
         command += ["-e", query, str(target)]
         notes = []
@@ -2484,7 +2493,7 @@ class Capabilities:
                 events.append(json.loads(line))
             except ValueError:
                 continue
-        matches = self._rg_matches(events, maximum, context)
+        matches = self._rg_matches(events, maximum, context, multiline=multiline)
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "exit_code": result.returncode,
                "applied_excludes": applied}
@@ -2496,7 +2505,7 @@ class Capabilities:
         return out
 
     def _search_python_file(self, target, query, case_sensitive, maximum, files_only, fixed_string, context, max_size, applied,
-                            first_only=False, count=False):
+                            first_only=False, count=False, multiline=False):
         if files_only:
             return {"engine": "python", "results": [{"path": str(target)}], "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2507,22 +2516,53 @@ class Capabilities:
         except OSError:
             return {"engine": "python", "results": [], "truncated": False, "applied_excludes": applied}
         return self._search_python(target, query, [], applied, case_sensitive, maximum, False, fixed_string, context, max_size, True,
-                                   first_only=first_only, count=count)
+                                   first_only=first_only, count=count, multiline=multiline)
 
     @staticmethod
-    def _compile_fallback(query, fixed_string, case_sensitive):
-        if fixed_string:
+    def _compile_fallback(query, fixed_string, case_sensitive, multiline=False):
+        if fixed_string and not multiline:
             return None
+        flags = (0 if case_sensitive else re.IGNORECASE) | (re.MULTILINE | re.DOTALL if multiline else 0)
         try:
-            return re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+            return re.compile(re.escape(query) if fixed_string else query, flags)
         except re.error as e:
             raise RuntimeFault("invalid_arguments", f"Invalid regex: {e}") from e
 
     @staticmethod
+    def _python_hits(text, lines, pattern, query, case_sensitive, multiline):
+        """(first line, last line, text) per match in a file, like ripgrep's match events."""
+        if not multiline:
+            for number, line in enumerate(lines, 1):
+                if pattern is not None:
+                    matched = pattern.search(line) is not None
+                elif case_sensitive:
+                    matched = query in line
+                else:
+                    matched = query.lower() in line.lower()
+                if matched:
+                    yield number, number, line
+            return
+        # The whole text, CRs kept, as ripgrep -U sees it; line numbers from the LF offsets.
+        starts = [0, *(m.end() for m in re.finditer("\n", text))]
+        first = last = None
+        for m in pattern.finditer(text):
+            start = bisect.bisect_right(starts, m.start())
+            end = max(start, bisect.bisect_right(starts, m.end() - 1))
+            if first is not None and start <= last:
+                # Matches sharing a line are one event, as in ripgrep.
+                last = max(last, end)
+                continue
+            if first is not None:
+                yield first, last, "\n".join(lines[first - 1:last])
+            first, last = start, end
+        if first is not None:
+            yield first, last, "\n".join(lines[first - 1:last])
+
+    @staticmethod
     def _search_python(root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, max_size, include_hidden,
-                       first_only=False, count=False):
+                       first_only=False, count=False, multiline=False):
         results, counts = [], {}
-        pattern = Capabilities._compile_fallback(query, fixed_string, case_sensitive) if query is not None else None
+        pattern = Capabilities._compile_fallback(query, fixed_string, case_sensitive, multiline) if query is not None else None
         include_res = [r for r in (_glob_regex(p, folders=False) for p in includes) if r is not None]
         excluded = [r for r in (_glob_regex(p) for p in excludes) if r is not None]
         # One combined regex: one match per path instead of one per exclude.
@@ -2592,32 +2632,27 @@ class Capabilities:
                     if not text or text.endswith("\n"):
                         lines.pop()
                     kept = 0
-                    for number, line in enumerate(lines, 1):
-                        if pattern is not None:
-                            matched = pattern.search(line) is not None
-                        elif case_sensitive:
-                            matched = query in line
-                        else:
-                            matched = query.lower() in line.lower()
-                        if matched:
-                            counted += 1
-                            if count:
-                                counts[str(item)] = counts.get(str(item), 0) + 1
-                                continue
-                            if kept >= maximum:
-                                continue
-                            # Stopped early only when a match is left out.
-                            if len(results) >= limit:
-                                stopped = True
-                                break
-                            kept += 1
-                            entry = {"path": str(item), "line": number, "text": _cap_line(line)}
-                            if context > 0:
-                                entry["before"] = [f"{n}\t{_cap_line(lines[n - 1])}" for n in range(max(1, number - context), number)]
-                                entry["after"] = [f"{n}\t{_cap_line(lines[n - 1])}" for n in range(number + 1, min(len(lines), number + context) + 1)]
-                            results.append(entry)
-                            if first_only:
-                                break
+                    for number, end, line in Capabilities._python_hits(text, lines, pattern, query, case_sensitive, multiline):
+                        counted += 1
+                        if count:
+                            counts[str(item)] = counts.get(str(item), 0) + 1
+                            continue
+                        if kept >= maximum:
+                            continue
+                        # Stopped early only when a match is left out.
+                        if len(results) >= limit:
+                            stopped = True
+                            break
+                        kept += 1
+                        entry = {"path": str(item), "line": number, "text": _cap_line(line)}
+                        if multiline:
+                            entry["end_line"] = end
+                        if context > 0:
+                            entry["before"] = [f"{n}\t{_cap_line(lines[n - 1])}" for n in range(max(1, number - context), number)]
+                            entry["after"] = [f"{n}\t{_cap_line(lines[n - 1])}" for n in range(end + 1, min(len(lines), end + context) + 1)]
+                        results.append(entry)
+                        if first_only:
+                            break
                 except OSError:
                     pass
                 if stopped:
