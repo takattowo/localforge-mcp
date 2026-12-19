@@ -915,6 +915,9 @@ class _Server:
         self.stderr = []  # stderr tail kept from a client that is gone
         self.docs = OrderedDict()  # uri_key -> {uri, version, hash, text, last_used}, least recent first
         self.floor = OrderedDict()  # uri_key -> last version sent before a close: a reopen goes above it
+        # Bumped by every change other files may see (a didChange, a didOpen of memory text, files_changed);
+        # marks are the last one's {at, refreshed, seq, epoch}, as each doc keeps its own last change's.
+        self.epoch, self.marks = 0, {"at": 0.0, "refreshed": 0, "seq": 0, "epoch": 0}
 
 
 class _DocLock:
@@ -1186,14 +1189,21 @@ class LspManager:
     def files_changed(self, changes):
         """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted."""
         with self._lock:
-            running = [(s.root, s.client) for s in self._servers.values() if s.client and s.state == "running"]
-        for root, client in running:
-            events = [{"uri": path_to_uri(p), "type": kind} for p, kind in changes if _inside(p, root)]
-            if events:
+            running = [(s, s.client) for s in self._servers.values() if s.client and s.state == "running"]
+        for s, client in running:
+            events = [{"uri": path_to_uri(p), "type": kind} for p, kind in changes if _inside(p, s.root)]
+            if not events:
+                continue
+            with self._lock:  # a change other files may see, as a didChange is
+                if s.client is not client:
+                    continue  # restarted meanwhile: the new server reads the disk
+                mark = {"at": self.clock(), "refreshed": client.diagnostics_refreshed,
+                        "seq": client.diagnostics_seq, "epoch": s.epoch}
                 try:
                     client.notify("workspace/didChangeWatchedFiles", {"changes": events})
                 except LspError:
-                    pass  # a dead client restarts on its next use
+                    continue  # a dead client restarts on its next use
+                self._bump(s, mark)
 
     def _read(self, path):
         """path's text as servers see it (UTF-8, BOM stripped); when unreadable, close it where open and refuse."""
@@ -1241,14 +1251,16 @@ class LspManager:
             self._check_client(s, client)
             doc = s.docs.get(key)
             # read before notifying: diagnostics for the new version may come back at once
-            mark = {"changed_at": self.clock(), "refreshed0": client.diagnostics_refreshed,
-                    "seq0": client.diagnostics_seq}
+            mark = {"at": self.clock(), "refreshed": client.diagnostics_refreshed, "seq": client.diagnostics_seq,
+                    "epoch": s.epoch}
             if doc is None:
                 language_id = LANGUAGE_IDS.get(Path(path).suffix.lower(), s.language)
                 version = s.floor.pop(key, 0) + 1
                 client.notify("textDocument/didOpen", {"textDocument": {
                     "uri": uri, "languageId": language_id, "version": version, "text": text}})
-                doc = s.docs[key] = {"uri": uri, "version": version, "hash": digest, "text": text, **mark}
+                if not save:  # memory text: other files may see it instead of the disk's
+                    mark = self._bump(s, mark)
+                doc = s.docs[key] = {"uri": uri, "version": version, "hash": digest, "text": text, "marks": mark}
                 while len(s.docs) > self.max_open:
                     old = next((k for k in s.docs if k != key and k not in self._doc_locks), None)
                     if old is None:
@@ -1258,12 +1270,18 @@ class LspManager:
                 version = doc["version"] + 1
                 client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
                                                          "contentChanges": [{"text": text}]})
-                doc.update(version=version, hash=digest, text=text, **mark)
+                doc.update(version=version, hash=digest, text=text, marks=self._bump(s, mark))
                 if save:
                     client.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
             doc["last_used"] = self.clock()
             s.docs.move_to_end(key)
             return doc["version"]
+
+    def _bump(self, s, mark):
+        """Under the lock: a change other files may see moves s.epoch on; returns mark, now the server's too."""
+        s.epoch += 1
+        s.marks = {**mark, "epoch": s.epoch}
+        return s.marks
 
     def _run(self, path, wait, work, target=None):
         """Get path's (or target's) ready server, then work(server, client) -> result fields while holding
@@ -1354,10 +1372,14 @@ class LspManager:
             raise LspError("dead", client.dead)
         with self._lock:
             doc = s.docs.get(key)
-        if doc is None:
-            raise LspError("dead", "the document was closed")
+            if doc is None:
+                raise LspError("dead", "the document was closed")
+            # fresh from the later of doc's own last change and the server's (another file's, files_changed)
+            own = doc["marks"]
+            want = {"version": doc["version"], "text": doc["text"], "epoch": s.epoch, "own": own,
+                    "mark": s.marks if s.epoch > own["epoch"] else own}
         get = self._pull_fresh if client.pull_diagnostics else self._push_fresh
-        diag, fresh = get(s, client, doc, deadline)
+        diag, fresh = get(s, client, doc, want, deadline)
         if client.dead:
             raise LspError("dead", client.dead)
         with self._lock:
@@ -1366,9 +1388,9 @@ class LspManager:
                 doc["diag"] = diag
         return diag, fresh
 
-    def _pull_fresh(self, s, client, doc, deadline):
-        """Pull until fresh: sent after a refresh that came at least guard after the change, or diag_settle after it."""
-        version, diag = doc["version"], doc.get("diag")
+    def _pull_fresh(self, s, client, doc, want, deadline):
+        """Pull until fresh: sent after a refresh that came at least guard after the mark, or diag_settle after it."""
+        mark, diag = want["mark"], doc.get("diag")
         # shortcut: a refresh sooner than guard after the change is taken to belong to the change before
         guard = min(0.25, s.spec.diag_settle / 2)
         while True:
@@ -1376,8 +1398,8 @@ class LspManager:
                 return diag, False
             with client.changed:
                 seen, seen_at = client.diagnostics_refreshed, client.diagnostics_refreshed_at
-            fresh = (seen > doc["refreshed0"] and seen_at >= doc["changed_at"] + guard
-                     or self.clock() >= doc["changed_at"] + s.spec.diag_settle)
+            fresh = (seen > mark["refreshed"] and seen_at >= mark["at"] + guard
+                     or self.clock() >= mark["at"] + s.spec.diag_settle)
             prev = (diag or {}).get("result_id")
             params = {"textDocument": {"uri": doc["uri"]}, **({"previousResultId": prev} if prev else {})}
             try:
@@ -1390,30 +1412,32 @@ class LspManager:
                     raise
                 return diag, False
             items = (diag or {}).get("items", []) if reply.get("kind") == "unchanged" else reply.get("items") or []
-            diag = {"version": version, "items": items, "fresh": fresh, "at": self.clock(),
-                    "result_id": reply.get("resultId") or prev}
+            diag = {"version": want["version"], "text": want["text"], "epoch": want["epoch"], "items": items,
+                    "fresh": fresh, "at": self.clock(), "result_id": reply.get("resultId") or prev}
             if fresh:
                 return diag, True
-            until = min(deadline, doc["changed_at"] + s.spec.diag_settle, self.clock() + 1.0)
+            until = min(deadline, mark["at"] + s.spec.diag_settle, self.clock() + 1.0)
             client.wait_for(lambda: client.diagnostics_refreshed > seen, max(0, until - self.clock()))
             if client.dead or self.clock() >= deadline:
                 return diag, False
 
-    def _push_fresh(self, s, client, doc, deadline):
-        """The last push for doc's version after its change; pushes are collected for 0.5 s after the first."""
-        key, version, diag = uri_key(doc["uri"]), doc["version"], doc.get("diag")
+    def _push_fresh(self, s, client, doc, want, deadline):
+        """The last push for the wanted version after the mark; pushes are collected for 0.5 s after the first."""
+        key, version, mark, diag = uri_key(doc["uri"]), want["version"], want["mark"], doc.get("diag")
+        record = {"version": version, "text": want["text"], "epoch": want["epoch"]}
 
         def final():  # pure: runs under the client lock
             e = client.diagnostics.get(key)
-            if not e or e["seq"] <= doc["seq0"] or e["version"] not in (None, version):
+            if not e or e["seq"] <= mark["seq"] or e["version"] not in (None, version):
                 return None
             return e if e["diagnostics"] or not client.progress_active() else None  # [] while busy: not yet
         best = client.wait_for(final, max(0, deadline - self.clock()))
         if not best:
             e = client.diagnostics.get(key)
-            return {"version": version, "items": e["diagnostics"] if e else (diag or {}).get("items", []),
+            return {**record, "items": e["diagnostics"] if e else (diag or {}).get("items", []),
                     "fresh": False, "at": self.clock()}, False
-        if not (diag and diag["fresh"] and diag["version"] == version):  # first look at this version
+        first = not (diag and diag["fresh"] and diag["version"] == version and diag["epoch"] == want["epoch"])
+        if first:  # the first look at this version and epoch
             end, seen = min(deadline, self.clock() + 0.5), best["seq"]
             while self.clock() < end:
                 e = client.wait_for(lambda: (client.diagnostics.get(key) or {}).get("seq", 0) > seen
@@ -1423,7 +1447,7 @@ class LspManager:
                 seen = e["seq"]
                 if e["version"] in (None, version):
                     best = e
-        return {"version": version, "items": best["diagnostics"], "fresh": True, "at": self.clock()}, True
+        return {**record, "items": best["diagnostics"], "fresh": True, "at": self.clock()}, True
 
     def diagnostics(self, path, wait=0, max_results=50):
         """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set;
@@ -1462,8 +1486,8 @@ class LspManager:
                 doc = s.docs.get(key) or {}
                 before = doc.get("diag")
                 fresh = bool(doc.get("hash") == _digest(old_text) and before and before["fresh"]
-                             and before["version"] == doc["version"])
-            if not fresh:
+                             and before["version"] == doc["version"] and before["epoch"] == s.epoch)
+            if not fresh:  # with old_text open already (only the epoch moved), this is one fetch, no push
                 self._push(s, client, path, old_text, False)
                 before, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
             # no didSave though it equals the disk now: basedpyright re-checks on save, ~250 ms per check

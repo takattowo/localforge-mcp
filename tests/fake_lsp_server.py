@@ -25,11 +25,14 @@ Scenario keys (all optional):
          "refresh": true   send workspace/diagnostic/refresh after the last stale pull's answer,
          "stale_for": s    pulls in the first s seconds after a change answer for the previous text too,
          "late_refresh": s  send workspace/diagnostic/refresh s seconds after each change,
+         "cross": true      each word X1 (X, digits) in another open text is an error on line 1 here,
+         "rid_by_items": true  a pull's resultId follows its items instead of the version,
          "stale_push": true  push the previous text's set (and version) after the current one,
          "empty_first": true  push [] for the new version first,
          "push_delay": s   the current set goes out s seconds after the change}
 Unknown requests are answered with null.
 """
+import hashlib
 import json
 import os
 import re
@@ -120,6 +123,11 @@ def main():
     docs = {}  # uri -> {text, version, prev_text, prev_version, stale}
     count = 0
     stdin = sys.stdin.buffer
+
+    def cross(uri):  # as if this file imported a name another file broke
+        return [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                 "severity": 1, "code": word, "source": "fake", "message": f"problem {word} elsewhere"}
+                for other, d in docs.items() if other != uri for word in re.findall(r"\bX\d+\b", d["text"] or "")]
 
     def changed(params):
         td = params["textDocument"]
@@ -215,9 +223,11 @@ def main():
                     follow.append({"jsonrpc": "2.0", "id": f"refresh-{count}", "method": "workspace/diagnostic/refresh"})
             elif time.monotonic() < d.get("stale_until", 0):
                 text, version = d["prev_text"], d["prev_version"]
-            rid = str(version)
+            items = lint(text) + (cross(params["textDocument"]["uri"]) if linting.get("cross") else [])
+            rid = ("i" + hashlib.sha1(json.dumps(items).encode()).hexdigest()[:8] if linting.get("rid_by_items")
+                   else str(version))
             reply["result"] = ({"kind": "unchanged", "resultId": rid} if params.get("previousResultId") == rid
-                               else {"kind": "full", "resultId": rid, "items": lint(text)})
+                               else {"kind": "full", "resultId": rid, "items": items})
         elif method in sequences:
             seq = sequences[method]
             item = seq.pop(0) if len(seq) > 1 else seq[0]

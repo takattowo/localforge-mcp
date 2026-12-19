@@ -1663,6 +1663,31 @@ def test_check_edit_uses_a_cached_baseline(manager, tmp_path):
     assert changes(tmp_path) == ["E1\nE2\n", "E2\n"]
 
 
+def test_check_edit_baseline_follows_a_change_in_another_file(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path, cross=True, rid_by_items=True)})
+    ok(m, a)
+    m.sync(b)
+    assert m.diagnostics(a)["total"] == 1  # cached as the baseline
+    touch(b, "X1\n")
+    m.sync(b)  # b breaks a name a uses: a gets an X1 error without an edit of its own
+    touch(a, "E1\nW2\n")
+    r = m.check_edit(a, "E1\n", "E1\nW2\n")
+    assert (r["status"], r["new_count"], r["error_count"]) == ("ok", 0, 2)
+    assert changes(tmp_path)[-1] == "E1\nW2\n" and "E1\n" not in changes(tmp_path)  # a fetch, not a push
+
+
+def test_two_checks_in_a_row_on_one_file_use_the_cache(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    m.check_edit(a, "E1\n", "E1\nE2\n")
+    sent = len(read_log(tmp_path))
+    r = m.check_edit(a, "E1\nE2\n", "E2\n")
+    assert (r["status"], r["new_count"], r["fixed_count"]) == ("ok", 0, 1)
+    assert read_log(tmp_path)[sent]["method"] == "textDocument/didChange"  # no baseline fetch before it
+
+
 def test_check_edit_without_a_cached_baseline(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\nE2\n")
     m = manager({"python": lint_spec(tmp_path)})
