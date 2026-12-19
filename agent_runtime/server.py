@@ -61,7 +61,7 @@ SWITCH_OFF_INSTRUCTIONS = (
 # Added to the instructions when require_absolute_paths is on.
 ABSOLUTE_RULE = ("Name every location with an absolute path/cwd: absolute paths, or relative ones plus an absolute "
                  "cwd argument (filesystem, search, each multi_search entry, git, execute, process start; "
-                 "workspace map takes an absolute path); the "
+                 "workspace map and set_cwd take an absolute path); the "
                  "runtime cwd is shared by every chat. ")
 
 def _location_fault(name, args, mode, where=None):
@@ -81,7 +81,7 @@ def _location_fault(name, args, mode, where=None):
             return None
         keys = ("cwd",) if args.get("cwd") is not None else (
             ("path", "destination") if name == "filesystem" and action in ("copy", "move") else ("path",))
-    elif name == "workspace" and action == "map":
+    elif name == "workspace" and action in ("map", "set_cwd"):
         keys = ("path",)  # no cwd argument here
     elif name == "lsp":
         keys = tuple(key for key in ("path", "root") if args.get(key) is not None)  # no cwd argument here
@@ -378,7 +378,7 @@ def _coerce_fields(properties, args, prefix, errors):
 SCHEMAS = {
     "workspace": {"type": "object", "properties": {
         "action": {"enum": ["get", "set_cwd", "map"], "description": "get returns roots and Git root, plus, in a Git repo, branch, dirty (git status --porcelain lines, repo-root relative, at most 50) and recent_commits (last 5), left out when the mode forbids running git; set_cwd changes runtime directory; map outlines the folder at path."},
-        "path": {"type": "string", "description": "Directory for set_cwd, relative to cwd or absolute, must resolve inside read roots; for map, the absolute folder to outline (the cwd if left out while require_absolute_paths is off)."},
+        "path": {"type": "string", "description": "Directory for set_cwd, inside read roots: absolute while require_absolute_paths is on (default), relative to the cwd only when it is off; for map, the absolute folder to outline (the cwd if left out while require_absolute_paths is off)."},
         "budget_tokens": {"type": "integer", "description": "map: size of the outline in tokens, about 4 characters each (default 1000, 100 to 8000)."},
         "focus": {"type": "array", "items": {"type": "string"}, "description": "map: paths (relative to the mapped folder, or absolute) or names to rank first, such as the file you are about to change or an entry point like Program.cs."}}, "required": ["action"]},
     "filesystem": {"type": "object", "properties": {

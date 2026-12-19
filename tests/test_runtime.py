@@ -3616,6 +3616,24 @@ def test_set_cwd_resolves_a_relative_path_against_the_cwd(tmp_path):
     assert Path(server.cap.cwd) == (tmp_path / "sub" / "inner").resolve()
 
 
+def test_set_cwd_needs_an_absolute_path_while_require_absolute_paths_is_on(tmp_path):
+    # The cwd is shared by every chat: a relative set_cwd would land wherever another chat set it last.
+    server = make(tmp_path, require_absolute_paths=True)
+    (tmp_path / "sub").mkdir()
+    code, message = _fault(server, "workspace", {"action": "set_cwd", "path": "sub"})
+    assert code == "relative_path" and "workspace set_cwd" in message
+    assert Path(server.cap.cwd) == tmp_path.resolve()
+    server.call("workspace", {"action": "set_cwd", "path": str(tmp_path / "sub")})
+    assert Path(server.cap.cwd) == (tmp_path / "sub").resolve()
+    out = server.call("batch", {"sequential": True, "calls": [
+        {"tool": "workspace", "arguments": {"action": "set_cwd", "path": str(tmp_path)}},
+        {"tool": "workspace", "arguments": {"action": "set_cwd", "path": "sub"}},
+    ]})
+    first, relative = out["results"]
+    assert out["stopped_at"] == 1 and "error" not in first and relative["error"]["code"] == "relative_path"
+    assert Path(server.cap.cwd) == tmp_path.resolve()
+
+
 def test_commands_resolve_cwd_against_runtime_cwd(tmp_path):
     server = make(tmp_path)
     (tmp_path / "sub" / "inner").mkdir(parents=True)
