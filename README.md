@@ -128,6 +128,11 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `edit_diff_max_bytes` | `4000` | Diff returned by edits; `0` turns it off. |
 | `edit_checks` | `{}` | File glob to argv run after each edit of a matching file. Any nonzero exit fails the check: the no-match exit codes `execute` counts as success don't apply. |
 | `edit_check_timeout_seconds` | `30` | Timeout of an edit check. |
+| `checkpoints` | `true` | Back up each file before LocalForge changes it, for `filesystem` `undo` and `restore`; `false` turns it off. See [Checkpoints](#checkpoints). |
+| `checkpoint_dir` | `%LOCALAPPDATA%\LocalForge\checkpoints` on Windows, else `~/.localforge/checkpoints` | Where the backups are kept, outside the repos. One LocalForge process uses a folder at a time; one that can't be used turns checkpoints off (a stderr line), not the server. |
+| `checkpoint_days` | `7` | Backups older than this are dropped, a whole call at a time. |
+| `checkpoint_max_bytes` | `1000000000` | Past this total the oldest calls' backups are dropped (the newest call is always kept). At least `checkpoint_max_file_bytes`. |
+| `checkpoint_max_file_bytes` | `20000000` | A bigger file is changed without a backup (`checkpoint_skipped: "too_large"`). |
 | `load_project_instructions` | `true` | `false`: `workspace` reads no instruction files. |
 | `project_instruction_files` | `["AGENTS.md", "CLAUDE.md"]` | Instruction file names. |
 | `max_project_instruction_bytes` | `8000` | Total budget for them. |
@@ -165,7 +170,7 @@ Argument names are forgiving (`old`/`find` for `old_text`, `new`/`replacement` f
 
 ### `filesystem`
 
-Actions: `read`, `list`, `stat`, `write`, `replace_text`, `apply_patch`, `mkdir`, `delete`, `move`, `copy` (and `multi_edit`, see [Advanced features](#advanced-features)).
+Actions: `read`, `list`, `stat`, `write`, `replace_text`, `apply_patch`, `mkdir`, `delete`, `move`, `copy`, `checkpoints`, `restore`, `undo` (and `multi_edit`, see [Advanced features](#advanced-features)).
 
 `path` and `destination` are absolute, or relative to the call's `cwd` argument (an absolute folder). Without `cwd` they use the runtime cwd, which `require_absolute_paths` (default) refuses.
 
@@ -183,6 +188,17 @@ Actions: `read`, `list`, `stat`, `write`, `replace_text`, `apply_patch`, `mkdir`
 - Edits return a short `diff` (capped at `edit_diff_max_bytes`, `diff_skipped` for huge or binary files) and `check` when `edit_checks` match. Line endings and a UTF-8 BOM are kept: reads hide the BOM, edits match without it and write it back.
 - `write`, `replace_text`, `multi_edit` and `apply_patch` (per file) add `changed_since_read: true` and a `note` when the file changed on disk since LocalForge last read or wrote it: re-read it before an edit that depends on surrounding lines. The edit is made anyway. The server remembers each file's modification time and size, in memory and for every client alike (calls don't say which chat sent them), after a successful `read` (as it was when the read began, so a change made during a slow read still counts) and after its own writes (including `copy` and `move` destinations), for the newest 10,000 files.
 - A missing path gets similar names in the error. A relative path missing from the cwd but present from the Git root is read from there (`read`, `stat`, `list`, `search`) with a `note`; writes are not retried and name the Git-root path instead (`./name` creates a file in the cwd).
+
+#### Checkpoints
+
+Before `write`, `replace_text`, `multi_edit`, `apply_patch`, `delete`, `move` or `copy` changes a file, LocalForge saves the file as it was (or notes that it didn't exist), and the result names the backup: `checkpoint` (an id); for `apply_patch` a `checkpoint` per file plus `checkpoint_group`; for a `move` `checkpoint: {"source", "destination"}` plus `checkpoint_group`. A refused edit saves nothing.
+
+- `undo` (`path`) reverts the newest LocalForge edit of that file not yet undone; call it again to step further back. A checkpoint whose restore would change nothing is skipped. An undo of either end of a `move` puts the whole move back.
+- `restore` puts back one file (`checkpoint`) or every file of one call (`group`: a `checkpoint_group`). Each `restore` and `undo` backs up what it replaces first and returns `undo_group`: `restore` with `group: <undo_group>` is the redo. A file something else changed after the edit is restored anyway, with `overwrote_later_changes: true`. Every file is checked first (its backup still stored and whole, no folder now in the way, the current file small enough to back up), so a refused restore writes nothing; one that fails midway names what it put back and the `undo_group` that reverts it (also in the error's `data`). Targets must be inside the write roots and outside `denied_paths` as they are now, and are locked like edits.
+- `checkpoints` lists backups newest first: `path` (a file, or a folder for everything under it, a deleted one too), `group`, `limit` (default 200, max 1000). Entries have `id`, `group`, `time`, `path`, `action`, `existed`, `size`, `sha256`, `after_sha256`, `undone` and `blob` (the content is still stored); the reply adds `root`, `entries` and `bytes`. It works in `READ_ONLY` mode; `restore` and `undo` don't. `checkpoints` and `restore` need no `path`, also with `require_absolute_paths`.
+- A folder `delete`, `move` or `copy` backs up each regular file inside (links are skipped) in one group: `checkpoint_group` and `checkpoint_files` (the count). Past 500 files, or for `delete` and `move` a file over `checkpoint_max_file_bytes` or a total over half of `checkpoint_max_bytes`, nothing is saved. Empty folders aren't recorded: a group restore brings back the files and leaves a moved or copied folder's emptied tree.
+- A backup that can't be taken never blocks the change: the result has `checkpoint_skipped` (`too_large`, `too_many_files`, `too_large_group`, `error`, or `in_use`: another LocalForge process holds `checkpoint_dir` until it exits, so give each its own) and a `note`.
+- Backups live in `checkpoint_dir`, outside the repos; identical content is stored once (sha256). They are dropped after `checkpoint_days`, or oldest first past `checkpoint_max_bytes`, a whole call at a time. Only LocalForge's own changes are covered: files that `execute`, `process` or `git` change are not. `checkpoints: false` turns it all off.
 
 ### `search`
 

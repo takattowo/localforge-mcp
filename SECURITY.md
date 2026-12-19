@@ -10,6 +10,8 @@ Existing symlinks and junctions are resolved before policy checks. A check-to-us
 
 Saved output: oversized `execute` output and tool results are written to `spill_dir` (default: a per-config folder under `%TEMP%\localforge-results`), even in `READ_ONLY` mode, and that folder is added to the read roots. Saved files can hold anything a tool returned, so do not point two configs with different policies at the same `spill_dir`. `denied_paths` still apply inside it.
 
+Checkpoints: before each `filesystem` edit, delete, move or copy, LocalForge copies the file as it was into `checkpoint_dir` (default `%LOCALAPPDATA%\LocalForge\checkpoints`, outside the repos and the roots) and keeps it for `checkpoint_days` (7) or until `checkpoint_max_bytes` is passed, even after the file was fixed or deleted. Secrets in edited files are kept there too, readable by anyone who can read that folder. `restore` and `undo` write only inside the write roots and outside `denied_paths` as they are at the time; `checkpoints` lists paths and hashes, never contents. Set `checkpoints: false` to keep no copies.
+
 Edit checks: `edit_checks` commands run after every edit of a matching file, with the agent-chosen path substituted for `{path}`. They need a mode that allows process execution and run like any `execute` call. Keep them as argv arrays; routing one through a shell lets a crafted file name inject commands.
 
 Project instructions: `workspace get` returns `AGENTS.md`/`CLAUDE.md` from the repository, and the tool description tells the agent to follow them. An untrusted repository can use these files to steer the agent. Set `project_instruction_files` to `[]` when working on untrusted code.
