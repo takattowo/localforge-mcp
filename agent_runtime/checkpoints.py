@@ -68,6 +68,17 @@ def _hash_file(path):
     return digest.hexdigest()
 
 
+def _replace(src, dst):
+    """os.replace, retried for about a second: on Windows a virus scanner can briefly hold
+    a file that was just written, and replacing it then fails with PermissionError."""
+    for delay in (0.05, 0.1, 0.2, 0.3, 0.4):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            time.sleep(delay)
+    return os.replace(src, dst)
+
+
 def _clear_read_only(path):
     """Like capabilities._remove_read_only: on Windows clear a read-only attribute so the
     file can be replaced or deleted; never on links or hard-linked files. True if cleared."""
@@ -446,7 +457,7 @@ class CheckpointStore:
                 for e in entries:
                     record = {k: v for k, v in e.items() if not k.startswith("_")}
                     out.write(json.dumps({"entry": record}, separators=(",", ":")) + "\n")
-            os.replace(temp, self._index)
+            _replace(temp, self._index)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)

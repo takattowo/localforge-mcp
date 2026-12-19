@@ -292,6 +292,24 @@ def test_prune_drops_the_oldest_entries_past_the_size_limit(tmp_path, work):
     assert blob_files(store) == [sha(b"cccccc")]
 
 
+def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, monkeypatch):
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10)
+    for name in ("a", "b"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+    real, calls = os.replace, []
+
+    def flaky(src, dst):
+        calls.append(dst)
+        if len(calls) == 1:  # what a virus scanner holding the just-written index looks like
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    assert store.prune()["entries_removed"] == 1
+    assert len(calls) == 2
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)
