@@ -1492,6 +1492,46 @@ def test_a_clock_that_keeps_stepping_back_prunes_at_most_once_a_minute(tmp_path,
     store.close()
 
 
+def test_a_clock_that_jumps_forward_every_save_prunes_at_most_once_a_minute(tmp_path, work, monkeypatch):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
+    for name in ("a", "b", "c"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    assert store.prune()["entries_removed"] == 0  # busy groups leave it over the limit: a retry is due
+    real, runs = store.prune, []
+    monkeypatch.setattr(store, "prune", lambda: runs.append(1) or real())
+    for i in range(10):
+        clock.now += 120  # each save finds the retry deadline passed; a, b, c stay busy
+        clock.mono += 1
+        (work / f"s{i}").write_bytes(b"s")
+        store.save(work / f"s{i}", group=store.begin(), action="write")
+    assert len(runs) == 1
+    clock.advance(61)
+    store.save(work / "s0", group=store.begin(), action="write")
+    assert len(runs) == 2
+    store.close()
+
+
+def test_the_age_limit_leaves_a_group_a_call_is_still_building(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
+    for name in ("a", "b"):
+        (work / name).write_bytes(name.encode() * 6)
+    a = store.save(work / "a", group=store.begin(), action="write")
+    clock.advance(1)
+    store.save(work / "b", group=store.begin(), action="write")
+    clock.advance(2)  # a was saved to 3 s ago, by the clock that does not step
+    clock.now += 8 * DAY  # the wall clock jumps past checkpoint_days
+    assert store.prune()["entries_removed"] == 0
+    assert a["id"] in [e["id"] for e in store.list()]
+    clock.mono += 60
+    assert store.prune()["entries_removed"] == 1  # a minute with no save to it: now it goes
+    assert a["id"] not in [e["id"] for e in store.list()]
+    store.close()
+
+
 def test_the_store_reads_the_monotonic_source_it_is_given_and_patches_no_global(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)

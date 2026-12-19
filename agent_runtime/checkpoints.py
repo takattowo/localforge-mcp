@@ -389,11 +389,11 @@ class CheckpointStore:
                 mode = stat.S_IMODE(info.st_mode)
             with self._lock:
                 self._saves += 1
-                # A retry over a minute away can only follow a clock step back: run it now, but at most
-                # once a monotonic minute, as a clock that keeps flapping would make every save prune.
+                # A retry due now, or over a minute away after a clock step back, runs at most once a
+                # monotonic minute: a clock that keeps stepping would make every save prune.
                 wait = None if self._prune_at is None else self._prune_at - self.clock()
-                if self._saves >= PRUNE_EVERY or (wait is not None and (wait <= 0 or (
-                        wait > 60 and self._monotonic() - self._last_auto_prune >= 60))):
+                if self._saves >= PRUNE_EVERY or (wait is not None and (wait <= 0 or wait > 60) and (
+                        self._monotonic() - self._last_auto_prune >= 60)):
                     # Before this save's blob is placed, so it is never taken for an orphan.
                     self._saves = 0
                     self._auto_prune()
@@ -798,8 +798,12 @@ class CheckpointStore:
                 members.setdefault(e["group"], []).append(e)
                 last[e["group"]] = i
             order = sorted(members, key=last.get)  # oldest first, by each group's newest entry
+
+            def busy(g):  # the group saved to last, or saved to in the last monotonic minute: a call may still be saving
+                return g == order[-1] or self._monotonic() - members[g][-1].get("_mono", float("-inf")) < 60
+
             cutoff = self.clock() - self.max_age_seconds
-            kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff] + order[-1:]
+            kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff or busy(g)] + order[-1:]
             kept = [g for g in kept if not self._over_limits(members[g])]
             refs, sizes = {}, {}
             for g in kept:
@@ -813,8 +817,7 @@ class CheckpointStore:
             for g in kept:
                 if total <= self.max_bytes and count <= MAX_ENTRIES:
                     break
-                # Its last entry, by the monotonic clock: a wall-clock stamp says nothing after a clock step.
-                if g == order[-1] or self._monotonic() - members[g][-1].get("_mono", float("-inf")) < 60:
+                if busy(g):
                     held = True
                     continue
                 for e in members[g]:
