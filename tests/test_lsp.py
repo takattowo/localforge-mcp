@@ -1187,24 +1187,26 @@ def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tm
     item = {"name": "foo", "kind": 12, "uri": lsp.path_to_uri(a), "range": span(0, 0), "selectionRange": rng(0, 0)}
     modified = {"$error": {"code": -32801, "message": "content modified"}}
     spec = fake_spec(tmp_path, responses={"textDocument/prepareCallHierarchy": [item]},
-                     sequences={"callHierarchy/incomingCalls": [modified, []]},
-                     delays={"textDocument/prepareCallHierarchy": 0.6, "callHierarchy/incomingCalls": 0.6})
-    spec.query_timeout = 1.8  # 0.6 + 0.6 + 0.1 + 0.6 would pass it
-    m = manager({"python": spec})
+                     sequences={"callHierarchy/incomingCalls": [modified, []]})
+    spec.query_timeout = 1.8  # each request below "takes" 0.6 s of the fake clock: 0.6 + 0.6 + 0.6 passes it
+    clock = Clock()  # a fake clock moved by hand: a stalled box can't change how many requests go out
+    m = manager({"python": spec}, clock=clock)
     ok(m, a)
     client, budgets = server_of(m).client, []
     real_request = client.request
 
     def request(method, params, timeout):
-        budgets.append((m.clock(), timeout))
-        return real_request(method, params, timeout)
+        budgets.append((clock(), timeout))
+        try:
+            return real_request(method, params, timeout)
+        finally:
+            clock.now += 0.6
     monkeypatch.setattr(client, "request", request)
-    started = time.monotonic()
     r = m.calls(a, 1, symbol="foo")
-    assert r["status"] == "timeout" and time.monotonic() - started < 5 * 1.8  # outer guard only
+    assert r["status"] == "ok"
     first = budgets[0][0]
-    assert len(budgets) == 3 and all(at + timeout <= first + 1.8 + 0.2 for at, timeout in budgets), budgets
-    wait_until(lambda: len(logged(tmp_path, "callHierarchy/incomingCalls")) == 2)  # retried within it
+    assert len(budgets) == 3 and all(at + timeout <= first + 1.8 + 1e-9 for at, timeout in budgets), budgets
+    assert len(logged(tmp_path, "callHierarchy/incomingCalls")) == 2  # retried within it
 
 
 def test_no_content_modified_retry_when_the_pause_would_pass_the_deadline(manager, tmp_path):
