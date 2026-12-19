@@ -352,6 +352,14 @@ def _path_order(path):
     return Path(path).parts
 
 
+def _mtime(path):
+    """Modification time for newest-first lists; a file gone since the walk sorts last."""
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0
+
+
 def _spread_page(matches, maximum, total, exact=True):
     """A search page of at most maximum of matches (grouped by file, in
     order). With more, they are taken round-robin by file, so every file
@@ -2176,7 +2184,7 @@ class Capabilities:
     def search(self, query=None, path=".", glob=None, exclude=None, case_sensitive=False,
                max_results=200, files_only=False, fixed_string=True, context_lines=0,
                include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False, multiline=False,
-               offset=None):
+               offset=None, sort="path"):
         if int(max_file_size_bytes) <= 0:
             raise RuntimeFault("invalid_arguments", "max_file_size_bytes must be positive")
         if count and files_only:
@@ -2184,10 +2192,15 @@ class Capabilities:
                                                     "their match counts, files_only lists files only.")
         if offset is not None and int(offset) < 0:
             raise RuntimeFault("invalid_arguments", "offset must be 0 or more")
+        if sort not in ("path", "mtime"):
+            raise RuntimeFault("invalid_arguments", "sort must be path or mtime")
+        newest = sort == "mtime"
+        if newest and not files_only:
+            raise RuntimeFault("invalid_arguments", "sort mtime lists files newest first, so it needs files_only.")
         count = bool(count)
         start = int(offset or 0)
         # Engine options beyond the shared positional ones.
-        opts = {"count": count, "multiline": bool(multiline), "ordered": offset is not None}
+        opts = {"count": count, "multiline": bool(multiline), "ordered": offset is not None and not newest}
         context = 0 if count else max(0, min(int(context_lines or 0), 5))
         # files_only with a query lists the files whose content matches, like rg -l: one match per
         # file, so max_results counts files. An empty query counts as none.
@@ -2203,8 +2216,9 @@ class Capabilities:
         base = self._call_cwd(cwd)
         root, note = self._resolve_existing(path, "read", retry=True, cwd=base)
         maximum = max(1, min(int(max_results), MAX_SEARCH_RESULTS))
-        # Paging: the engine finds the skipped ones too, in path order, then they are cut off.
-        want = maximum if offset is None or count else start + maximum
+        # Paging: the engine finds the skipped ones too, in path order, then they are cut off;
+        # newest first needs every file before it can sort.
+        want = sys.maxsize if newest else maximum if offset is None or count else start + maximum
         rg = find_rg()
         if root.is_file():
             if rg:
@@ -2228,6 +2242,9 @@ class Capabilities:
             out.pop("results", None)
             out.update(counts=counts[start:start + maximum], total=sum(c["count"] for c in counts), files=len(counts),
                        truncated=len(counts) > start + maximum)
+        elif newest:
+            found = sorted(out["results"], key=lambda e: _mtime(e["path"]), reverse=True)
+            out.update(results=found[start:start + maximum], truncated=len(found) > start + maximum)
         elif offset is not None:
             out["results"] = out["results"][start:]
         if offset is not None and out.get("truncated"):

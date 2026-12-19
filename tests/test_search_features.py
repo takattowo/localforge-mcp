@@ -1,3 +1,5 @@
+import os
+import time
 import pytest
 from pathlib import Path
 from agent_runtime.errors import RuntimeFault
@@ -105,3 +107,24 @@ def test_offset_must_not_be_negative(tmp_path):
     with pytest.raises(RuntimeFault) as negative:
         server.call("search", {"query": "hit", "offset": -1})
     assert negative.value.code == "invalid_arguments"
+
+
+@ENGINES
+def test_sort_mtime_lists_newest_files_first(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    for name, age in (("a.txt", 300), ("b.txt", 100), ("c.txt", 200)):
+        (tmp_path / name).write_text("hit\n" if name != "c.txt" else "miss\n")
+        os.utime(tmp_path / name, (time.time() - age, time.time() - age))
+
+    def names(**args):
+        return [Path(e["path"]).as_posix() for e in server.call("search", {"files_only": True, "sort": "mtime", **args})["results"]]
+
+    assert names() == ["b.txt", "c.txt", "a.txt"]
+    assert names(max_results=2) == ["b.txt", "c.txt"]
+    page = server.call("search", {"files_only": True, "sort": "mtime", "offset": 1, "max_results": 1})
+    assert [Path(e["path"]).as_posix() for e in page["results"]] == ["c.txt"] and page["next_offset"] == 2
+    assert names(query="hit") == ["b.txt", "a.txt"]
+    with pytest.raises(RuntimeFault) as content:
+        server.call("search", {"query": "hit", "sort": "mtime"})
+    assert content.value.code == "invalid_arguments" and "files_only" in content.value.message
