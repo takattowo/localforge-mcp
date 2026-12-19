@@ -72,6 +72,7 @@ def test_resolve_command_cmd_shim_path_with_cmd_syntax(tmp_path):
         shim.parent.mkdir()
         shim.write_text("@echo off\n")
         argv, reason = lsp.resolve_command(spec, {"x": str(shim)})
+        allowed = allowed and " " not in str(shim)  # a space in tmp_path makes ( ) matter too
         assert (argv is not None) == allowed, folder
         assert allowed or "cmd.exe" in reason
 
@@ -567,12 +568,17 @@ def test_kill_tree_reaches_an_orphaned_grandchild(tmp_path):
     # The base interpreter: a venv's python.exe is a launcher that starts the real one before the job is set,
     # which is a race default_spawn shares with LocalForge's other job users.
     python = getattr(sys, "_base_executable", None) or sys.executable
-    script = ("import subprocess, sys, time; time.sleep(0.2); "
+    # The child waits for "go" on stdin, sent once default_spawn has returned with the job set.
+    script = ("import subprocess, sys, time; sys.stdin.readline(); "
               "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); print(p.pid, flush=True)")
     proc, kill_tree = lsp.default_spawn([python, "-c", script], str(tmp_path), None)
-    grandchild = int(proc.stdout.readline())
-    assert proc.wait(10) == 0 and process_alive(grandchild)  # its parent is gone
-    kill_tree()
+    try:
+        proc.stdin.write(b"go\n")
+        proc.stdin.flush()
+        grandchild = int(proc.stdout.readline())
+        assert proc.wait(10) == 0 and process_alive(grandchild)  # its parent is gone
+    finally:
+        kill_tree()
     wait_until(lambda: not process_alive(grandchild))
 
 
@@ -730,7 +736,7 @@ def manager(tmp_path):
 
 
 def ok(m, path):
-    wait_until(lambda: m.ensure(path)["status"] == "ok")
+    wait_until(lambda: m.ensure(path)["status"] == "ok", 15)  # a loaded laptop can take over 5 s
 
 
 def test_root_by_markers_globs_and_workspace_root(manager, tmp_path):
@@ -953,6 +959,32 @@ def test_a_use_while_loading_keeps_the_server_from_idling(manager, tmp_path):
     clock.now = 100
     m.reap()
     assert m.status()[0]["state"] == "loading"
+
+
+def test_a_caller_waiting_on_a_loading_server_keeps_it_from_idling(manager, tmp_path):
+    clock = Clock()
+    spec = fake_spec(tmp_path, after_initialized=[progress("t", {"kind": "begin", "title": "Indexing"})])
+    spec.idle_timeout, spec.ready_timeout = 60, 200
+    m = manager({"python": spec}, clock=clock)
+    f = touch(tmp_path / "a.py")
+    wait_until(lambda: m.ensure(f)["state"] == "loading")
+
+    def later():
+        time.sleep(0.3)
+        clock.now = 100  # past idle_timeout since the call began; the waiter's ticks are uses
+        time.sleep(0.3)
+        m.reap()
+        clock.now = 300  # past ready_timeout: ready
+    threading.Thread(target=later, daemon=True).start()
+    assert m.ensure(f, wait=250)["status"] == "ok"
+
+
+def test_close_all_is_bounded_by_its_timeout(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path, ignore_exit=True, delays={"shutdown": 30})})
+    ok(m, touch(tmp_path / "a.py"))
+    started = time.monotonic()
+    m.close_all(timeout=1)
+    assert time.monotonic() - started < 2.5
 
 
 # --- document sync ---
