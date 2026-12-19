@@ -315,6 +315,16 @@ def test_map_lists_each_file_once_past_a_junction_loop_inside_the_root(tmp_path)
     result = _map(make(tmp_path), repo)
     assert sorted(f["path"] for f in result["files"]) == ["app.py", "core/engine.py"]
     assert result["files_total"] == 2
+
+
+@needs_git
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_git_listing_past_a_junction_loop_leaves_out_the_linked_paths(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])
+    _junction(repo / "loop", repo)
+    result = _map(make(tmp_path), repo)
+    assert sorted(f["path"] for f in result["files"]) == ["app.py", "core/engine.py"]
     assert any(note.startswith("left out ") and note.endswith(" files reached through links")
                for note in result["notes"])
 

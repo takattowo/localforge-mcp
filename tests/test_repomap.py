@@ -937,3 +937,22 @@ def test_fifteen_hundred_files_map_within_the_time_budget(tmp_path):
     res = build_map(tmp_path, time_budget_seconds=60)
     assert res["files_scanned"] == n and not any("time budget" in x for x in res["notes"])
     assert res["files"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_walk_files_does_not_follow_a_junction_loop(tmp_path):
+    from agent_runtime.repomap import walk_files
+    for i in range(10):
+        folder = tmp_path / f"d{i}"
+        folder.mkdir()
+        for j in range(10):
+            (folder / f"m{j}.py").write_text("x = 1\n", encoding="utf-8")
+    try:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "loop"), str(tmp_path)],
+                       check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("cannot make a directory junction here")
+    start = time.monotonic()
+    names = walk_files(str(tmp_path))
+    assert time.monotonic() - start < 1
+    assert len(names) == 100 and not any(name.startswith("loop") for name in names)

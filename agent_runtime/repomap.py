@@ -372,11 +372,22 @@ def _git_files(root):
     return sorted({n for n in p.stdout.decode("utf-8", "replace").split("\0") if n})
 
 
+def _is_link(path):
+    """A symlink or a Windows junction (os.walk skips only symlinks, so a junction loop never ends)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode) or (
+        getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
+
+
 def walk_files(root):
-    """Every file under root, relative (os.sep), pruning SKIP_DIRS."""
+    """Every file under root, relative (os.sep), pruning SKIP_DIRS and links to folders."""
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames
+                             if d.lower() not in SKIP_DIRS and not _is_link(os.path.join(dirpath, d)))
         base = os.path.relpath(dirpath, root)
         for name in sorted(filenames):
             out.append(name if base == "." else base + os.sep + name)
