@@ -135,7 +135,7 @@ def _member(zf, name):
             data = f.read(MAX_MEMBER_BYTES + 1)
     except KeyError:
         raise DocumentError("corrupt", f"The file has no {name}") from None
-    except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError, zlib.error) as e:
+    except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error) as e:  # OSError stays one
         raise DocumentError("corrupt", f"Cannot read {name}: {e}") from None
     except RuntimeError:  # zipfile's "password required"
         raise DocumentError("unsupported", f"{name} is an encrypted part, which this reader can't open") from None
@@ -662,6 +662,8 @@ def _pdf(path, stack):
         raise
     except errors.DependencyError:  # AES-256 fails in decrypt
         raise DocumentError("missing_extra", _AES_MESSAGE) from None
+    except OSError:
+        raise
     except Exception as e:
         raise DocumentError("corrupt", f"Cannot read the PDF: {e}") from None
 
@@ -671,6 +673,8 @@ def _pdf(path, stack):
             text = (reader.pages[n - 1].extract_text() or "").strip()
         except errors.DependencyError:  # AES-128 decrypts without it, then fails here
             raise DocumentError("missing_extra", _AES_MESSAGE) from None
+        except OSError:
+            raise
         except Exception as e:
             return marker, "", f"page {n} could not be read: {e}"
         return marker, text, None if text else f"page {n} has no text layer (scanned image?)"

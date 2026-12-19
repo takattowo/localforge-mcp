@@ -179,6 +179,16 @@ def test_io_errors_are_not_called_corrupt(tmp_path, monkeypatch):
         detect(path)
 
 
+def test_member_os_errors_stay_os_errors(tmp_path, monkeypatch):
+    path = make_docx(tmp_path, wp("x"))
+
+    def locked(*a, **k):
+        raise PermissionError("locked")
+    monkeypatch.setattr(zipfile.ZipFile, "open", locked)
+    with pytest.raises(PermissionError):
+        extract(path)
+
+
 def test_unexpected_errors_become_corrupt(tmp_path, monkeypatch):
     def broken(*a):
         raise KeyError("x")
@@ -915,6 +925,19 @@ def test_pdf_unreadable_page_becomes_a_note(tmp_path, pypdf_mod, monkeypatch):
     monkeypatch.setattr(pypdf_mod.PageObject, "extract_text", boom)
     r = extract(pdf_of(tmp_path, 2))
     assert r["notes"] == ["page 1 could not be read: bad stream", "page 2 could not be read: bad stream"]
+
+
+def test_pdf_os_errors_stay_os_errors(tmp_path, pypdf_mod, monkeypatch):
+    pdf = pdf_of(tmp_path, 1)
+
+    def locked(*a, **k):
+        raise PermissionError("locked")
+    monkeypatch.setattr(pypdf_mod.PageObject, "extract_text", locked)
+    with pytest.raises(PermissionError):
+        extract(pdf)
+    monkeypatch.setattr(pypdf_mod, "PdfReader", locked)
+    with pytest.raises(PermissionError):
+        extract(pdf)
 
 
 def test_pdf_without_pypdf_is_missing_extra(tmp_path, monkeypatch):
