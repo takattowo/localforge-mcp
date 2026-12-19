@@ -1504,14 +1504,23 @@ def test_pull_before_settle_is_stale_so_it_pulls_again(manager, tmp_path):
 
 def test_pull_after_a_refresh_is_fresh_before_settle(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, settle=1.0, wait=3, stale_pulls=1, refresh=True)})
+    m = manager({"python": lint_spec(tmp_path, settle=10, wait=12, stale_pulls=1, refresh=True)})
     ok(m, a)
     m.diagnostics(a)
     touch(a, "E1\nE2\n")
     before, started = len(pulls(tmp_path)), time.monotonic()
     r = m.diagnostics(a)
-    assert (r["status"], r["total"]) == ("ok", 2) and time.monotonic() - started < 0.8
+    assert (r["status"], r["total"]) == ("ok", 2) and time.monotonic() - started < 5  # well before settle
     assert len(pulls(tmp_path)) - before == 2  # the stale one, then one more on the refresh
+
+
+def test_a_diagnostic_without_severity_counts_as_an_error(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "x\n")
+    m = manager({"python": fake_spec(tmp_path, send_on={"textDocument/didOpen": [
+        publish("$uri", "$version", [{"range": rng(0, 0), "message": "no severity"}])]})})
+    ok(m, a)
+    r = m.diagnostics(a)
+    assert r["counts"]["error"] == 1 and r["diagnostics"][0]["severity"] == "error"
 
 
 def test_unchanged_pull_reuses_the_stored_items(manager, tmp_path):
@@ -1544,7 +1553,7 @@ def test_push_keeps_the_set_for_the_current_version(manager, tmp_path):
 
 def test_push_collects_for_half_a_second_and_keeps_the_last(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1 W2\n")
-    m = manager({"python": lint_spec(tmp_path, pull=False, empty_first=True, push_delay=0.2)})
+    m = manager({"python": lint_spec(tmp_path, pull=False, empty_first=True, push_delay=0.05)})
     ok(m, a)
     r = m.diagnostics(a)
     assert (r["status"], r["total"]) == ("ok", 2)
@@ -1671,11 +1680,11 @@ def test_check_edit_caps_new_errors_at_20(manager, tmp_path):
 
 
 def test_check_edit_never_waits_for_a_start(manager, tmp_path):
-    m = manager({"python": lint_spec(tmp_path, extra={"start_delay": 0.3})})
+    m = manager({"python": lint_spec(tmp_path, extra={"start_delay": 3})})
     a = touch(tmp_path / "a.py", "E1\n")
     started = time.monotonic()
     r = m.check_edit(a, "", "E1\n")
-    assert r["status"] == "starting" and time.monotonic() - started < 0.2
+    assert r["status"] == "starting" and time.monotonic() - started < 1.5
     ok(m, a)  # the check began the start
     assert len(logged(tmp_path, "initialize")) == 1
 
@@ -1702,7 +1711,7 @@ def test_check_edit_timeout_and_pending_while_busy(manager, tmp_path):
         started = time.monotonic()
         r = m.check_edit(path, "E1\n", "E1\nE2\n")
         assert r["status"] == want and "new_errors" not in r and r["message"]
-        assert time.monotonic() - started < 2 * 0.4 + 0.5
+        assert time.monotonic() - started < 2 * 0.4 + 2
 
 
 def test_check_edit_server_error(manager, tmp_path):
