@@ -183,12 +183,22 @@ def test_render_shape_has_path_header_bars_and_gaps(tmp_path):
 def test_built_in_excludes_and_non_source_files_are_skipped(tmp_path):
     skipped = [".git/hooks/h.py", "node_modules/pkg/index.js", ".venv/lib/x.py", "venv/g.py",
                "__pycache__/m.py", "dist/a.js", "build/out.js", "target/x.rs", "bin/Debug/x.cs",
-               "obj/x.cs", ".next/b.js", ".idea/f.py", ".vs/d.cs", "packages/e.cs", ".godot/c.gd"]
+               "obj/x.cs", ".next/b.js", ".idea/f.py", ".vs/d.cs", ".godot/c.gd", ".tox/t.py",
+               "sub/Bin/Release/y.cs", "sub/Obj/y.cs", "sub/Build/y.js", "sub/Node_Modules/p/y.js"]
     files = {p: "def f(): pass\n" for p in skipped}
-    files.update({"src/ok.py": "def ok(): pass\n", "docs/readme.md": "# hi\n", "data.json": "{}\n"})
+    files.update({"src/ok.py": "def ok(): pass\n", "packages/ui/x.ts": "export function x() {}\n",
+                  "docs/readme.md": "# hi\n", "data.json": "{}\n"})
     write(tmp_path, files)
     res = build_map(tmp_path)
-    assert paths(res) == ["src/ok.py"] and res["files_total"] == 1
+    assert sorted(paths(res)) == ["packages/ui/x.ts", "src/ok.py"] and res["files_total"] == 2
+
+
+def test_always_skipped_folders_apply_to_a_files_list(tmp_path):
+    write(tmp_path, {"src/ok.py": "def ok(): pass\n", "VENV/lib/x.py": "def x(): pass\n",
+                     "pkg/node_modules/y.js": "export function y() {}\n", "dist/z.py": "def z(): pass\n"})
+    res = build_map(tmp_path, files=["src/ok.py", "VENV/lib/x.py", "pkg/node_modules/y.js", "dist/z.py"])
+    # dist/ is only skipped by the walk: a caller that lists it wants it
+    assert sorted(paths(res)) == ["dist/z.py", "src/ok.py"]
 
 
 def test_files_argument_replaces_discovery(tmp_path):
@@ -205,6 +215,30 @@ def test_git_repo_uses_ls_files(tmp_path):
     subprocess.run(["git", "add", "--", "tracked.py"], cwd=tmp_path, check=True)
     res = build_map(tmp_path)
     assert sorted(paths(res)) == ["tracked.py", "untracked.py"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_git_repo_without_gitignore_leaves_out_a_venv(tmp_path):
+    write(tmp_path, {"app.py": "def app(): pass\n", "venv/lib/site.py": "def site(): pass\n",
+                     ".venv/lib/x.py": "def x(): pass\n"})
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    res = build_map(tmp_path)
+    assert paths(res) == ["app.py"] and res["files_total"] == 1
+
+
+def test_vendored_and_minified_files_are_left_out_and_counted(tmp_path):
+    long_line = "var a=" + "1+" * 3000 + "1;"
+    write(tmp_path, {
+        "src/app.js": "export function app() {}\n",
+        "src/lib.min.js": "function m(){}\n", "src/main.bundle.js": "function b(){}\n",
+        "src/1.chunk.js": "function c(){}\n", "vendor/v.py": "def v(): pass\n",
+        "src/third_party/t.go": "func T() {}\n", "web/bower_components/b.js": "function bc(){}\n",
+        "Site/wwwroot/lib/jq.js": "function jq(){}\n", "src/packed.js": (long_line + "\n") * 3,
+    })
+    res = build_map(tmp_path)
+    assert paths(res) == ["src/app.js"]
+    assert "8 vendored or minified files left out" in res["notes"]
+    assert res["files_scanned"] == res["files_total"]
 
 
 TWO = {"src/a.py": "def alpha(): pass\n", "src/b.py": "def beta(): pass\n", "lib/c.py": "def gamma(): pass\n"}

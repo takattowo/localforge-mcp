@@ -22,9 +22,17 @@ from functools import lru_cache, partial
 SOURCE_EXTS = frozenset((
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", ".rs", ".java", ".kt",
     ".ps1", ".psm1", ".gd", ".c", ".h", ".cpp", ".hpp", ".rb", ".php", ".swift"))
-SKIP_DIRS = frozenset((
-    ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", "bin",
-    "obj", ".next", ".idea", ".vs", "packages", ".godot"))
+# Never mapped, whatever lists them (compared lowercased).
+ALWAYS_SKIP = frozenset((
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"))
+# Also pruned by the walk (lowercased); a git list or a caller's list may still name them.
+SKIP_DIRS = ALWAYS_SKIP | frozenset((
+    "dist", "build", "target", "bin", "obj", ".next", ".idea", ".vs", ".godot"))
+VENDOR_DIRS = frozenset(("vendor", "third_party", "bower_components"))
+_MINIFIED_NAME = re.compile(r"\.(?:min|bundle|chunk)\.js$", re.I)
+MINIFIED_BYTES = 10_000   # a file over this size whose average line is longer than
+MINIFIED_LINE = 500       # this many characters is minified or generated
+_MINIFIED = ((), Counter(), None)  # cache entry for such a file: read once, never mapped
 MAX_DEFINERS = 5      # a name defined in more files than this is too generic to link on
 MAX_SIG = 120         # longest signature line shown
 NESTING_LIMIT = 8     # a member may sit at most this far (in columns) inside its container
@@ -327,7 +335,7 @@ def _git_files(root):
 def _walk_files(root):
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
         base = os.path.relpath(dirpath, root)
         for name in sorted(filenames):
             out.append(name if base == "." else base + os.sep + name)
@@ -360,8 +368,13 @@ def _as_list(value):
     return [value] if isinstance(value, (str, os.PathLike)) else list(value)
 
 
+def _vendored(low, folders):
+    return bool(_MINIFIED_NAME.search(low)) or any(f in VENDOR_DIRS for f in folders) or \
+        "/wwwroot/lib/" in "/" + low
+
+
 def _list_files(root, files, notes):
-    """Relative `/` paths of the source files to map, sorted."""
+    """Relative `/` paths of the source files to map, sorted, and how many were vendored."""
     if files is not None:
         names, outside = [], 0
         for f in _as_list(files):
@@ -379,13 +392,21 @@ def _list_files(root, files, notes):
         names = _git_files(root)
         if names is None:
             names = _walk_files(root)
-    seen, out = set(), []
+    seen, out, vendored = set(), [], 0
     for name in names:
         rel = name.replace("\\", "/")
-        if _ext(rel) in SOURCE_EXTS and rel not in seen:
-            seen.add(rel)
-            out.append(rel)
-    return sorted(out)
+        if _ext(rel) not in SOURCE_EXTS or rel in seen:
+            continue
+        seen.add(rel)
+        low = rel.lower()
+        folders = low.split("/")[:-1]
+        if any(f in ALWAYS_SKIP for f in folders):
+            continue
+        if _vendored(low, folders):
+            vendored += 1
+            continue
+        out.append(rel)
+    return sorted(out), vendored
 
 
 # --- ranking -------------------------------------------------------------
@@ -482,7 +503,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     t0 = clock()
     root = os.path.abspath(os.fspath(root))
     notes = []
-    found = _list_files(root, files, notes)
+    found, vendored = _list_files(root, files, notes)
     files_total = len(found)
     truncated = False
 
@@ -499,7 +520,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
         notes.append(f"file cap: mapped {max_files} of {files_total} files")
 
     rows, defs_of, refs_of = [], [], []
-    parsed_now, too_big, errors, time_cut, special = 0, [], [], False, 0
+    parsed_now, too_big, errors, time_cut, special, minified = 0, [], [], False, 0, 0
     fetch = partial(_fetch, root, cache, max_file_bytes)
     # Reads wait on the disk (and virus scanners), so a few threads read ahead while this thread parses.
     with ThreadPoolExecutor(READ_THREADS) as pool:
@@ -519,11 +540,17 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
                 if status == "skip":
                     continue
                 if hit is None:
-                    hit = _parse(_ext(rel), data.decode("utf-8-sig", "replace"))
+                    if len(data) > MINIFIED_BYTES and len(data) > MINIFIED_LINE * (data.count(b"\n") + 1):
+                        hit = _MINIFIED
+                    else:
+                        hit = _parse(_ext(rel), data.decode("utf-8-sig", "replace"))
                     parsed_now += 1
                     # shortcut: stale versions of a changed file stay in the cache; the caller can clear it when it grows.
                     if cache is not None:
                         cache[key] = hit
+                if hit is _MINIFIED:
+                    minified += 1
+                    continue
                 if hit[2]:
                     errors.append(f"{rel}: {hit[2]}")
                 rows.append(rel)
@@ -537,6 +564,8 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
         notes.append(f"skipped {len(too_big)} files over the size limit ({max_file_bytes} bytes): " + ", ".join(too_big[:3]))
     if special:
         notes.append(f"skipped {special} links or special files")
+    if vendored + minified:
+        notes.append(f"{vendored + minified} vendored or minified files left out")
     if errors:
         notes.append(f"skipped {len(errors)} unparsable files: " + "; ".join(errors[:5]) + (f"; +{len(errors) - 5} more" if len(errors) > 5 else ""))
 
@@ -610,7 +639,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     return {
         "text": text,
         "files": [{"path": rows[i], "score": round(score[i], 6)} for i in shown],
-        "files_scanned": n,
+        "files_scanned": n + minified,
         "files_total": files_total,
         "files_parsed": parsed_now,
         "symbols_total": symbols_total,
