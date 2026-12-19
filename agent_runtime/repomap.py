@@ -49,16 +49,22 @@ FOCUS_WEIGHT = 10     # a focused file weighs this many times the whole repo in 
 # --- Python (ast) --------------------------------------------------------
 
 def _py_stmts(body):
-    """Statements of a body, looking inside if/try so guarded definitions count."""
+    """Statements of a body, looking inside if/try/with so guarded definitions count."""
     for node in body:
         if isinstance(node, ast.If):
             yield from _py_stmts(node.body)
             yield from _py_stmts(node.orelse)
-        elif isinstance(node, ast.Try):
+        elif isinstance(node, (ast.Try, ast.TryStar)):
             for part in (node.body, node.orelse, node.finalbody, *(h.body for h in node.handlers)):
                 yield from _py_stmts(part)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            yield from _py_stmts(node.body)
         else:
             yield node
+
+
+def _clip(sig):
+    return sig[:MAX_SIG - 1] + "…" if len(sig) > MAX_SIG else sig
 
 
 def _py_signature(node, word):
@@ -79,13 +85,13 @@ def _py_signature(node, word):
     if a.kwarg:
         parts.append("**" + a.kwarg.arg)
     ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
-    return f"{word} {node.name}({', '.join(parts)}){ret}:"
+    return _clip(f"{word} {node.name}({', '.join(parts)}){ret}:")
 
 
 def _py_class_signature(node):
     bases = [ast.unparse(b) for b in node.bases] + [f"{k.arg}={ast.unparse(k.value)}" if k.arg else "**" + ast.unparse(k.value)
                                                     for k in node.keywords]
-    return f"class {node.name}({', '.join(bases)}):" if bases else f"class {node.name}:"
+    return _clip(f"class {node.name}({', '.join(bases)}):" if bases else f"class {node.name}:")
 
 
 def _parse_py(text):
@@ -332,9 +338,7 @@ def _parse_pattern(kind, text):
             continue
         if parent and indent - parent[0] > NESTING_LIMIT:
             continue
-        sig = line.strip() if r >= 0 else "type " + line.strip()
-        if len(sig) > MAX_SIG:
-            sig = sig[:MAX_SIG - 1] + "…"
+        sig = _clip(line.strip() if r >= 0 else "type " + line.strip())
         idx = len(defs)
         defs.append((name, sig, len(stack), parent[1] if parent else -1, lineno))
         if container:
@@ -575,6 +579,9 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     deadline = t0 + time_budget_seconds
     scan_deadline = t0 + 0.75 * time_budget_seconds  # leave a quarter for edges, ranking and render
     root = os.path.abspath(os.fspath(root))
+    if not os.path.isdir(root):
+        return {"text": "", "files": [], "files_scanned": 0, "files_total": 0, "files_parsed": 0, "symbols_total": 0,
+                "truncated": False, "notes": ["not a folder: " + root], "elapsed_ms": int((clock() - t0) * 1000)}
     notes = []
     found, vendored = _list_files(root, files, notes)
     files_total = len(found)
