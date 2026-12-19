@@ -393,6 +393,7 @@ def iter_files(root):
 
 
 def walk_files(root):
+    """Every file under root, relative (os.sep), pruning SKIP_DIRS and links to folders."""
     return list(iter_files(root))
 
 

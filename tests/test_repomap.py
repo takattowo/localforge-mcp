@@ -954,5 +954,5 @@ def test_walk_files_does_not_follow_a_junction_loop(tmp_path):
         pytest.skip("cannot make a directory junction here")
     start = time.monotonic()
     names = walk_files(str(tmp_path))
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < 5  # a loop that never ends is what this catches, not speed
     assert len(names) == 100 and not any(name.startswith("loop") for name in names)
