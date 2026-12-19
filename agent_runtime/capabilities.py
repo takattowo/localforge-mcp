@@ -2386,7 +2386,8 @@ class Capabilities:
         for path, items in spans.items():
             items.sort()
             for first, last, index in items:
-                if merged and merged[-1]["path"] == path and first - merged[-1]["end"] <= gap:
+                # first - end - 1 lines lie between them: adjacent ranges merge even with range_gap 0.
+                if merged and merged[-1]["path"] == path and first - merged[-1]["end"] - 1 <= gap:
                     merged[-1]["end"] = max(merged[-1]["end"], last)
                     merged[-1]["hits"] += 1
                     merged[-1]["searches"].add(index)
@@ -2486,7 +2487,7 @@ class Capabilities:
             return out
         if query is None:
             raise RuntimeFault("invalid_arguments", "Content search requires query")
-        command += ["--count", "-H"] if count else ["--json"]
+        command += ["--count", "-H"] if count and not multiline else ["--json"]
         if fixed_string:
             command.append("-F")
         if not case_sensitive:
@@ -2505,7 +2506,7 @@ class Capabilities:
         command += ["-e", query, str(root)]
         notes = []
         result = self._run_rg_regex(command, notes, cwd=str(root))
-        if count:
+        if count and not multiline:
             return self._rg_counts(result, notes, excludes)
         events = []
         for line in result.stdout.splitlines():
@@ -2514,14 +2515,17 @@ class Capabilities:
             except ValueError:
                 continue
         cut = _cap_events(events, per_file)
+        if count:
+            return self._rg_counts(result, notes, excludes, events)
         # Up to max_results per file and SEARCH_SPREAD_FACTOR times that in
         # all, so a cut page can be spread across files; ripgrep's output
         # is read whole, so the total is exact.
-        matches = self._rg_matches(events, maximum * SEARCH_SPREAD_FACTOR, context, per_file=maximum, multiline=multiline)
         if ordered:
             # ripgrep searches files in parallel: sort them, every match, then take the first ones.
             matches = sorted(self._rg_matches(events, len(events), context, multiline=multiline),
                              key=lambda m: _path_order(m["path"]))[:maximum]
+        else:
+            matches = self._rg_matches(events, maximum * SEARCH_SPREAD_FACTOR, context, per_file=maximum, multiline=multiline)
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "more_in_file": sorted(cut), "exit_code": result.returncode,
                "applied_excludes": excludes}
@@ -2533,10 +2537,16 @@ class Capabilities:
         return out
 
     @staticmethod
-    def _rg_counts(result, notes, excludes):
-        """A count search's result: {path: matching lines} from rg --count's path:N lines."""
+    def _rg_counts(result, notes, excludes, events=None):
+        """A count search's result: {path: matching lines} from rg --count's path:N lines, or from
+        the match events of a multiline search, where --count counts matches that share a line
+        apart but a page shows them as one."""
         counts = {}
-        for line in result.stdout.splitlines():
+        for event in events or []:
+            if event.get("type") == "match":
+                path = _rg_text(event["data"]["path"])
+                counts[path] = counts.get(path, 0) + 1
+        for line in result.stdout.splitlines() if events is None else []:
             # rpartition: a Windows path has a colon of its own.
             path, _, number = line.rpartition(":")
             if path and number.isdigit():
@@ -2591,7 +2601,7 @@ class Capabilities:
             return {"engine": "ripgrep", "results": [{"path": str(target)}], "exit_code": 0, "truncated": False, "applied_excludes": applied}
         if query is None:
             raise RuntimeFault("invalid_arguments", "Content search requires query")
-        command = [rg, "--count", "-H"] if count else [rg, "--json"]
+        command = [rg, "--count", "-H"] if count and not multiline else [rg, "--json"]
         if fixed_string:
             command.append("-F")
         if not case_sensitive:
@@ -2610,7 +2620,7 @@ class Capabilities:
         command += ["-e", query, str(target)]
         notes = []
         result = self._run_rg_regex(command, notes)
-        if count:
+        if count and not multiline:
             return self._rg_counts(result, notes, applied)
         events = []
         for line in result.stdout.splitlines():
@@ -2619,6 +2629,8 @@ class Capabilities:
             except ValueError:
                 continue
         cut = _cap_events(events, per_file)
+        if count:
+            return self._rg_counts(result, notes, applied, events)
         matches = self._rg_matches(events, maximum, context, multiline=multiline)
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "more_in_file": sorted(cut), "exit_code": result.returncode,

@@ -68,6 +68,11 @@ def test_multiline_matches_span_lines(tmp_path, request, engine):
     long = server.call("search", {"query": "start.*end", "fixed_string": False, "multiline": True})
     assert len(long["results"][0]["matches"][0]["text"]) < 2100
     assert "\r" not in long["results"][0]["matches"][0]["text"]
+    # Two matches sharing a line are one match, in count mode as in pages.
+    (tmp_path / "a.txt").write_bytes(b"start\nfoo\nend start\nend\n")
+    args = {"query": "start.*?end", "fixed_string": False, "multiline": True}
+    assert server.call("search", args)["match_count"] == 1
+    assert server.call("search", {**args, "count": True})["total"] == 1
 
 
 def flat(out):
@@ -173,6 +178,10 @@ def test_multi_search_ranges_merge_and_rank_matches(tmp_path, request, engine, m
     wide = server.call("multi_search", {"searches": searches, "ranges": True, "range_gap": 15, "max_ranges": 1})
     assert wide["ranges"] == [{"path": "a.txt", "start": 7, "end": 33, "hits": 3, "searches": ["A", 1]}]
     assert wide["total_ranges"] == 2
+    # Ranges with no line between them are one, even with range_gap 0.
+    (tmp_path / "c.txt").write_text("x\n" * 9 + "gamma\n" + "x\n" * 6 + "gamma\n" + "x\n" * 5)
+    touching = server.call("multi_search", {"searches": [{"query": "gamma", "glob": ["c.txt"]}], "ranges": True, "range_gap": 0})
+    assert [(r["start"], r["end"]) for r in touching["ranges"]] == [(7, 20)]
     text = server.call("multi_search", {"searches": searches, "ranges": True, "range_text": True, "range_pad": 1})
     assert text["ranges"][0]["text"] == "9\tline 9\n10\talpha\n11\tline 11\n12\tbeta\n13\tline 13"
     # Past the text cap the rest come back without text, and a note says so.
