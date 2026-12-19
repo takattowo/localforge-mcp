@@ -955,14 +955,14 @@ def _line_map(old_lines, new_lines):
     # That also keeps a new line another old line took out of the pairing.
     olds = sorted(out)
     for i in range(pre, min(len(old_lines) - suf, len(new_lines))):
-        n = i + 1
-        if n in out or old_lines[i] != new_lines[i]:
+        lineno = i + 1
+        if lineno in out or old_lines[i] != new_lines[i]:
             continue
-        k = bisect.bisect_left(olds, n)
-        if (k and out[olds[k - 1]] >= n) or (k < len(olds) and out[olds[k]] <= n):
+        k = bisect.bisect_left(olds, lineno)
+        if (k and out[olds[k - 1]] >= lineno) or (k < len(olds) and out[olds[k]] <= lineno):
             continue
-        out[n] = n
-        olds.insert(k, n)
+        out[lineno] = lineno
+        olds.insert(k, lineno)
     return out
 
 
