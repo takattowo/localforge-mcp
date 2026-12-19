@@ -314,14 +314,6 @@ def test_pages_past_the_end_in_a_list_get_a_note(three_pages):
     assert extract(three_pages, pages="2-9")["notes"] == []  # a range whose end runs past is clamped quietly
 
 
-def test_time_budget_stops_between_pages(three_pages, monkeypatch):
-    ticks = iter(range(0, 100, 6))
-    monkeypatch.setattr(documents, "_clock", lambda: next(ticks))
-    r = extract(three_pages)
-    assert r["pages"] == [1, 2] and r["next_page"] == 3 and r["truncated"] is True
-    assert r["notes"] == ["stopped after 10 s; continue with pages '3-'"]
-
-
 class FakeClock:
     """documents._clock for tests: returns .now, which a slowed get moves on."""
 
@@ -345,6 +337,13 @@ def slow_pages(monkeypatch, seconds):
         return total, timed
     monkeypatch.setattr(documents, "_clock", clock)
     monkeypatch.setattr(documents, "_load", load)
+
+
+def test_time_budget_stops_between_pages(three_pages, monkeypatch):
+    slow_pages(monkeypatch, 6)
+    r = extract(three_pages)
+    assert r["pages"] == [1, 2] and r["next_page"] == 3 and r["truncated"] is True
+    assert r["notes"] == ["stopped after 10 s; continue with pages '3-'"]
 
 
 @pytest.mark.parametrize("spec,seconds,hint", [("1-3", 6, "3-3"), ("1,3,7", 10, "3,7")])
