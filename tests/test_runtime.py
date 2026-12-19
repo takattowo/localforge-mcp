@@ -6304,6 +6304,41 @@ def test_an_idle_stop_that_raises_waits_for_the_output_pumps_before_it_calls_the
     assert out["error_type"] == "idle_timeout" and "stop_error" not in out, out
 
 
+class _RecordedPump:
+    """A pump that notes each join, so a test can tell whether the idle watcher waited on it."""
+
+    def __init__(self, real, joins):
+        self.real, self.joins = real, joins
+
+    def is_alive(self):
+        return self.real.is_alive()
+
+    def join(self, timeout=None):
+        self.joins.append(timeout)
+        self.real.join(timeout)
+
+
+def test_an_idle_stop_that_raises_while_the_process_runs_does_not_wait_on_its_pumps(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    joins = []
+
+    def broken(item, force):
+        item.pumps = [p if isinstance(p, _RecordedPump) else _RecordedPump(p, joins) for p in item.pumps]
+        raise OSError("taskkill missing")
+    monkeypatch.setattr(server.processes, "_stop", broken)
+    pid = server.processes.start([sys.executable, "-c", SILENT], idle_timeout=1)["process_id"]
+    try:
+        deadline = time.monotonic() + 20
+        while "stop_error" not in server.processes.status(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        status = server.processes.status(pid)
+        # A live process never ends its pumps: waiting on them only delays the stop_error.
+        assert status["state"] == "running" and "taskkill missing" in status["stop_error"] and not joins, (status, joins)
+    finally:
+        monkeypatch.undo()
+        server.processes.stop(pid, True)
+
+
 def test_execute_whose_idle_stop_is_still_running_keeps_the_command_as_a_process(tmp_path, monkeypatch):
     server = make(tmp_path)
     release = threading.Event()
