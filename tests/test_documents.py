@@ -364,6 +364,27 @@ def test_docx_table_as_pipe_rows_and_skips_header_footer(tmp_path):
     assert "HEADERTEXT" not in r["text"] and "FOOTERTEXT" not in r["text"]
 
 
+def test_docx_headers_and_footers_come_first_once(tmp_path):
+    begin = ('<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+             '<w:r><w:fldChar w:fldCharType="separate"/></w:r>')
+    end = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    simple = '<w:fldSimple w:instr=" NUMPAGES ">' + wr("9") + "</w:fldSimple>"
+    refs = '<w:headerReference w:type="default" r:id="rId1"/><w:footerReference w:type="default" r:id="rId2"/>'
+    broken = '<w:footerReference w:type="even" r:id="rId3"/>'  # its part is missing
+    body = (wp("one", extra=f"<w:sectPr>{refs}</w:sectPr>") + wp("two")
+            + f'<w:sectPr><w:type w:val="continuous"/>{refs}{broken}</w:sectPr>')
+    rels = (f'<Relationships xmlns="{RELS}">' + rel("rId1", "header", "header1.xml")
+            + rel("rId2", "footer", "footer1.xml") + rel("rId3", "footer", "missing.xml") + "</Relationships>")
+    path = zipped(tmp_path / "h.docx", {
+        "[Content_Types].xml": CONTENT_TYPES, "word/_rels/document.xml.rels": rels,
+        "word/document.xml": f'<w:document xmlns:w="{W}" xmlns:r="{R}"><w:body>{body}</w:body></w:document>',
+        "word/header1.xml": f'<w:hdr xmlns:w="{W}">{wp("Report ", begin, wr("7"), end)}</w:hdr>',
+        "word/footer1.xml": f'<w:ftr xmlns:w="{W}">{wp("Page ", begin, wr("3"), end, " of ", simple)}</w:ftr>'})
+    r = extract(path)
+    assert r["text"] == "--- page 1 ---\n[header] Report\n[footer] Page of\none\ntwo"
+    assert r["notes"] == ["a footer couldn't be read"]
+
+
 def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
          + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'

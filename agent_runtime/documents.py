@@ -409,6 +409,33 @@ def _docx_notes(zf, part, tag, heading):
     return f"\n\n--- {heading} ---\n" + "\n".join(items) if items else ""
 
 
+def _header_lines(zf, sects, bad):
+    """"[header] ..." and "[footer] ..." lines from the parts the sectPrs name, each distinct text once.
+    shortcut: every field result is dropped (PAGE and NUMPAGES, but also DATE or STYLEREF)."""
+    rels, lines = _rels(zf, "word/document.xml"), []
+    for ref in (r for s in sects for r in s):
+        kind = {"headerReference": "header", "footerReference": "footer"}.get(_local(ref))
+        rel = rels.get(_attr(ref, "id")) if kind else None
+        if rel is None:
+            continue
+        try:
+            root = _xml(zf, rel[1])
+        except DocumentError:
+            bad.append(f"a {kind} couldn't be read")
+            continue
+        for parent in list(root.iter()):
+            inside = False  # between a complex field's separate and end: its result
+            for c in list(parent):
+                chars = [_attr(x, "fldCharType") for x in c if _local(x) == "fldChar"]
+                inside = "separate" in chars or (inside and "end" not in chars)
+                if _local(c) == "fldSimple" or (inside and not chars):
+                    parent.remove(c)
+        text = re.sub(r"\s+", " ", " ".join(_flat(p) for p in _cell_paras(root))).strip()[:300]
+        if text and f"[{kind}] {text}" not in lines:
+            lines.append(f"[{kind}] {text}")
+    return lines
+
+
 def _docx(path, stack):
     zf = stack.enter_context(_open_zip(path))
     root = _xml(zf, "word/document.xml")
@@ -419,6 +446,9 @@ def _docx(path, stack):
     _docx_walk(root, out)
     pages = out.finish()
     bad = []  # side parts that couldn't be read; the body still is
+    head = _header_lines(zf, sects, bad)
+    if head:  # once, before page 1
+        pages[0] = "\n".join(head + ([pages[0]] if pages[0] else []))
     for part, tag, heading in (("word/footnotes.xml", "footnote", "footnotes"),
                                ("word/endnotes.xml", "endnote", "endnotes")):
         try:
