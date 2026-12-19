@@ -539,6 +539,8 @@ class CheckpointStore:
         current = _hash_file(path)
         item = {"path": path, "entry_id": entry["id"]}
         if current == entry["sha256"]:  # both None: still no file
+            if entry["existed"] and entry["mode"] is not None and stat.S_IMODE(os.stat(path).st_mode) != entry["mode"]:
+                os.chmod(path, entry["mode"])  # same bytes, but the permissions changed since
             return {**item, "result": "unchanged"}
         if last["settled"] and current != last["after_sha256"]:
             item["overwrote_later_changes"] = True
@@ -638,6 +640,13 @@ class CheckpointStore:
                         blobs_removed += 1
                     except OSError:
                         pass  # in use or gone: the next prune tries again
+            for temp in [*self._blobs.glob(".tmp-*"), *self.root.glob(".index-*")]:
+                try:
+                    # Wall-clock age, not self.clock: a save in flight has its temp staged already.
+                    if time.time() - temp.stat().st_mtime > 86400:
+                        os.unlink(temp)  # left by a crash mid-save or mid-rewrite
+                except OSError:
+                    pass
             return {"entries_removed": removed, "blobs_removed": blobs_removed, "entries": len(kept), "bytes": total}
 
     def _rewrite(self, entries):

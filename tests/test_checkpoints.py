@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import threading
 import time
 
@@ -556,6 +557,32 @@ def test_a_file_edited_twice_in_one_call_is_not_flagged_as_changed_later(store, 
     edit(store, f, b"v2", group)
     restored = store.restore(group=group)["restored"]
     assert f.read_bytes() == b"v0" and "overwrote_later_changes" not in restored[0]
+
+
+def test_restoring_an_unchanged_file_puts_its_permissions_back(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"same")
+    entry = store.save(f, group=store.begin(), action="write")
+    os.chmod(f, 0o444)
+    try:
+        assert store.restore(entry_id=entry["id"])["restored"][0]["result"] == "unchanged"
+        assert os.stat(f).st_mode & stat.S_IWRITE
+    finally:
+        os.chmod(f, 0o666)
+
+
+def test_prune_sweeps_temp_files_a_crash_left_once_a_day_old(tmp_path):
+    store = CheckpointStore(tmp_path / "ck")
+    old_blob, old_index = store.root / "blobs" / ".tmp-old", store.root / ".index-old"
+    fresh = store.root / "blobs" / ".tmp-fresh"
+    for p in (old_blob, old_index, fresh):
+        p.write_bytes(b"left over")
+    day_ago = time.time() - 86400 - 60
+    for p in (old_blob, old_index):
+        os.utime(p, (day_ago, day_ago))
+    store.prune()
+    assert (old_blob.exists(), old_index.exists(), fresh.exists()) == (False, False, True)
+    store.close()
 
 
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
