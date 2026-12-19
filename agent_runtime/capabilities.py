@@ -26,6 +26,8 @@ import uuid
 from . import documents
 from . import repomap
 from .checkpoints import clear_read_only
+from . import checkpoints, documents
+from .checkpoints import CheckpointError, CheckpointStore, clear_read_only
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
@@ -1099,6 +1101,16 @@ class Capabilities:
         # (the dict guarded by _repomap_lock), so a parallel map of the same repo waits and reuses the parse.
         self._repomap_cache, self._repomap_lock, self._repomap_locks = {}, threading.Lock(), {}
         self.store = store
+        self.checkpoints = None  # self.store is the todo/cwd state
+        if cfg.checkpoints:
+            try:
+                self.checkpoints = CheckpointStore(cfg.checkpoint_dir or checkpoints.default_root(),
+                                                   max_age_seconds=cfg.checkpoint_days * 86400,
+                                                   max_bytes=cfg.checkpoint_max_bytes,
+                                                   max_file_bytes=cfg.checkpoint_max_file_bytes)
+            except (OSError, CheckpointError) as e:
+                # An unusable folder must not stop the server.
+                print(f"localforge: checkpoints off, the checkpoint folder is unusable: {e}", file=sys.stderr)
         # Oversized outputs are saved here so the reply can stay
         # small. The folder is added to the read roots so the agent
         # can read a saved output back with filesystem read or search.

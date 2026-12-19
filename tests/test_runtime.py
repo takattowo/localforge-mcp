@@ -20,6 +20,8 @@ from agent_runtime.security import find_rg
 def make(tmp, mode="DEVELOPMENT", network="unrestricted", **kwargs):
     # Keep saved output out of the real %TEMP% folder and out of tmp.
     kwargs.setdefault("spill_dir", str(Path(tmp).parent / (Path(tmp).name + "-spill")))
+    # And backups out of the real user folder and out of tmp.
+    kwargs.setdefault("checkpoint_dir", str(Path(tmp).parent / (Path(tmp).name + "-ck")))
     kwargs.setdefault("advanced_features", True)
     # Most tests call with paths relative to tmp; the shared-cwd guard has its own tests.
     kwargs.setdefault("require_absolute_paths", False)

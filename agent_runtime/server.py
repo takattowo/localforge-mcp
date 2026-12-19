@@ -643,6 +643,8 @@ class Server:
             self.hub.close_all()
         self.processes.cleanup()
         self.pool.shutdown(wait=False)
+        if self.cap.checkpoints is not None:
+            self.cap.checkpoints.close()
 
     def tools(self):
         cfg = self.cfg

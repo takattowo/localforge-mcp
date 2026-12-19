@@ -74,6 +74,13 @@ class Config:
     # matching file; "{path}" becomes the edited file's path.
     edit_checks: dict[str, list[str]] = field(default_factory=dict)
     edit_check_timeout_seconds: int = 30
+    # Backups of each file LocalForge edits, for filesystem undo/restore; kept outside the repos.
+    checkpoints: bool = True
+    # None: on Windows %LOCALAPPDATA%\LocalForge\checkpoints, elsewhere ~/.localforge/checkpoints.
+    checkpoint_dir: str | None = None
+    checkpoint_days: float = 7
+    checkpoint_max_bytes: int = 1_000_000_000
+    checkpoint_max_file_bytes: int = 20_000_000
     # Agent rule files workspace get returns, from every folder between
     # the Git root (or workspace_root) and the cwd; false reads none.
     load_project_instructions: bool = True
@@ -163,6 +170,18 @@ class Config:
                 isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
                 for argv in cfg.edit_checks.values()):
             raise ValueError('edit_checks must map a file glob to an argv array, e.g. {"*.py": ["python", "-m", "py_compile", "{path}"]}')
+        if not isinstance(cfg.checkpoints, bool):
+            raise ValueError("checkpoints must be true or false")
+        if cfg.checkpoint_dir is not None:
+            if not isinstance(cfg.checkpoint_dir, str) or not cfg.checkpoint_dir.strip():
+                raise ValueError("checkpoint_dir must be a folder path")
+            cfg.checkpoint_dir = str(Path(cfg.checkpoint_dir).expanduser())
+        for name in ("checkpoint_days", "checkpoint_max_bytes", "checkpoint_max_file_bytes"):
+            value = getattr(cfg, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f"{name} must be positive")
+        if cfg.checkpoint_max_bytes < cfg.checkpoint_max_file_bytes:
+            raise ValueError("checkpoint_max_bytes must be at least checkpoint_max_file_bytes")
         if not cfg.state_file:
             cfg.state_file = str(Path(cfg.config_path).parent / ".localforge-state.json")
         if cfg.call_log is not None and not isinstance(cfg.call_log, str):
