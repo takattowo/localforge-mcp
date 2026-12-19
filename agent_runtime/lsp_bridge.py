@@ -319,8 +319,10 @@ class LspBridge:
                 continue
             kept = []
             for entry in entries:
-                refused = {self._refusal(entry[k]) for k in ("path", "call_path")
-                           if isinstance(entry, dict) and entry.get(k)} - {None}
+                if not isinstance(entry, dict):  # fail closed: an entry it can't check is not passed on
+                    omitted += 1
+                    continue
+                refused = {self._refusal(entry[k]) for k in ("path", "call_path") if entry.get(k)} - {None}
                 if "path_denied" in refused:
                     omitted += 1
                     continue

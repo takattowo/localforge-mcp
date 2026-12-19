@@ -206,6 +206,15 @@ def test_screen_checks_every_entry_not_only_the_first(lsp_server, tmp_path):
 
 
 @pytest.mark.lsp
+def test_screen_drops_an_entry_that_is_not_a_dict(lsp_server, tmp_path):
+    server, ws = lsp_server(denied_paths=[str(tmp_path / "ws" / "secrets")])
+    result = {"things": ["raw text", {"path": str(ws / "a.py"), "line": 1}], "total": 2}
+    r = server.cap.lsp._screen(result)  # an entry it can't check is left out, not passed through
+    assert [Path(t["path"]).name for t in r["things"]] == ["a.py"]
+    assert r["omitted"] == 1 and r["total"] == 1
+
+
+@pytest.mark.lsp
 def test_calls_are_screened_by_the_entry_path_and_keep_their_call_path(lsp_server, tmp_path):
     ws = tmp_path / "ws"
     f = tl.touch(ws / "a.py", "def foo():\n    return foo\n")
