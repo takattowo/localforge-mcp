@@ -25,6 +25,7 @@ import time
 import uuid
 from . import documents
 from . import repomap
+from .checkpoints import clear_read_only
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
@@ -56,16 +57,8 @@ def _remove_read_only(func, path, exc):
     which share the attribute; their error is raised. Other systems are
     unchanged."""
     exc = exc[1] if isinstance(exc, tuple) else exc
-    try:
-        read_only = (os.name == "nt" and isinstance(exc, PermissionError) and not os.path.islink(path)
-                     and not getattr(os.path, "isjunction", lambda _: False)(path)
-                     and not os.stat(path).st_mode & stat.S_IWRITE
-                     and os.stat(path, follow_symlinks=False).st_nlink == 1)
-    except OSError:
-        read_only = False
-    if not read_only:
+    if not (isinstance(exc, PermissionError) and clear_read_only(path)):
         raise exc
-    os.chmod(path, stat.S_IWRITE)
     try:
         func(path)
     except OSError:

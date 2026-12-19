@@ -114,9 +114,9 @@ def _lock_byte(handle, unlock=False):
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _clear_read_only(path):
-    """Like capabilities._remove_read_only: on Windows clear a read-only attribute so the
-    file can be replaced or deleted; never on links or hard-linked files. True if cleared."""
+def clear_read_only(path):
+    """On Windows clear a read-only attribute so the file can be replaced or deleted; never
+    on links or hard-linked files. True if cleared. capabilities' delete hook uses it too."""
     try:
         if (os.name != "nt" or os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
                 or os.stat(path).st_mode & stat.S_IWRITE or os.stat(path, follow_symlinks=False).st_nlink != 1):
@@ -135,7 +135,7 @@ def _writable(operation, path, again=None):
     try:
         return operation()
     except PermissionError:
-        cleared = _clear_read_only(path)
+        cleared = clear_read_only(path)
         if not cleared and again is None:
             raise
     try:
