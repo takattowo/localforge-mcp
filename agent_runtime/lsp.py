@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sysconfig
 import threading
 import time
 from collections import Counter, OrderedDict, deque
@@ -48,13 +49,15 @@ def default_specs():
         "python": ServerSpec(
             language="python", argv=["basedpyright-langserver", "--stdio"], extensions=[".py", ".pyi"],
             root_markers=["pyproject.toml", "setup.cfg", "setup.py", "requirements.txt", ".git"],
-            diag_settle=1.0, install_hint="pip install basedpyright"),
+            diag_settle=1.0, install_hint="pip install basedpyright, or pip install localforge-mcp[lsp] "
+                                          "(pip install -e .[lsp] in a clone) into LocalForge's own venv"),
         "typescript": ServerSpec(
             language="typescript", argv=["typescript-language-server", "--stdio"],
             extensions=[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"],
             root_markers=["tsconfig.json", "jsconfig.json", "package.json", ".git"],
             ready_timeout=60, edit_wait=2, idle_timeout=300,
-            install_hint="npm i -g typescript-language-server (and TypeScript 5.x in the project)"),
+            install_hint="npm i -g typescript-language-server, plus TypeScript 5.x in the project "
+                         "or a TypeScript 5 tsserver.js in the lsp_tsserver config key"),
         "csharp": ServerSpec(
             language="csharp", argv=["csharp-ls"], extensions=[".cs"],
             root_markers=["*.sln", "*.slnx", "*.csproj"],
@@ -75,7 +78,8 @@ def resolve_command(spec, overrides=None):
             return None, f"{spec.language} server path not found: {override}"
         found = str(override)
     else:
-        found = shutil.which(spec.argv[0])
+        # LocalForge's own scripts folder first: pip install localforge-mcp[lsp] into its venv is enough.
+        found = shutil.which(spec.argv[0], path=sysconfig.get_path("scripts")) or shutil.which(spec.argv[0])
         if not found:
             hint = f"; install it: {spec.install_hint}" if spec.install_hint else ""
             return None, f"{spec.argv[0]} not found on PATH{hint}"
@@ -106,7 +110,8 @@ def resolve_tsserver(root, configured=None):
             return str(candidate), None
     if configured and Path(configured).is_file():
         return str(configured), None
-    return None, "no tsserver.js found: install TypeScript 5.x in the project or set a tsserver path"
+    return None, ("no tsserver.js found: install TypeScript 5.x in the project, or set the lsp_tsserver config key "
+                  "to a TypeScript 5 tsserver.js")
 
 
 def _sdk_key(text):

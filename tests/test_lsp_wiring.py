@@ -1,5 +1,6 @@
 """Language servers wired into LocalForge: config, the lsp tool, edit checks, read warm-up, change notices."""
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -436,3 +437,28 @@ def test_a_restore_never_fails_on_the_servers(lsp_server, monkeypatch):
     monkeypatch.setattr(m, "files_changed", lambda changes: 1 / 0)
     r = fs(server, "undo", a)
     assert r["restored"][0]["result"] == "written" and a.read_text() == "x = 1\n"
+
+
+# --- install: the lsp extra into LocalForge's own venv is enough for Python (D10) ---
+
+def test_a_server_in_localforges_own_scripts_folder_wins_over_path(tmp_path, monkeypatch):
+    scripts, on_path = tmp_path / "scripts", tmp_path / "bin"
+    name = "basedpyright-langserver" + (".exe" if os.name == "nt" else "")
+    for folder in (scripts, on_path):
+        tl.touch(folder / name, "")
+        (folder / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(on_path))
+    monkeypatch.setattr(lsp.sysconfig, "get_path", lambda key: str(scripts) if key == "scripts" else None)
+    argv, reason = lsp.resolve_command(lsp.default_specs()["python"])
+    assert reason is None and Path(argv[0]).parent == scripts and argv[1:] == ["--stdio"]
+
+
+def test_install_hints_name_the_lsp_extra_and_the_tsserver_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(lsp.sysconfig, "get_path", lambda key: str(tmp_path))
+    _, reason = lsp.resolve_command(lsp.default_specs()["python"])
+    assert "pip install basedpyright" in reason and "localforge-mcp[lsp]" in reason
+    _, reason = lsp.resolve_command(lsp.default_specs()["typescript"])
+    assert "typescript-language-server" in reason and "lsp_tsserver" in reason
+    _, reason = lsp.resolve_tsserver(tmp_path)
+    assert "lsp_tsserver" in reason

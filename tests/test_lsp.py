@@ -97,7 +97,7 @@ def test_resolve_tsserver_walks_up_then_configured(tmp_path):
 def test_resolve_tsserver_unavailable(tmp_path):
     path, reason = lsp.resolve_tsserver(tmp_path, tmp_path / "missing.js")
     assert path is None
-    assert "install TypeScript 5.x in the project or set a tsserver path" in reason
+    assert "install TypeScript 5.x in the project, or set the lsp_tsserver config key" in reason
 
 
 SDKS = "10.0.101 [C:\\dotnet\\sdk]\n10.0.105 [C:\\dotnet\\sdk]\n10.0.204 [C:\\dotnet\\sdk]\n11.0.101 [C:\\dotnet\\sdk]\n"
