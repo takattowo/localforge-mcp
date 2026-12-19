@@ -15,7 +15,8 @@ import re
 import subprocess
 import time
 from collections import Counter, defaultdict
-from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache, partial
 
 SOURCE_EXTS = frozenset((
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", ".rs", ".java", ".kt",
@@ -26,6 +27,8 @@ SKIP_DIRS = frozenset((
 MAX_DEFINERS = 5      # a name defined in more files than this is too generic to link on
 MAX_SIG = 120         # longest signature line shown
 NESTING_LIMIT = 8     # a member may sit at most this far (in columns) inside its container
+READ_THREADS = 8      # files are read this many at a time
+READ_CHUNK = 64       # files handed to the reader threads per round; the time budget is checked per file
 FOCUS_WEIGHT = 10     # a focused file weighs this many times the whole repo in the teleport vector
 
 
@@ -326,6 +329,23 @@ def _walk_files(root):
     return out
 
 
+def _fetch(root, cache, max_file_bytes, rel):
+    """Stat a file and read it unless the cache already has it. Runs in a reader thread."""
+    full = os.path.join(root, rel)
+    try:
+        st = os.stat(full)
+        if st.st_size > max_file_bytes:
+            return rel, "big", None, None, None
+        key = (full, st.st_mtime_ns, st.st_size)
+        hit = cache.get(key) if cache is not None else None
+        if hit is not None:
+            return rel, "ok", key, hit, None
+        with open(full, "rb") as fh:
+            return rel, "ok", key, None, fh.read()
+    except OSError:
+        return rel, "skip", None, None, None
+
+
 def _list_files(root, files, notes):
     """Relative `/` paths of the source files to map."""
     if files is not None:
@@ -375,6 +395,19 @@ def _pagerank(edges, personal, damping=0.85, iterations=30):
         if delta < 1e-9:
             break
     return rank
+
+
+@lru_cache(maxsize=None)
+def _name_weight(name):
+    """Long snake_case/CamelCase names say more than `count` or `run` (Aider does the same)."""
+    if name.startswith("module:"):
+        return 5.0
+    w = 10.0 if len(name) >= 8 and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name)) else 1.0
+    return w * 0.1 if name.startswith("_") else w
+
+
+_TESTY = re.compile(r"(?:^|/)(?:tests?|__tests__|specs?)/|(?:^|/)test_[^/]*$|[._]tests?\.[^/]+$|Tests?\.[^/.]+$|[._]spec\.[^/]+$")
+TEST_WEIGHT = 0.2     # test files get a smaller share of the teleport vector
 
 
 def _focus_path_match(rel, entry):
@@ -437,7 +470,10 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     # Focused paths are scanned first, so a time cut loses the least useful files.
     focus_entries = [_norm_focus(root, str(f)) for f in (focus or []) if str(f).strip()]
     focus_paths = {rel for rel in found if any(_focus_path_match(rel, e) for e in focus_entries)}
-    order = [r for r in found if r in focus_paths] + [r for r in found if r not in focus_paths]
+    # shortcut: shallow files first, so a time or file-cap cut keeps the top of the tree; not smarter than that.
+    rest = sorted((r for r in found if r not in focus_paths), key=lambda r: (r.count("/"), r)) if files is None else \
+        [r for r in found if r not in focus_paths]
+    order = [r for r in found if r in focus_paths] + rest
     if len(order) > max_files:
         order = order[:max_files]
         truncated = True
@@ -445,36 +481,32 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
 
     rows, defs_of, refs_of = [], [], []
     parsed_now, too_big, errors, time_cut = 0, [], [], False
-    for rel in order:
-        if clock() - t0 > time_budget_seconds:
-            time_cut = True
-            break
-        full = os.path.join(root, rel)
-        try:
-            st = os.stat(full)
-        except OSError:
-            continue
-        if st.st_size > max_file_bytes:
-            too_big.append(rel)
-            continue
-        key = (full, st.st_mtime_ns, st.st_size)
-        hit = cache.get(key) if cache is not None else None
-        if hit is None:
-            try:
-                with open(full, "rb") as fh:
-                    text = fh.read().decode("utf-8", "replace")
-            except OSError:
-                continue
-            hit = _parse(_ext(rel), text)
-            parsed_now += 1
-            # shortcut: stale versions of a changed file stay in the cache; the caller can clear it when it grows.
-            if cache is not None:
-                cache[key] = hit
-        if hit[2]:
-            errors.append(f"{rel}: {hit[2]}")
-        rows.append(rel)
-        defs_of.append(hit[0])
-        refs_of.append(hit[1])
+    fetch = partial(_fetch, root, cache, max_file_bytes)
+    # Reads wait on the disk (and virus scanners), so a few threads read ahead while this thread parses.
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        for lo in range(0, len(order), READ_CHUNK):
+            if time_cut:
+                break
+            for rel, status, key, hit, data in pool.map(fetch, order[lo:lo + READ_CHUNK]):
+                if clock() - t0 > time_budget_seconds:
+                    time_cut = True
+                    break
+                if status == "big":
+                    too_big.append(rel)
+                    continue
+                if status == "skip":
+                    continue
+                if hit is None:
+                    hit = _parse(_ext(rel), data.decode("utf-8", "replace"))
+                    parsed_now += 1
+                    # shortcut: stale versions of a changed file stay in the cache; the caller can clear it when it grows.
+                    if cache is not None:
+                        cache[key] = hit
+                if hit[2]:
+                    errors.append(f"{rel}: {hit[2]}")
+                rows.append(rel)
+                defs_of.append(hit[0])
+                refs_of.append(hit[1])
     n = len(rows)
     if time_cut:
         truncated = True
@@ -508,13 +540,14 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
             nref[name] += 1
             if len(ds) > MAX_DEFINERS:
                 continue
-            w = math.sqrt(count) / len(ds)  # sqrt: one file calling a name 500 times is not 500 votes
+            # sqrt: one file calling a name 500 times is not 500 votes
+            w = math.sqrt(count) * _name_weight(name) / len(ds)
             for j in ds:
                 if j != i:
                     e[j] = e.get(j, 0.0) + w
 
     # focus: teleport mostly to the focused files and to files defining focused names
-    personal = [1.0] * n
+    personal = [TEST_WEIGHT if _TESTY.search(rows[i]) else 1.0 for i in range(n)]
     focused = set()
     for entry in focus_entries:
         hit_files = {i for i in range(n) if _focus_path_match(rows[i], entry)}

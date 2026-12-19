@@ -94,6 +94,28 @@ def test_python_import_alone_links_files(tmp_path):
     assert paths(build_map(tmp_path))[0] == "zeta.py"
 
 
+def test_specific_names_outweigh_generic_ones(tmp_path):
+    # `count` is used by more files, but `compute_totals` is the real link.
+    write(tmp_path, {
+        "a_common.py": "def count(x): pass\n",
+        "z_special.py": "def compute_totals(x): pass\n",
+        "u1.py": "def one(): return count(1) + compute_totals(1)\n",
+        "u2.py": "def two(): return count(2) + compute_totals(2)\n",
+        "u3.py": "def three(): return count(3)\n",
+    })
+    assert paths(build_map(tmp_path))[0] == "z_special.py"
+
+
+def test_test_files_rank_below_equally_used_source(tmp_path):
+    write(tmp_path, {
+        "tests/helpers.py": "def build_fixture(): pass\n",
+        "zlib/core.py": "def build_service(): pass\n",
+        "app/u1.py": "def one(): return build_fixture() + build_service()\n",
+        "app/u2.py": "def two(): return build_fixture() + build_service()\n",
+    })
+    assert paths(build_map(tmp_path))[0] == "zlib/core.py"
+
+
 def test_focus_on_a_path_pulls_that_file_up(tmp_path):
     write(tmp_path, MIXED)
     assert paths(build_map(tmp_path))[0] == "core/engine.py"
