@@ -662,7 +662,8 @@ class Hub:
         self._stamp = _NONE
         self._reaper = None
         self._stoppers = set()  # threads stopping the instances a call replaced
-        self._unstopped = []  # replaced instances whose inline stop failed: close_all stops them
+        self._unstopped = set()  # instances a call replaced, until a stop of one works: close_all stops them
+        self._closed = False  # close_all ran: it waits for no later stopper
         self.cache = self._load_cache()
         self.reload()
         # Fixed until restart: Quick reads tool descriptions once.
@@ -780,6 +781,9 @@ class Hub:
                 inst.busy += hold
                 return inst
             replaced = inst
+            if replaced is not None:
+                # In the same hold that takes it out of instances, so close_all never misses it.
+                self._unstopped.add(replaced)
             live = expand(name, spec)
             if spec["type"] == "http":
                 if self.cfg.network == "disabled":
@@ -805,22 +809,24 @@ class Hub:
                 self._reaper = threading.Thread(target=self._reap, name="localforge-hub-idle", daemon=True)
                 self._reaper.start()
         if replaced is not None:
-            # Out of instances now, so neither the reaper nor close_all would ever stop it: close_all waits for this.
+            # Out of instances now, so the reaper would never stop it: close_all stops it or waits for this.
             stopper = threading.Thread(target=self._stop_replaced, args=(replaced,), daemon=True)
             # Added and started under one lock, so close_all never finds it unstarted.
             with self._lock:
-                self._stoppers.add(stopper)
-                try:
-                    stopper.start()
-                except Exception:
-                    self._stoppers.discard(stopper)
+                if self._closed:  # close_all is done: nothing else would stop it
                     stopper = None
+                else:
+                    self._stoppers.add(stopper)
+                    try:
+                        stopper.start()
+                    except Exception:
+                        self._stoppers.discard(stopper)
+                        stopper = None
             if stopper is None:
                 try:
-                    self._stop(replaced)
+                    self._stop_once(replaced)
                 except Exception:
-                    with self._lock:  # best effort: the new instance must still start
-                        self._unstopped.append(replaced)
+                    pass  # best effort: the new instance must still start; close_all tries it again
         try:
             threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
         except Exception as e:
@@ -891,9 +897,15 @@ class Hub:
         if inst.conn is not None:
             inst.conn.close()
 
+    def _stop_once(self, inst):
+        """Stop an instance a call replaced; it leaves _unstopped only once a stop of it worked."""
+        self._stop(inst)
+        with self._lock:
+            self._unstopped.discard(inst)
+
     def _stop_replaced(self, inst):
         try:
-            self._stop(inst)
+            self._stop_once(inst)
         finally:
             with self._lock:
                 self._stoppers.discard(threading.current_thread())
@@ -911,11 +923,17 @@ class Hub:
 
     def close_all(self):
         with self._lock:
-            every, stoppers = [*self.instances.values(), *self._unstopped], list(self._stoppers)
-            self._unstopped = []
+            self._closed = True
+            every, stoppers = list(self.instances.values()), list(self._stoppers)
+            unstopped = list(self._unstopped)
         for inst in every:
             try:
                 self._stop(inst)
+            except Exception:
+                pass
+        for inst in unstopped:
+            try:
+                self._stop_once(inst)
             except Exception:
                 pass
         # A server a call replaced is being stopped in a thread: it must be gone when LocalForge is.

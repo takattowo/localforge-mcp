@@ -843,6 +843,34 @@ def test_a_replaced_instance_whose_inline_stop_failed_is_stopped_by_close_all(tm
     assert until(lambda: not alive(old_pid))
 
 
+def test_close_all_stops_an_instance_a_call_is_just_replacing(tmp_path, monkeypatch):
+    import threading
+    server = hub(tmp_path, {"fake": fake()})
+    old_pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
+    spec = server.hub.specs["fake"]
+    server.hub.specs = {**server.hub.specs, "fake": {**spec, "timeout_seconds": spec["timeout_seconds"] + 1}}
+    entered, release = threading.Event(), threading.Event()
+    real_thread = threading.Thread
+
+    class Held(real_thread):
+        def __init__(self, *args, **kwargs):
+            if getattr(kwargs.get("target"), "__name__", "") == "_stop_replaced":
+                entered.set()  # out of instances, its stopper not yet registered
+                release.wait(10)
+            super().__init__(*args, **kwargs)
+    monkeypatch.setattr(threading, "Thread", Held)
+    call = real_thread(target=server.hub._instance, args=("fake",), daemon=True)
+    call.start()
+    try:
+        assert entered.wait(10)
+        server.hub.close_all()
+        assert until(lambda: not alive(old_pid))
+    finally:
+        release.set()
+        call.join(10)
+    server.hub.close_all()
+
+
 def test_a_start_thread_that_fails_to_start_leaves_a_failed_instance_the_next_call_replaces(tmp_path, monkeypatch):
     import threading
     server = hub(tmp_path, {"fake": fake()})
