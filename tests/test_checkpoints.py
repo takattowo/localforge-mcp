@@ -279,11 +279,25 @@ def test_keys_ignore_case_on_windows(store, work):
 
 
 class Clock:
+    """The store's wall clock (now) and time.monotonic (mono). A step back moves only now."""
+    patch = None  # the running test's monkeypatch, set by the autouse fixture below
+
     def __init__(self, now=4_000_000_000.0):  # past any real file time, for the 1-hour blob rule
         self.now = now
+        self.mono = 1000.0
+        Clock.patch.setattr(checkpoints.time, "monotonic", lambda: self.mono)
 
     def __call__(self):
         return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+        self.mono += seconds
+
+
+@pytest.fixture(autouse=True)
+def _clock_patch(monkeypatch):
+    Clock.patch = monkeypatch
 
 
 DAY = 86400
@@ -298,7 +312,7 @@ def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
     new.write_bytes(b"new only")
     store.save(old, group=store.begin(), action="write")
     store.save(shared, group=store.begin(), action="write")
-    clock.now += 8 * DAY
+    clock.advance(8 * DAY)
     keep_shared = store.save(shared, group=store.begin(), action="write")
     keep_new = store.save(new, group=store.begin(), action="write")
     assert store.prune() == {"entries_removed": 2, "blobs_removed": 1, "entries": 2, "bytes": 12}
@@ -309,7 +323,7 @@ def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
     store.settle(keep_new["id"])
     store.undo(new)
     assert new.read_bytes() == b"new only"
-    clock.now += DAY
+    clock.advance(DAY)
     store.prune()
     store.close()
     again = CheckpointStore(tmp_path / "ck", clock=clock)
@@ -324,8 +338,8 @@ def test_prune_drops_the_oldest_entries_past_the_size_limit(tmp_path, work):
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
         saved.append(store.save(work / name, group=store.begin(), action="write"))
-        clock.now += 1
-    clock.now += 60  # a group saved to in the last minute may be a call still saving: prune leaves it
+        clock.advance(1)
+    clock.advance(60)  # a group saved to in the last minute may be a call still saving: prune leaves it
     assert store.prune()["entries_removed"] == 2
     assert [e["id"] for e in store.list()] == [saved[2]["id"]]
     assert blob_files(store) == [sha(b"cccccc")]
@@ -337,7 +351,7 @@ def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, m
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
-    clock.now += 60
+    clock.advance(60)
     real, calls = os.replace, []
 
     def flaky(src, dst):
@@ -362,7 +376,7 @@ def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
             f.write_bytes((f"{tag}{i}".encode() * size)[:size])
             store.save(f, group=group, action="apply_patch")
         groups.append(group)
-        clock.now += 1
+        clock.advance(1)
     store.max_bytes = 100  # checkpoint_max_bytes lowered since: save keeps each group within it
     # 210 bytes: dropping "big" whole gets to 60, so "small" stays whole too.
     assert store.prune()["entries_removed"] == 5
@@ -379,12 +393,12 @@ def test_prune_drops_even_the_newest_group_once_it_alone_is_over_max_bytes(tmp_p
         (work / f"n{i}").write_bytes(b"%d" % i * 60)
         store.save(work / f"n{i}", group=newest, action="apply_patch")  # 180 bytes, over max_bytes alone
     store.max_bytes = 100  # checkpoint_max_bytes lowered since
-    clock.now += 8 * DAY
+    clock.advance(8 * DAY)
     assert store.prune()["entries_removed"] == 4
     assert store.list() == [] and blob_files(store) == []
     (work / "small").write_bytes(b"s" * 90)
     store.save(work / "small", group=store.begin(), action="write")
-    clock.now += 8 * DAY
+    clock.advance(8 * DAY)
     assert store.prune()["entries_removed"] == 0  # a newest group within max_bytes stays, however old
 
 
@@ -393,7 +407,7 @@ def test_an_oversized_newest_group_does_not_take_older_groups_with_it(tmp_path, 
     store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
     (work / "old").write_bytes(b"o" * 10)
     older = store.save(work / "old", group=store.begin(), action="write")
-    clock.now += 1
+    clock.advance(1)
     newest = store.begin()
     for i in range(3):
         (work / f"n{i}").write_bytes(b"%d" % i * 60)
@@ -469,7 +483,7 @@ def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch)
         for _ in range(count):
             store.save(work / "a", group=group, action="write")
         groups.append(group)
-    clock.now += 60
+    clock.advance(60)
     assert store.prune()["entries_removed"] == 2
     assert [len(store.list(group=g)) for g in groups] == [0, 1, 2]
 
@@ -573,7 +587,7 @@ def test_a_prune_between_picking_a_restore_target_and_writing_it_waits(tmp_path,
     store = CheckpointStore(tmp_path / "ck", clock=clock)
     f = work / "new.txt"
     made = edit(store, f, b"made")  # existed: False, so a dropped entry has no blob to miss
-    clock.now += 8 * DAY  # its group is past the age limit now
+    clock.advance(8 * DAY)  # its group is past the age limit now
     edit(store, work / "other.txt", b"x")  # a newer group, so made's is not the newest
     real, seen = store._restore, []
 
@@ -845,7 +859,7 @@ def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     (work / "a").write_bytes(b"a")
     store.save(work / "a", group=store.begin(), action="write")
     kept = store.save(work / "a", group=store.begin(), action="write")
-    clock.now += 8 * DAY
+    clock.advance(8 * DAY)
     store.close()
     reopened = CheckpointStore(tmp_path / "ck", clock=clock)
     assert [e["id"] for e in reopened.list()] == [kept["id"]]  # the newest group always stays
@@ -855,7 +869,7 @@ def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
         (work / "a").write_bytes(b"x%d" % i)
         last = store.save(work / "a", group=store.begin(), action="write")
     assert len(store.list(limit=500)) == 200
-    clock.now += 60
+    clock.advance(60)
     newest = store.save(work / "a", group=store.begin(), action="write")
     # The blobs total far over the 4-byte limit; the prune runs before the 200th save's entry is
     # added, and keeps only the newest group there was (x198, 4 bytes).
@@ -1327,26 +1341,27 @@ def test_restore_size_check_stops_hashing_once_it_is_over_the_limit(tmp_path, wo
     files = [work / f"f{i}" for i in range(10)]
     for i, f in enumerate(files):
         f.write_bytes(b"old%02d" % i)
-        edit(store, f, (b"new%02d" % i) * 6, group)  # 30 bytes each now: 300 over the 100
+        edit(store, f, (b"new%02d" % i) * 12000, group)  # 60 KB each now: far over the 100
     hashed = []
     real = CheckpointStore._hash_now
     monkeypatch.setattr(CheckpointStore, "_hash_now", staticmethod(lambda p: hashed.append(p) or real(p)))
     with pytest.raises(CheckpointError) as caught:
         store.restore(group=group)
     assert caught.value.code == "restore_failed"
-    assert "(at least 0.0 MB of current files)" in caught.value.message  # it stopped counting early
-    assert len(hashed) <= 4  # the fourth file takes the total over 100
+    assert "(at least 0.1 MB of current files)" in caught.value.message  # it stopped counting at the first file
+    assert len(hashed) <= 4  # the first file already takes the total over 100
     store.close()
 
 
-def test_prune_drops_groups_stamped_in_the_future(tmp_path, work):
+def test_prune_drops_groups_stamped_in_the_future_once_a_minute_has_passed(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
-        clock.now += 1
-    clock.now -= 1000  # the clock stepped back: both groups are stamped ahead, not saving now
+        clock.advance(1)
+    clock.now -= 1000  # the clock stepped back: both groups are stamped ahead
+    clock.mono += 60  # a minute since the last save, by the clock that does not step
     assert store.prune()["entries_removed"] == 1
     store.close()
 
@@ -1357,12 +1372,12 @@ def test_a_prune_skipped_for_busy_groups_runs_at_the_first_save_after_a_minute(t
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
-        clock.now += 1
+        clock.advance(1)
     assert store.prune()["entries_removed"] == 0  # every group saved to a moment ago
     (work / "d").write_bytes(b"d" * 6)
     store.save(work / "d", group=store.begin(), action="write")  # still within the minute
     assert len(store.list()) == 4
-    clock.now += 61
+    clock.advance(61)
     (work / "e").write_bytes(b"e" * 6)
     store.save(work / "e", group=store.begin(), action="write")
     assert len(store.list()) == 2  # the newest group of the prune, and the save after it
@@ -1381,7 +1396,7 @@ def test_a_group_saved_to_before_and_after_a_clock_step_back_stays_busy(tmp_path
     store.save(work / "a2", group=a, action="write")
     b2 = store.save(work / "b2", group=b, action="write")
     assert store.prune()["entries_removed"] == 0  # both saved to a moment ago
-    clock.now += 61
+    clock.advance(61)
     assert store.prune()["entries_removed"] == 2
     assert [e["id"] for e in store.list()] == [b2["id"], b1["id"]]  # A goes; B, saved to last, stays
     store.close()
@@ -1393,7 +1408,7 @@ def test_a_prune_for_space_never_drops_the_group_saved_to_last(tmp_path, work):
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
     store.save(work / "a", group=store.begin(), action="write")
-    clock.now += 30
+    clock.advance(30)
     store.save(work / "b", group=store.begin(), action="write")
     clock.now -= 20  # stepped back: a looks busy, b is stamped ahead yet is the group saved to last
     assert store.prune()["entries_removed"] == 0
@@ -1406,11 +1421,74 @@ def test_a_prune_retry_still_runs_after_the_clock_steps_back(tmp_path, work):
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
-        clock.now += 1
+        clock.advance(1)
     assert store.prune()["entries_removed"] == 0  # busy groups leave it over the limit: a retry is due
     clock.now -= 3600
-    clock.now += 61
+    clock.advance(61)
     (work / "d").write_bytes(b"d" * 6)
     store.save(work / "d", group=store.begin(), action="write")
     assert len(store.list()) == 2  # the retry ran: the group saved to last, and the save after it
+    store.close()
+
+
+def test_a_group_saved_to_moments_ago_stays_through_a_clock_step_back(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    for name in ("x", "y"):
+        (work / name).write_bytes(name.encode() * 12)
+    x = store.save(work / "x", group=store.begin(), action="write")
+    clock.now -= 5  # the clock steps back while the call that saved x is still going
+    store.save(work / "y", group=store.begin(), action="write")
+    assert store.prune()["entries_removed"] == 0  # x was saved to 0 s ago by the monotonic clock
+    assert x["id"] in [e["id"] for e in store.list()]
+    clock.advance(61)
+    assert store.prune()["entries_removed"] == 1  # a minute on, it goes
+    store.close()
+
+
+def test_a_group_saved_to_moments_ago_stays_through_a_clock_step_forward(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    for name in ("x", "y"):
+        (work / name).write_bytes(name.encode() * 12)
+    store.save(work / "x", group=store.begin(), action="write")
+    clock.now += 3600  # a step forward: x's stamp now reads an hour old
+    clock.mono += 1
+    store.save(work / "y", group=store.begin(), action="write")
+    assert store.prune()["entries_removed"] == 0
+    store.close()
+
+
+def test_entries_loaded_from_the_index_are_not_busy(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    for name in ("x", "y"):
+        (work / name).write_bytes(name.encode() * 12)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    store.close()
+    again = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)  # a new process: no call is mid-save
+    assert len(again.list()) == 1  # its start-up prune dropped x
+    again.close()
+
+
+def test_a_clock_that_keeps_stepping_back_prunes_at_most_once_a_minute(tmp_path, work, monkeypatch):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    for name in ("a", "b", "c"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    assert store.prune()["entries_removed"] == 0  # busy groups leave it over the limit: a retry is due
+    real, runs = store.prune, []
+    monkeypatch.setattr(store, "prune", lambda: runs.append(1) or real())
+    for i in range(10):
+        clock.now -= 0.01  # each save sees the retry deadline a hair over a minute away; a, b, c stay busy
+        (work / f"s{i}").write_bytes(b"s")
+        store.save(work / f"s{i}", group=store.begin(), action="write")
+    assert len(runs) == 1
+    clock.advance(61)
+    clock.now -= 3600
+    store.save(work / "s0", group=store.begin(), action="write")
+    assert len(runs) == 2
     store.close()
