@@ -321,12 +321,25 @@ class CheckpointStore:
             raise
         return temp, sha256, size
 
-    def _place_blob(self, temp, sha256, size):
-        """Under the lock: move a staged copy to its blob path, or drop it if that content is
-        stored whole (a blob of the wrong size or content, left by a crash or a bad disk, is replaced)."""
+    def _stored(self, sha256, size):
+        """Outside the lock: the (size, mtime) of the blob of sha256 if it is stored whole, else
+        None. Hashing a big blob must not hold up other saves; _place_blob checks the stat again."""
         blob = self._blob(sha256)
         try:
-            stored = blob.stat().st_size == size and _hash_file(blob) == sha256
+            info = blob.stat()
+            whole = info.st_size == size and _hash_file(blob) == sha256
+        except FileNotFoundError:
+            return None
+        return (info.st_size, info.st_mtime_ns) if whole else None
+
+    def _place_blob(self, temp, sha256, size, stored):
+        """Under the lock: drop a staged copy if _stored found that content whole and the blob is
+        unchanged since, else move the copy to its blob path (a blob of the wrong size or content,
+        left by a crash or a bad disk, is replaced)."""
+        blob = self._blob(sha256)
+        try:
+            info = blob.stat()
+            stored = stored is not None and (info.st_size, info.st_mtime_ns) == stored
         except FileNotFoundError:
             stored = False
         if stored:
@@ -363,9 +376,10 @@ class CheckpointStore:
                 return {"skipped": "directory"}
             if info is not None and info.st_size > self.max_file_bytes:
                 return {"skipped": "too_large", "size": info.st_size}
-            sha256 = size = mode = None
+            sha256 = size = mode = stored = None
             if info is not None:
                 temp, sha256, size = self._stage_blob(path)
+                stored = self._stored(sha256, size)
                 mode = stat.S_IMODE(info.st_mode)
             with self._lock:
                 self._saves += 1
@@ -374,7 +388,7 @@ class CheckpointStore:
                     self._saves = 0
                     self._auto_prune()
                 if temp is not None:
-                    self._place_blob(temp, sha256, size)
+                    self._place_blob(temp, sha256, size, stored)
                     temp = None
                 now = self.clock()
                 entry = {"id": self._new_id(), "group": group,
