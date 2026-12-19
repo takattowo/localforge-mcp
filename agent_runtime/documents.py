@@ -701,6 +701,9 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
             if not nums:
                 raise _bad(f"Pages {pages!r} are past the end: the file has {total} {unit}")
             result = _assemble(nums, get, max_chars, offset)
+            past = [str(a) if a == b else f"{a}-{b or ''}" for a, b in ranges if a > total]
+            if past:  # a range only ending past the end is clamped quietly: "1-20" means "up to 20"
+                result["notes"].append(f"left out {unit} past the end: {', '.join(past)} (the file has {total} {unit})")
         except (DocumentError, OSError):  # OSError: the caller's usual file error, not damage
             raise
         except Exception as e:  # RecursionError, ValueError, zlib.error, ET.ParseError...: a damaged file
