@@ -775,6 +775,15 @@ def test_a_malformed_message_does_not_stop_the_reader(tmp_path):
     assert "[1]" in dropped and "TypeError" in dropped
 
 
+def test_servers_shows_the_newest_dropped_message_across_sessions(tmp_path):
+    server = hub(tmp_path, {"fake": fake(per_session=True)})
+    for session, n in (("a", 1), ("b", 2), ("a", 3)):
+        mcp(server, action="call", server="fake", tool="bad_id", arguments={"n": n}, session=session,
+            timeout_seconds=10)
+    # Session a's instance comes first, but its [3] is the last one dropped.
+    assert "[3]" in entry(server, "fake")["dropped_message"]
+
+
 def test_a_server_that_exits_while_its_child_holds_stdout_fails_the_call(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     mcp(server, action="call", server="fake", tool="whoami")

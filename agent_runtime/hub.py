@@ -254,7 +254,7 @@ class Connection:
         self._pending = {}
         self._lock = threading.Lock()
         self.dead = None  # why the connection is gone, once it is
-        self.dropped_message = None  # the last message route() couldn't use, and why
+        self.dropped_message = None  # (when, text) of the last message route() couldn't use, and why
         self.instructions = None
         self.protocol = None
         self.on_list_changed = None
@@ -334,7 +334,8 @@ class Connection:
             self._route(message)
         except Exception as e:
             # A malformed one (an id of [1], say) is dropped: it must not stop the reader. servers shows the last.
-            self.dropped_message = _line(f"{reprlib.repr(message)}: {type(e).__name__}: {e}", 300)
+            self.dropped_message = (time.perf_counter(),
+                                    _line(f"{reprlib.repr(message)}: {type(e).__name__}: {e}", 300))
 
     def _route(self, message):
         if not isinstance(message, dict):
@@ -1038,7 +1039,7 @@ class Hub:
                 row["last_error"] = max(errors, key=lambda inst: inst.failed_at or 0).error
             dropped = [inst.conn.dropped_message for inst in insts if inst.conn and inst.conn.dropped_message]
             if dropped:
-                row["dropped_message"] = dropped[-1]
+                row["dropped_message"] = max(dropped)[1]
             cached = self.cache.get(key_of(spec))
             if cached:
                 row["tools"] = len(cached["tools"])

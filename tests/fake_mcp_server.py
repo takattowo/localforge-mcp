@@ -61,7 +61,8 @@ TOOLS = [
     {"name": "grow", "description": "Add a tool named late and send tools/list_changed.", "inputSchema": schema()},
     {"name": "mixed", "description": "Return a resource link, an embedded resource and audio.",
      "inputSchema": schema()},
-    {"name": "bad_id", "description": "Send a message with an id of [1] first, then answer.", "inputSchema": schema()},
+    {"name": "bad_id", "description": "Send a message with an id of [n] (1 by default) first, then answer.",
+     "inputSchema": schema(n={"type": "integer"})},
     {"name": "orphan", "description": "Start a child that keeps stdout open, then exit without answering.",
      "inputSchema": schema()},
     {"name": "deaf", "description": "Stop reading stdin for seconds.",
@@ -112,7 +113,7 @@ def call(name, args):
                             {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}],
                 "structuredContent": {"n": 1}}
     if name == "bad_id":
-        send({"jsonrpc": "2.0", "id": [1], "result": {}})
+        send({"jsonrpc": "2.0", "id": [args.get("n", 1)], "result": {}})
         return text("fine")
     if name == "orphan":
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], stdout=sys.stdout)
