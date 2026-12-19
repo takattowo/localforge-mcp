@@ -6295,17 +6295,28 @@ def test_a_cancelled_execute_stops_its_command(tmp_path):
 SILENT = "import time; print('asking', flush=True); time.sleep(30)"
 
 
+def _start_seconds(server):
+    """How long a Python child takes to start and exit right now."""
+    started = time.monotonic()
+    assert server.call("execute", {"command": [sys.executable, "-c", "pass"]})["success"]
+    return time.monotonic() - started
+
+
 def test_execute_stops_a_command_silent_past_its_idle_timeout(tmp_path):
     server = make(tmp_path)
+    # The idle clock starts at spawn, so a child's start counts as silence, and on a loaded PC a Python child can
+    # take over 3 s to print its first line (then the idle stop's taskkill /F gives it exit code 1). So the timeout
+    # comes from what a start costs now, at least 3 s; SILENT stays quiet for 30 s.
+    idle = max(3, int(3 * _start_seconds(server)) + 1)
     started = time.monotonic()
-    # 3 s, not 1: a Python child can take about 1 s to start; SILENT stays quiet for 30 s.
-    out = server.call("execute", {"command": [sys.executable, "-c", SILENT], "idle_timeout": 3})
+    out = server.call("execute", {"command": [sys.executable, "-c", SILENT], "idle_timeout": idle})
     assert out["success"] is False and out["error_type"] == "idle_timeout", out
-    assert "asking" in out["stdout"] and "no output for 3 s" in out["hint"] and "process write" in out["hint"], out
-    assert time.monotonic() - started < 12 and _exec_entries(server) == []
-    # Output resets the clock: printing every 0.3 s for 5 s outlives a 3 s idle timeout (3, for the slow start).
+    assert "asking" in out["stdout"] and f"no output for {idle} s" in out["hint"], out
+    assert "process write" in out["hint"] and time.monotonic() - started < 4 * idle and _exec_entries(server) == []
+    # Output resets the clock: printing every 0.3 s for 2 s past the idle timeout outlives it.
     chatty = server.call("execute", {"command": [sys.executable, "-c", (
-        "import time\nfor n in range(17): print(n, flush=True); time.sleep(0.3)")], "inactivity_timeout": "3"})
+        f"import time\nfor n in range({int((idle + 2) / 0.3)}): print(n, flush=True); time.sleep(0.3)")],
+        "inactivity_timeout": str(idle)})
     assert chatty["success"] and chatty["error_type"] is None, chatty
 
 
