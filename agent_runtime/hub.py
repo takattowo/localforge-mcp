@@ -811,7 +811,7 @@ class Hub:
                 self._reaper.start()
         if replaced is not None:
             # Out of instances now, so the reaper would never stop it: close_all stops it or waits for this.
-            stopper = threading.Thread(target=self._stop_replaced, args=(replaced,), daemon=True)
+            stopper = threading.Thread(target=self._stop_replaced, args=(replaced,), name="localforge-hub-stop", daemon=True)
             # Added and started under one lock, so close_all never finds it unstarted.
             with self._lock:
                 if self._closed:  # close_all is done: nothing else would stop it

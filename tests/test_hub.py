@@ -815,7 +815,7 @@ def test_a_stopper_that_fails_to_start_stops_the_replaced_instance_inline(tmp_pa
 
     class Flaky(threading.Thread):
         def start(self):
-            if getattr(self._target, "__name__", "") == "_stop_replaced" and not failed:
+            if self.name == "localforge-hub-stop" and not failed:
                 failed.append(True)
                 raise RuntimeError("can't start new thread")
             super().start()
@@ -844,7 +844,7 @@ def test_a_replaced_instance_whose_inline_stop_failed_is_stopped_by_close_all(tm
 
     class Flaky(threading.Thread):
         def start(self):
-            if getattr(self._target, "__name__", "") == "_stop_replaced":
+            if self.name == "localforge-hub-stop":
                 raise RuntimeError("can't start new thread")
             super().start()
     monkeypatch.setattr(threading, "Thread", Flaky)
@@ -872,7 +872,7 @@ def test_close_all_stops_an_instance_a_call_is_just_replacing(tmp_path, monkeypa
             super().__init__(*args, **kwargs)
 
         def start(self):
-            if getattr(self._target, "__name__", "") == "_stop_replaced":
+            if self.name == "localforge-hub-stop":
                 started.append(self)
             super().start()
     monkeypatch.setattr(threading, "Thread", Held)
