@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
 @dataclass
@@ -164,3 +165,47 @@ def find_solution(root):
     # shortcut: the first by name when there are several; let the repo pick one if that comes up.
     found = sorted(p for p in Path(root).iterdir() if p.is_file() and p.suffix.lower() in (".sln", ".slnx"))
     return found[0] if found else None
+
+
+# --- URIs and positions ---
+
+def path_to_uri(path):
+    return Path(path).resolve().as_uri()
+
+
+def uri_key(uri):
+    """A file URI as a comparable path: servers answer with file:///d%3A/... for file:///D:/..."""
+    parts = urlsplit(uri)
+    if parts.scheme != "file":
+        return uri
+    path = unquote(parts.path)
+    if os.name == "nt":
+        if re.match(r"/[A-Za-z]:", path):
+            path = path[1:]
+        if parts.netloc:
+            path = f"//{parts.netloc}{path}"
+    return os.path.normcase(os.path.normpath(path))
+
+
+def utf16_column(line_text, char_index):
+    """The LSP (UTF-16) column of a str index."""
+    return len(line_text[:char_index].encode("utf-16-le")) // 2
+
+
+def char_index(line_text, utf16_col):
+    """The str index of an LSP (UTF-16) column; inside a surrogate pair, the char after it."""
+    units = 0
+    for i, ch in enumerate(line_text):
+        if units >= utf16_col:
+            return i
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(line_text)
+
+
+def find_symbol(line_text, symbol, occurrence=1):
+    """The str index of the occurrence-th whole-word symbol in line_text, or None."""
+    pattern = r"(?<![\w$])" + re.escape(symbol) + r"(?![\w$])"
+    for n, m in enumerate(re.finditer(pattern, line_text), 1):
+        if n == occurrence:
+            return m.start()
+    return None

@@ -150,3 +150,45 @@ def test_find_solution(tmp_path):
     assert lsp.find_solution(tmp_path) is None
     (tmp_path / "App.slnx").write_text("")
     assert lsp.find_solution(tmp_path) == tmp_path / "App.slnx"
+
+
+# --- URIs and positions ---
+
+def test_uri_round_trip(tmp_path):
+    f = tmp_path / "dir with space" / "a.py"
+    uri = lsp.path_to_uri(f)
+    assert uri.startswith("file:///") and "%20" in uri
+    assert lsp.uri_key(uri) == lsp.uri_key(lsp.path_to_uri(str(f)))
+    assert Path(lsp.uri_key(uri)) == Path(os.path.normcase(str(f.resolve())))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters and case folding are Windows only")
+def test_uri_key_windows_case_and_quoted_colon():
+    assert lsp.uri_key("file:///d%3A/Repo/Src/A.py") == lsp.uri_key("file:///D:/repo/src/a.py")
+    assert lsp.uri_key("file:///D:/repo/./src/../src/a.py") == "d:\\repo\\src\\a.py"
+
+
+def test_uri_key_leaves_other_schemes():
+    assert lsp.uri_key("untitled:Untitled-1") == "untitled:Untitled-1"
+
+
+def test_utf16_columns_with_emoji():
+    line = "a😀b = é😀😀x"
+    # a=0, 😀=1-2, b=3, ' '=4, '='=5, ' '=6, é=7, 😀=8-9, 😀=10-11, x=12
+    assert lsp.utf16_column(line, 2) == 3
+    assert lsp.utf16_column(line, line.index("x")) == 12
+    assert lsp.utf16_column(line, len(line)) == 13
+    for i in range(len(line) + 1):
+        assert lsp.char_index(line, lsp.utf16_column(line, i)) == i
+    assert lsp.char_index(line, 2) == 2  # inside the emoji's surrogate pair: the char after it
+    assert lsp.char_index(line, 99) == len(line)
+
+
+def test_find_symbol_whole_words_and_occurrence():
+    line = "foo = foobar(foo, _foo, foo)"
+    assert lsp.find_symbol(line, "foo") == 0
+    assert lsp.find_symbol(line, "foo", 2) == 13
+    assert lsp.find_symbol(line, "foo", 3) == 24
+    assert lsp.find_symbol(line, "foo", 4) is None
+    assert lsp.find_symbol(line, "foobar") == 6
+    assert lsp.find_symbol(line, "bar") is None
