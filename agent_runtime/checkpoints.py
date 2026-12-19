@@ -784,7 +784,8 @@ class CheckpointStore:
 
     def prune(self):
         """Drop whole groups, never part of one: first any group over max_bytes or MAX_ENTRIES on
-        its own, then those whose newest entry is past max_age_seconds (never the newest group, unless it alone is over the limit),
+        its own, then those whose newest entry is past max_age_seconds (never the newest group, unless it alone is
+        over the limit),
         then the oldest while the blobs they reference total over max_bytes or the entries number
         over MAX_ENTRIES, skipping any whose last entry was saved in the last minute and the group
         saved to last (a call may still be saving).
@@ -806,10 +807,11 @@ class CheckpointStore:
                 return g == order[-1] or mono - members[g][-1].get("_mono", float("-inf")) < 60
 
             cutoff = self.clock() - self.max_age_seconds
-            aged_busy = {g for g in order[:-1] if max(e["_ts"] for e in members[g]) < cutoff and busy(g)}
-            kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff or g in aged_busy] + order[-1:]
+            newest = {g: max(e["_ts"] for e in members[g]) for g in order[:-1]}
+            aged_busy = {g for g in order[:-1] if newest[g] < cutoff and busy(g)}
+            kept = [g for g in order[:-1] if newest[g] >= cutoff or g in aged_busy] + order[-1:]
             kept = [g for g in kept if not self._over_limits(members[g])]
-            aged_busy = any(g in aged_busy for g in kept)  # aged out once no longer busy: prune again then
+            retry_aged = any(g in aged_busy for g in kept)  # aged out once no longer busy: prune again then
             refs, sizes = {}, {}
             for g in kept:
                 for e in members[g]:
@@ -834,7 +836,7 @@ class CheckpointStore:
                 drop.add(g)
             # Busy groups kept the store over its limits, or kept an aged group: prune again once they stop being busy.
             over = total > self.max_bytes or count > MAX_ENTRIES
-            self._prune_at = now + 60 if (held and over) or aged_busy else None
+            self._prune_at = now + 60 if (held and over) or retry_aged else None
             keep = set(kept) - drop
             self._tally = {g: t for g, t in self._tally.items() if g in keep}
             kept = [e for e in self._entries.values() if e["group"] in keep]
