@@ -223,6 +223,33 @@ def test_map_leaves_out_files_the_read_policy_refuses(tmp_path):
     assert "left out 2 files the read policy refuses" in result["notes"]
 
 
+@needs_git
+def test_files_the_map_would_skip_never_reach_the_read_policy(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_repo(repo, ["one"])  # no .gitignore: git lists node_modules
+    (repo / "app.py").write_text("def start_app():\n    pass\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "lib.js").write_text("function vendored() {}\n")
+    for i in range(30):
+        package = repo / "node_modules" / f"pkg{i}"
+        package.mkdir(parents=True)
+        for j in range(2):
+            (package / f"m{j}.js").write_text("function f() {}\n")
+    server = make(tmp_path)
+    asked, real = [], server.cap.paths.resolve
+
+    def spy(value, **kwargs):
+        asked.append(str(value))
+        return real(value, **kwargs)
+
+    monkeypatch.setattr(server.cap.paths, "resolve", spy)
+    result = _map(server, repo)
+    assert result["files_total"] == 1 and "start_app" in result["text"]
+    assert "1 vendored files left out" in result["notes"]
+    assert [path for path in asked if "node_modules" in path or "vendor" in path] == []
+
+
 @pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
 def test_map_does_not_follow_a_junction_out_of_the_read_roots(tmp_path):
     outside = tmp_path / "outside"

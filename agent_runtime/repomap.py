@@ -372,7 +372,8 @@ def _git_files(root):
     return sorted({n for n in p.stdout.decode("utf-8", "replace").split("\0") if n})
 
 
-def _walk_files(root):
+def walk_files(root):
+    """Every file under root, relative (os.sep), pruning SKIP_DIRS."""
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
@@ -430,8 +431,17 @@ def _list_files(root, files, notes):
             notes.append(f"ignored {outside} files outside the root")
     else:
         names = _git_files(root)
-        if names is None:
-            names = _walk_files(root)
+    return list_files(root, names)
+
+
+def list_files(root, names=None):
+    """The files a map of root would read, as sorted relative `/` paths, and how many were vendored.
+
+    names: relative paths to choose from, such as a git listing; None walks root. Only source files
+    are kept, outside ALWAYS_SKIP folders and not vendored.
+    """
+    if names is None:
+        names = walk_files(root)
     seen, out, vendored = set(), [], 0
     for name in names:
         rel = name.replace("\\", "/")

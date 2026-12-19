@@ -1232,12 +1232,10 @@ class Capabilities:
                     names = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
             except (OSError, subprocess.TimeoutExpired, RuntimeFault):
                 pass
-        if names is None:
-            names = [name.replace(os.sep, "/") for name in repomap._walk_files(str(root))]
+        # Only the files a map would read go on, so the rest cost nothing below.
+        names, vendored = repomap.list_files(str(root), names)
         folders, kept, refused, linked = {}, [], 0, 0
         for name in names:
-            if os.path.splitext(name)[1].lower() not in repomap.SOURCE_EXTS:
-                continue
             parent, _, base = name.rpartition("/")
             if parent not in folders:
                 try:
@@ -1254,7 +1252,7 @@ class Capabilities:
                 refused += 1
             else:
                 kept.append(name)
-        notes = []
+        notes = [f"{vendored} vendored files left out"] if vendored else []
         if refused:
             notes.append(f"left out {refused} files the read policy refuses")
         if linked:
