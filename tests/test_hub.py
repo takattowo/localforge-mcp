@@ -866,7 +866,7 @@ def test_close_all_stops_an_instance_a_call_is_just_replacing(tmp_path, monkeypa
 
     class Held(real_thread):
         def __init__(self, *args, **kwargs):
-            if getattr(kwargs.get("target"), "__name__", "") == "_stop_replaced":
+            if kwargs.get("name") == "localforge-hub-stop":
                 entered.set()  # out of instances, its stopper not yet registered
                 release.wait(10)
             super().__init__(*args, **kwargs)
