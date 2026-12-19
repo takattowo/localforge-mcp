@@ -65,11 +65,22 @@ def test_map_outlines_a_folder_and_leaves_the_cwd(tmp_path):
     assert server.call("workspace", {"action": "get"})["cwd"] == before
 
 
-def test_map_defaults_to_the_cwd(tmp_path):
+def test_map_defaults_to_the_cwd_while_require_absolute_paths_is_off(tmp_path):
     repo = _repo(tmp_path / "repo")
-    server = make(tmp_path)
+    server = make(tmp_path, require_absolute_paths=False)
     server.call("workspace", {"action": "set_cwd", "path": str(repo)})
     assert server.call("workspace", {"action": "map"})["root"] == str(repo.resolve())
+
+
+def test_map_needs_an_absolute_path_while_require_absolute_paths_is_on(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    server = make(tmp_path, require_absolute_paths=True)
+    server.call("workspace", {"action": "set_cwd", "path": str(tmp_path)})
+    for arguments in ({}, {"path": "repo"}):
+        with pytest.raises(RuntimeFault, match="workspace map needs an absolute path ") as caught:
+            server.call("workspace", {"action": "map", **arguments})
+        assert caught.value.code == "relative_path"
+    assert _map(server, repo)["root"] == str(repo.resolve())
 
 
 def test_map_path_goes_through_the_read_policy(tmp_path):

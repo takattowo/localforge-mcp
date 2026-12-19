@@ -59,7 +59,8 @@ SWITCH_OFF_INSTRUCTIONS = (
 
 # Added to the instructions when require_absolute_paths is on.
 ABSOLUTE_RULE = ("Name every location with an absolute path/cwd: absolute paths, or relative ones plus an absolute "
-                 "cwd argument (filesystem, search, each multi_search entry, git, execute, process start); the "
+                 "cwd argument (filesystem, search, each multi_search entry, git, execute, process start; "
+                 "workspace map takes an absolute path); the "
                  "runtime cwd is shared by every chat. ")
 
 def _location_fault(name, args, mode, where=None):
@@ -77,6 +78,8 @@ def _location_fault(name, args, mode, where=None):
             return None
         keys = ("cwd",) if args.get("cwd") is not None else (
             ("path", "destination") if name == "filesystem" and action in ("copy", "move") else ("path",))
+    elif name == "workspace" and action == "map":
+        keys = ("path",)  # no cwd argument here
     elif mode not in ("READ_ONLY", "WORKSPACE") and (name in ("git", "execute") or (name == "process" and action == "start")):
         keys = ("cwd",)
     else:
@@ -89,7 +92,8 @@ def _location_fault(name, args, mode, where=None):
         if not isinstance(value, str) or not Path(value).is_absolute():
             where = where or (f"{name} {action}" if action else name)
             got = "none given" if value is None else f"got {value!r}"
-            need = "an absolute cwd" if key == "cwd" else f"an absolute {key}, or an absolute cwd"
+            need = "an absolute cwd" if key == "cwd" else f"an absolute {key}" + (
+                "" if name == "workspace" else ", or an absolute cwd")
             return RuntimeFault("relative_path",
                                 f"{where} needs {need} ({got}): the runtime cwd is shared by every chat and "
                                 "task, so a relative one could reach another repo")
@@ -369,7 +373,7 @@ def _coerce_fields(properties, args, prefix, errors):
 SCHEMAS = {
     "workspace": {"type": "object", "properties": {
         "action": {"enum": ["get", "set_cwd", "map"], "description": "get returns roots and Git root, plus, in a Git repo, branch, dirty (git status --porcelain lines, repo-root relative, at most 50) and recent_commits (last 5), left out when the mode forbids running git; set_cwd changes runtime directory; map outlines the folder at path."},
-        "path": {"type": "string", "description": "Directory for set_cwd, relative to cwd or absolute, must resolve inside read roots; for map, the folder to outline (default the cwd)."},
+        "path": {"type": "string", "description": "Directory for set_cwd, relative to cwd or absolute, must resolve inside read roots; for map, the absolute folder to outline (the cwd if left out while require_absolute_paths is off)."},
         "budget_tokens": {"type": "integer", "description": "map: size of the outline in tokens, about 4 characters each (default 1000, 100 to 8000)."},
         "focus": {"type": "array", "items": {"type": "string"}, "description": "map: paths (relative to the mapped folder, or absolute) or names to rank first, such as the file you are about to change or an entry point like Program.cs."}}, "required": ["action"]},
     "filesystem": {"type": "object", "properties": {
@@ -515,7 +519,7 @@ SCHEMAS = {
         "required": ["action"]},
 }
 DESCRIPTIONS = {
-    "workspace": "Inspect workspace, Git root and repo state (branch, dirty, recent_commits; not in modes that forbid running git), or change runtime current directory. Call get once at the start of a task: it also returns the project's AGENTS.md/CLAUDE.md rules (project_instructions, from the Git root down to the cwd, outermost first), which you must follow; set_cwd returns them for the new folder too. map returns a ranked outline of the folder at path (default the cwd): the files other code depends on most, each with its key classes and functions and their line numbers (12│def f():), fitted to budget_tokens (default 1000). Use it first in an unfamiliar repo, before searching. Python is read exactly, other languages by line patterns. truncated and notes say what was left out (budget, time limit, file cap, big or unparsable files), and a last line … +N files and M symbols not shown says how much. A huge repo can take about 20 s and still be cut: pass a subfolder as path. An entry point few files refer to (Program.cs, main.py) ranks low: pass it in focus.",
+    "workspace": "Inspect workspace, Git root and repo state (branch, dirty, recent_commits; not in modes that forbid running git), or change runtime current directory. Call get once at the start of a task: it also returns the project's AGENTS.md/CLAUDE.md rules (project_instructions, from the Git root down to the cwd, outermost first), which you must follow; set_cwd returns them for the new folder too. map returns a ranked outline of the absolute folder at path: the files other code depends on most, each with its key classes and functions and their line numbers (12│def f():), fitted to budget_tokens (default 1000). Use it first in an unfamiliar repo, before searching. Python is read exactly, other languages by line patterns. truncated and notes say what was left out (budget, time limit, file cap, big or unparsable files), and a last line … +N files and M symbols not shown says how much. A huge repo can take about 20 s and still be cut: pass a subfolder as path. An entry point few files refer to (Program.cs, main.py) ranks low: pass it in focus.",
     "filesystem": "Policy-checked real filesystem operations: line or byte reads, viewing images, the text of PDF, Word (.docx) and PowerPoint (.pptx) files by page, paginated lists, atomic writes, guarded text replacement, multi_edit for several exact replacements per file (all-or-nothing), policy-checked copy. Edits return a short diff (and a check result when edit_checks is configured), so no re-read is needed to confirm them, plus changed_since_read and a note when the file changed on disk since LocalForge last read or wrote it; a missed old_text gets the closest lines in the error, to retry from, and a missing path gets similar names (a relative one that exists from the Git root is read from there, with a note). Never edit files via execute, process, or scripts; use write, replace_text, multi_edit, and apply_patch.",
     "search": "Repository text or filename search with glob filters, default ignores, and context lines. Content matches come grouped by file: results [{path, matches: [{line, text, before?, after?}]}] plus match_count; max_results counts matches; a cut page is spread round-robin across files (spread, total_matches). For an overview pass count (per-file counts, no lines); for complete pages pass offset (0, then each next_offset: path order, no spread); max_per_file caps each file (more_in_file); multiline lets a regex span lines (end_line); files_only with sort mtime lists the newest files first. Result paths under the call's cwd (else the runtime cwd) are relative to it, unless require_absolute_paths is on (default): then absolute. Several searches: use multi_search (or batch) in one call, not one search per turn.",
     "git": "Common structured Git operations plus a generic argument-array action. Anything beyond the presets goes through run, e.g. {\"action\": \"run\", \"args\": [\"commit\", \"-m\", \"fix parser\", \"--\", \"src/parser.py\"]}. Stage explicit files only; git add -A / --all / . is blocked. git never prompts: GIT_EDITOR is true, so commit needs -m.",
