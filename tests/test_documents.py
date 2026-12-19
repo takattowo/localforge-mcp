@@ -455,6 +455,26 @@ def test_docx_broken_header_is_noted_on_page_1(tmp_path):
     assert extract(path, pages="3")["notes"] == []
 
 
+def test_docx_header_lines_are_cut_deduped_on_full_text_and_capped(tmp_path):
+    long = "word " * 100
+    parts = {"rId1": ("header", wp(long + "A")), "rId2": ("header", wp(long + "B")),
+             **{f"f{i}": ("footer", wp(f"foot {i}")) for i in range(7)}, "f7": ("footer", wp("foot 0"))}
+    sect = "<w:sectPr>" + "".join(hdr_ref(rid, kind) for rid, (kind, _) in parts.items()) + "</w:sectPr>"
+    r = extract(hdr_docx(tmp_path, wp("body") + sect, parts))
+    cut = "[header] " + ("word " * 60).rstrip() + "\u2026"  # A and B differ past the cut: both kept
+    assert body_of(r).split("\n") == [cut, cut, "[footer] foot 0", "[footer] foot 1", "[footer] foot 2",
+                                      "[footer] foot 3", "(+3 more header/footer lines)", "body"]
+
+
+def test_docx_header_text_is_collected_only_up_to_the_cut(tmp_path, monkeypatch):
+    parts = {"rId1": ("header", "".join(wp(f"para {i}") for i in range(1000)))}
+    flat, real = [], documents._flat
+    monkeypatch.setattr(documents, "_flat", lambda p: flat.append(1) or real(p))
+    r = extract(hdr_docx(tmp_path, wp("body") + f"<w:sectPr>{hdr_ref('rId1')}</w:sectPr>", parts))
+    assert body_of(r).startswith("[header] para 0 para 1 ") and body_of(r).endswith("\u2026\nbody")
+    assert len(flat) < 100
+
+
 def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
          + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'

@@ -33,6 +33,7 @@ MAX_PAGES = 20                       # most pages (slides) one call returns
 MAX_MEMBER_BYTES = 50 * 1024 * 1024  # largest uncompressed zip member we read
 MIN_CHARS = 100                      # smallest max_chars; room for a marker plus text
 TIME_BUDGET_SECONDS = 10             # a call stops between pages once it has run this long
+HEADER_CHARS, HEADER_LINES = 300, 6  # a docx header/footer line's length, and how many come before page 1
 _clock = time.monotonic              # tests swap in a fake clock
 
 
@@ -410,7 +411,8 @@ def _docx_notes(zf, part, tag, heading):
 
 
 def _part_text(zf, part):
-    """A header or footer part's text on one line, its field results dropped."""
+    """(text, cut): a header or footer part's text on one line, its field results dropped,
+    collected paragraph by paragraph only until it passes HEADER_CHARS (cut is then True)."""
     root = _xml(zf, part)
     for parent in list(root.iter()):
         inside = False  # between a complex field's separate and end: its result
@@ -419,7 +421,12 @@ def _part_text(zf, part):
             inside = "separate" in chars or (inside and "end" not in chars)
             if _local(c) == "fldSimple" or (inside and not chars):
                 parent.remove(c)
-    return re.sub(r"\s+", " ", " ".join(_flat(p) for p in _cell_paras(root))).strip()[:300]
+    text = ""
+    for p in _cell_paras(root):
+        text = re.sub(r"\s+", " ", text + " " + _flat(p)).strip()
+        if len(text) > HEADER_CHARS:
+            return text, True
+    return text, False
 
 
 def _header_lines(zf, sects, bad):
@@ -433,7 +440,7 @@ def _header_lines(zf, sects, bad):
     except Exception:  # side parts: damage (RecursionError too) costs a note, not the body
         bad.append("headers couldn't be read")
         return lines
-    parts = {}  # (kind, part) once each, in order: sections often share one header
+    parts, seen = {}, set()  # parts: (kind, part) once each, in order: sections often share one header
     for ref in (r for s in sects for r in s):
         kind = {"headerReference": "header", "footerReference": "footer"}.get(_local(ref))
         rel = rels.get(_attr(ref, "id")) if kind else None
@@ -441,14 +448,17 @@ def _header_lines(zf, sects, bad):
             parts[(kind, rel[1])] = None
     for kind, part in parts:
         try:
-            text = _part_text(zf, part)
+            text, cut = _part_text(zf, part)
         except OSError:
             raise
         except Exception:
             bad.append(f"a {kind} couldn't be read")
             continue
-        if text and f"[{kind}] {text}" not in lines:
-            lines.append(f"[{kind}] {text}")
+        if text and (kind, text) not in seen:  # the text as collected, before the cut
+            seen.add((kind, text))
+            lines.append(f"[{kind}] " + (text[:HEADER_CHARS].rstrip() + "\u2026" if cut else text))
+    if len(lines) > HEADER_LINES:
+        lines[HEADER_LINES:] = [f"(+{len(lines) - HEADER_LINES} more header/footer lines)"]
     return lines
 
 
