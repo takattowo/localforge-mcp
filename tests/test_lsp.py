@@ -1075,6 +1075,32 @@ def test_calls_with_nothing_to_prepare(manager, tmp_path):
     assert not logged(tmp_path, "callHierarchy/incomingCalls")
 
 
+def test_closing_a_document_drops_its_diagnostics(manager, tmp_path):
+    diag = {"range": rng(0, 0), "message": "bad", "severity": 1}
+    spec = fake_spec(tmp_path, send_on={"textDocument/didOpen": [publish("$uri", "$version", [diag])]})
+    m = manager({"python": spec}, max_open=1)
+    a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
+    wait_until(lambda: m.sync(a)["status"] == "ok")
+    client = m.client_for(a)
+    key = lsp.uri_key(lsp.path_to_uri(a))
+    assert client.wait_for(lambda: key in client.diagnostics, 5)
+    m.sync(b)  # closes a
+    assert key not in client.diagnostics
+    assert client.wait_for(lambda: lsp.uri_key(lsp.path_to_uri(b)) in client.diagnostics, 5)
+
+
+def test_files_changed_reaches_servers_whose_root_holds_the_file(manager, tmp_path):
+    ws1, ws2 = tmp_path / "one", tmp_path / "two"
+    a, b = touch(ws1 / "a.py"), touch(ws2 / "b.py")
+    m = manager({"python": fake_spec(tmp_path)}, [ws1, ws2])
+    ok(m, a)
+    m.files_changed([(a, 2), (b, 1), (ws1 / "gone.py", 3)])
+    wait_until(lambda: logged(tmp_path, "workspace/didChangeWatchedFiles"))
+    assert logged(tmp_path, "workspace/didChangeWatchedFiles")[0]["params"] == {"changes": [
+        {"uri": lsp.path_to_uri(a), "type": 2}, {"uri": lsp.path_to_uri(ws1 / "gone.py"), "type": 3}]}
+    assert m.client_for(b) is None and m.client_for(a) is not None
+
+
 def test_one_restart_after_a_crash_then_failed_until_restart(manager, tmp_path):
     m = manager({"python": fake_spec(tmp_path, crash_after=2, stderr=["boom"])})  # dies on the didOpen
     a = touch(tmp_path / "a.py", "foo\n")

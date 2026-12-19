@@ -833,6 +833,12 @@ def _has_marker(folder, marker):
     return (folder / marker).exists()
 
 
+def _close_doc(client, uri):
+    client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+    with client.changed:  # the reader thread writes diagnostics under this lock
+        client.diagnostics.pop(uri_key(uri), None)
+
+
 class _Server:
     """The manager's record of one (language, root) server."""
 
@@ -1066,6 +1072,27 @@ class LspManager:
                     return dict(s.docs[key])
         return None
 
+    def client_for(self, path):
+        """The running LspClient serving path, or None; part C reads diagnostics through it."""
+        spec, root = self.route(path)
+        if spec is None:
+            return None
+        with self._lock:
+            s = self._servers.get((spec.language, _key(root)))
+            return s.client if s is not None and s.state == "running" else None
+
+    def files_changed(self, changes):
+        """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted."""
+        with self._lock:
+            running = [(s.root, s.client) for s in self._servers.values() if s.client and s.state == "running"]
+        for root, client in running:
+            events = [{"uri": path_to_uri(p), "type": kind} for p, kind in changes if _inside(p, root)]
+            if events:
+                try:
+                    client.notify("workspace/didChangeWatchedFiles", {"changes": events})
+                except LspError:
+                    pass  # a dead client restarts on its next use
+
     def _read(self, path):
         """path's text as servers see it (UTF-8, BOM stripped); when unreadable, close it where open and refuse."""
         try:
@@ -1076,7 +1103,7 @@ class LspManager:
                 for s in self._servers.values():
                     if s.docs.pop(key, None) is not None and s.client is not None:
                         try:
-                            s.client.notify("textDocument/didClose", {"textDocument": {"uri": path_to_uri(path)}})
+                            _close_doc(s.client, path_to_uri(path))
                         except LspError:
                             pass
             raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
@@ -1097,7 +1124,7 @@ class LspManager:
                 doc = s.docs[key] = {"uri": uri, "version": 1, "hash": digest, "text": text}
                 while len(s.docs) > self.max_open:
                     _, old = s.docs.popitem(last=False)
-                    client.notify("textDocument/didClose", {"textDocument": {"uri": old["uri"]}})
+                    _close_doc(client, old["uri"])
             elif doc["hash"] != digest:
                 doc.update(version=doc["version"] + 1, hash=digest, text=text)
                 client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": doc["version"]},
