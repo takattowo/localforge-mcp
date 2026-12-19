@@ -12,6 +12,7 @@ import heapq
 import math
 import os
 import re
+import stat
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -337,10 +338,12 @@ def _fetch(root, cache, max_file_bytes, rel):
     """Stat a file and read it unless the cache already has it. Runs in a reader thread."""
     full = os.path.join(root, rel)
     try:
-        st = os.stat(full)
+        st = os.lstat(full)  # never follow a link out of the tree
+        if not stat.S_ISREG(st.st_mode):
+            return rel, "special", None, None, None
         if st.st_size > max_file_bytes:
             return rel, "big", None, None, None
-        key = (full, st.st_mtime_ns, st.st_size)
+        key = (os.path.normcase(full), st.st_mtime_ns, st.st_size)
         hit = cache.get(key) if cache is not None else None
         if hit is not None:
             return rel, "ok", key, hit, None
@@ -350,11 +353,18 @@ def _fetch(root, cache, max_file_bytes, rel):
         return rel, "skip", None, None, None
 
 
+def _as_list(value):
+    """A single str or PathLike is one entry, not a sequence of characters."""
+    if value is None:
+        return []
+    return [value] if isinstance(value, (str, os.PathLike)) else list(value)
+
+
 def _list_files(root, files, notes):
-    """Relative `/` paths of the source files to map."""
+    """Relative `/` paths of the source files to map, sorted."""
     if files is not None:
         names, outside = [], 0
-        for f in files:
+        for f in _as_list(files):
             try:
                 rel = os.path.relpath(os.path.join(root, os.fspath(f)), root)
             except ValueError:
@@ -375,7 +385,7 @@ def _list_files(root, files, notes):
         if _ext(rel) in SOURCE_EXTS and rel not in seen:
             seen.add(rel)
             out.append(rel)
-    return out
+    return sorted(out)
 
 
 # --- ranking -------------------------------------------------------------
@@ -414,7 +424,12 @@ _TESTY = re.compile(r"(?:^|/)(?:tests?|__tests__|specs?)/|(?:^|/)test_[^/]*$|[._
 TEST_WEIGHT = 0.2     # test files get a smaller share of the teleport vector
 
 
+def _fold(path):
+    return os.path.normcase(path).replace("\\", "/")
+
+
 def _focus_path_match(rel, entry):
+    rel, entry = _fold(rel), _fold(entry)
     return rel == entry or rel.startswith(entry + "/") or rel.endswith("/" + entry)
 
 
@@ -472,7 +487,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     truncated = False
 
     # Focused paths are scanned first, so a time cut loses the least useful files.
-    focus_entries = [_norm_focus(root, str(f)) for f in (focus or []) if str(f).strip()]
+    focus_entries = [_norm_focus(root, os.fspath(f)) for f in _as_list(focus) if os.fspath(f).strip()]
     focus_paths = {rel for rel in found if any(_focus_path_match(rel, e) for e in focus_entries)}
     # shortcut: shallow files first, so a time or file-cap cut keeps the top of the tree; not smarter than that.
     rest = sorted((r for r in found if r not in focus_paths), key=lambda r: (r.count("/"), r)) if files is None else \
@@ -484,7 +499,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
         notes.append(f"file cap: mapped {max_files} of {files_total} files")
 
     rows, defs_of, refs_of = [], [], []
-    parsed_now, too_big, errors, time_cut = 0, [], [], False
+    parsed_now, too_big, errors, time_cut, special = 0, [], [], False, 0
     fetch = partial(_fetch, root, cache, max_file_bytes)
     # Reads wait on the disk (and virus scanners), so a few threads read ahead while this thread parses.
     with ThreadPoolExecutor(READ_THREADS) as pool:
@@ -497,6 +512,9 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
                     break
                 if status == "big":
                     too_big.append(rel)
+                    continue
+                if status == "special":
+                    special += 1
                     continue
                 if status == "skip":
                     continue
@@ -517,6 +535,8 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
         notes.append(f"scanned {n} of {files_total} files in the time budget ({time_budget_seconds:g}s)")
     if too_big:
         notes.append(f"skipped {len(too_big)} files over the size limit ({max_file_bytes} bytes): " + ", ".join(too_big[:3]))
+    if special:
+        notes.append(f"skipped {special} links or special files")
     if errors:
         notes.append(f"skipped {len(errors)} unparsable files: " + "; ".join(errors[:5]) + (f"; +{len(errors) - 5} more" if len(errors) > 5 else ""))
 

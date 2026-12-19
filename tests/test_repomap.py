@@ -1,4 +1,5 @@
 """The repo map: a ranked, token-budgeted outline of a repo's files and their definitions."""
+import os
 import shutil
 import subprocess
 import textwrap
@@ -204,6 +205,54 @@ def test_git_repo_uses_ls_files(tmp_path):
     subprocess.run(["git", "add", "--", "tracked.py"], cwd=tmp_path, check=True)
     res = build_map(tmp_path)
     assert sorted(paths(res)) == ["tracked.py", "untracked.py"]
+
+
+TWO = {"src/a.py": "def alpha(): pass\n", "src/b.py": "def beta(): pass\n", "lib/c.py": "def gamma(): pass\n"}
+
+
+def test_a_single_string_focus_or_files_is_one_path(tmp_path):
+    write(tmp_path, TWO)
+    assert paths(build_map(tmp_path, focus="src/b.py"))[0] == "src/b.py"
+    assert not build_map(tmp_path, focus="src/b.py")["notes"]
+    assert paths(build_map(tmp_path, files="src/a.py")) == ["src/a.py"]
+    assert paths(build_map(tmp_path, files=tmp_path / "src" / "a.py")) == ["src/a.py"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive paths are a Windows thing")
+def test_focus_ignores_case_on_windows(tmp_path):
+    write(tmp_path, TWO)
+    res = build_map(tmp_path, focus=["SRC/B.PY"])
+    assert paths(res)[0] == "src/b.py" and not res["notes"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive paths are a Windows thing")
+def test_cache_is_shared_across_root_spellings(tmp_path):
+    write(tmp_path, TWO)
+    cache = {}
+    assert build_map(str(tmp_path).upper(), cache=cache)["files_parsed"] == 3
+    assert build_map(str(tmp_path).lower(), cache=cache)["files_parsed"] == 0
+
+
+def test_files_order_does_not_change_the_map(tmp_path):
+    write(tmp_path, TWO)
+    one = build_map(tmp_path, files=["src/a.py", "src/b.py", "lib/c.py"])
+    two = build_map(tmp_path, files=["lib/c.py", "src/b.py", "src/a.py"])
+    assert one["text"] == two["text"] and paths(one) == paths(two)
+
+
+def test_links_and_folders_are_skipped_and_counted(tmp_path):
+    write(tmp_path, {"real.py": "def real_one(): pass\n"})
+    (tmp_path / "folder.py").mkdir()
+    res = build_map(tmp_path, files=["real.py", "folder.py"])
+    assert paths(res) == ["real.py"]
+    assert any("1 links or special files" in n for n in res["notes"])
+    try:
+        os.symlink(tmp_path / "real.py", tmp_path / "link.py")
+    except (OSError, NotImplementedError):
+        pytest.skip("this OS won't create a symlink here")
+    res = build_map(tmp_path, files=["real.py", "link.py"])
+    assert paths(res) == ["real.py"]
+    assert any("1 links or special files" in n for n in res["notes"])
 
 
 # --- extraction ----------------------------------------------------------
