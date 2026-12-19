@@ -23,6 +23,8 @@ def make(tmp, mode="DEVELOPMENT", network="unrestricted", **kwargs):
     # And backups out of the real user folder and out of tmp.
     kwargs.setdefault("checkpoint_dir", str(Path(tmp).parent / (Path(tmp).name + "-ck")))
     kwargs.setdefault("advanced_features", True)
+    # No language servers unless a test asks (and carries the lsp mark, see conftest).
+    kwargs.setdefault("lsp", False)
     # Most tests call with paths relative to tmp; the shared-cwd guard has its own tests.
     kwargs.setdefault("require_absolute_paths", False)
     cfg = Config(str(tmp), mode=mode, allowed_read_roots=[str(tmp)], allowed_write_roots=[str(tmp)],
@@ -4255,7 +4257,7 @@ def test_server_children_print_unicode(tmp_path):
     text = "x \u00e9 \u65e5\u672c x"
     config = tmp_path / "lf.json"
     config.write_text(json.dumps({"workspace_root": str(tmp_path), "spill_dir": str(tmp_path / "spill"),
-                                  "checkpoint_dir": str(tmp_path / "ck")}))
+                                  "checkpoint_dir": str(tmp_path / "ck"), "lsp": False}))
     err_path = tmp_path / "server.err"
     err_file = open(err_path, "wb")
     try:

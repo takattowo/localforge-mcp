@@ -13,8 +13,9 @@ TOKEN = "test-token_0123456789"
 
 
 def _start(folder, token, port=0, **extra):
-    # Backups stay in the test folder, not the real user folder.
-    config = {"workspace_root": str(folder), "spill_dir": str(folder / "spill"), "checkpoint_dir": str(folder / "ck"), **extra}
+    # Backups stay in the test folder, not the real user folder; no language servers.
+    config = {"workspace_root": str(folder), "spill_dir": str(folder / "spill"), "checkpoint_dir": str(folder / "ck"),
+              "lsp": False, **extra}
     if token is not None:
         config["http_token"] = token
     (folder / "lf.json").write_text(json.dumps(config))

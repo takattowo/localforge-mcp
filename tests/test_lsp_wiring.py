@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 from agent_runtime.config import Config
+from agent_runtime.server import Server
+from test_runtime import make
 
 
 def load(tmp_path, **keys):
@@ -42,3 +44,15 @@ def test_config_lsp_defaults_and_expanded_paths(tmp_path):
     home = Path("~").expanduser()
     assert cfg.lsp_opt_in == {"csharp": [str(home / "repo")]} and cfg.lsp_overrides == {"python": str(home / "bp.exe")}
     assert cfg.lsp_tsserver == str(home / "tsserver.js") and cfg.lsp_edit_wait == {"python": 4.5}
+
+
+def test_tests_build_servers_with_lsp_off(tmp_path):
+    assert make(tmp_path).cfg.lsp is False
+    assert make(tmp_path, lsp=True).cfg.lsp is False  # only the lsp mark turns it on
+    assert Server(Config(str(tmp_path))).cfg.lsp is False
+
+
+@pytest.mark.lsp
+def test_a_test_marked_lsp_may_turn_it_on(tmp_path):
+    assert make(tmp_path).cfg.lsp is False
+    assert make(tmp_path, lsp=True).cfg.lsp is True
