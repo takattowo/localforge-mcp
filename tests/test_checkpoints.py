@@ -279,25 +279,21 @@ def test_keys_ignore_case_on_windows(store, work):
 
 
 class Clock:
-    """The store's wall clock (now) and time.monotonic (mono). A step back moves only now."""
-    patch = None  # the running test's monkeypatch, set by the autouse fixture below
+    """The store's wall clock (now) and monotonic source (mono). A step back moves only now."""
 
     def __init__(self, now=4_000_000_000.0):  # past any real file time, for the 1-hour blob rule
         self.now = now
         self.mono = 1000.0
-        Clock.patch.setattr(checkpoints.time, "monotonic", lambda: self.mono)
 
     def __call__(self):
         return self.now
 
+    def monotonic(self):
+        return self.mono
+
     def advance(self, seconds):
         self.now += seconds
         self.mono += seconds
-
-
-@pytest.fixture(autouse=True)
-def _clock_patch(monkeypatch):
-    Clock.patch = monkeypatch
 
 
 DAY = 86400
@@ -305,7 +301,7 @@ DAY = 86400
 
 def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
     old, shared, new = work / "old.txt", work / "shared.txt", work / "new.txt"
     old.write_bytes(b"old only")
     shared.write_bytes(b"both")
@@ -326,14 +322,14 @@ def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
     clock.advance(DAY)
     store.prune()
     store.close()
-    again = CheckpointStore(tmp_path / "ck", clock=clock)
+    again = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
     assert [e["undone"] for e in again.list(path=new) if e["action"] != "restore"] == [True]
     assert again.list(path=shared)[0]["id"] == keep_shared["id"]
 
 
 def test_prune_drops_the_oldest_entries_past_the_size_limit(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     saved = []
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
@@ -347,7 +343,7 @@ def test_prune_drops_the_oldest_entries_past_the_size_limit(tmp_path, work):
 
 def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, monkeypatch):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
@@ -367,7 +363,7 @@ def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, m
 
 def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock, monotonic=clock.monotonic)
     groups = []
     for tag, count, size in (("big", 5, 30), ("small", 5, 10), ("newest", 1, 10)):
         group = store.begin()
@@ -385,7 +381,7 @@ def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
 
 def test_prune_drops_even_the_newest_group_once_it_alone_is_over_max_bytes(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock, monotonic=clock.monotonic)
     older, newest = store.begin(), store.begin()
     (work / "old").write_bytes(b"o" * 10)
     store.save(work / "old", group=older, action="write")
@@ -404,7 +400,7 @@ def test_prune_drops_even_the_newest_group_once_it_alone_is_over_max_bytes(tmp_p
 
 def test_an_oversized_newest_group_does_not_take_older_groups_with_it(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock, monotonic=clock.monotonic)
     (work / "old").write_bytes(b"o" * 10)
     older = store.save(work / "old", group=store.begin(), action="write")
     clock.advance(1)
@@ -431,7 +427,8 @@ def test_a_save_that_would_put_its_group_over_max_bytes_is_skipped_so_prune_neve
 
 def test_a_prune_for_space_leaves_a_group_still_being_saved_whole(tmp_path, work, monkeypatch):
     monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
-    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=Clock())
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock, monotonic=clock.monotonic)
     a, b = store.begin(), store.begin()
     for name, group, size in (("a1", a, 600), ("b1", b, 500), ("a2", a, 100)):
         (work / name).write_bytes(name.encode() * (size // 2))
@@ -475,7 +472,7 @@ def test_a_restore_counts_only_the_files_it_must_back_up_against_max_bytes(tmp_p
 def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch):
     monkeypatch.setattr(checkpoints, "MAX_ENTRIES", 3)
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
     (work / "a").write_bytes(b"a")
     groups = []
     for count in (2, 1, 2):
@@ -570,7 +567,8 @@ def test_restore_writes_nothing_when_a_parent_folder_is_now_a_file(store, work):
 
 def test_a_prune_due_during_a_group_restore_waits_until_it_ends(tmp_path, work, monkeypatch):
     monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
-    store = CheckpointStore(tmp_path / "ck", max_bytes=12, clock=Clock())  # blobs look old enough to sweep
+    clock = Clock()  # blobs look old enough to sweep
+    store = CheckpointStore(tmp_path / "ck", max_bytes=12, clock=clock, monotonic=clock.monotonic)
     files = [work / f"f{i}" for i in range(3)]
     group = store.begin()
     for i, f in enumerate(files):
@@ -584,7 +582,7 @@ def test_a_prune_due_during_a_group_restore_waits_until_it_ends(tmp_path, work, 
 @pytest.mark.parametrize("how", ["restore", "undo"])
 def test_a_prune_between_picking_a_restore_target_and_writing_it_waits(tmp_path, work, monkeypatch, how):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
     f = work / "new.txt"
     made = edit(store, f, b"made")  # existed: False, so a dropped entry has no blob to miss
     clock.advance(8 * DAY)  # its group is past the age limit now
@@ -855,16 +853,16 @@ def test_a_restore_retries_when_windows_briefly_holds_the_file(store, work, monk
 
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
     (work / "a").write_bytes(b"a")
     store.save(work / "a", group=store.begin(), action="write")
     kept = store.save(work / "a", group=store.begin(), action="write")
     clock.advance(8 * DAY)
     store.close()
-    reopened = CheckpointStore(tmp_path / "ck", clock=clock)
+    reopened = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
     assert [e["id"] for e in reopened.list()] == [kept["id"]]  # the newest group always stays
     reopened.close()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=4, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=4, clock=clock, monotonic=clock.monotonic)
     for i in range(199):
         (work / "a").write_bytes(b"x%d" % i)
         last = store.save(work / "a", group=store.begin(), action="write")
@@ -1355,7 +1353,7 @@ def test_restore_size_check_stops_hashing_once_it_is_over_the_limit(tmp_path, wo
 
 def test_prune_drops_groups_stamped_in_the_future_once_a_minute_has_passed(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
@@ -1368,7 +1366,7 @@ def test_prune_drops_groups_stamped_in_the_future_once_a_minute_has_passed(tmp_p
 
 def test_a_prune_skipped_for_busy_groups_runs_at_the_first_save_after_a_minute(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
@@ -1386,7 +1384,7 @@ def test_a_prune_skipped_for_busy_groups_runs_at_the_first_save_after_a_minute(t
 
 def test_a_group_saved_to_before_and_after_a_clock_step_back_stays_busy(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)
     a, b = store.begin(), store.begin()
     for name in ("a1", "a2", "b1", "b2"):
         (work / name).write_bytes(name.encode() * 3)
@@ -1404,7 +1402,7 @@ def test_a_group_saved_to_before_and_after_a_clock_step_back_stays_busy(tmp_path
 
 def test_a_prune_for_space_never_drops_the_group_saved_to_last(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     for name in ("a", "b"):
         (work / name).write_bytes(name.encode() * 6)
     store.save(work / "a", group=store.begin(), action="write")
@@ -1417,7 +1415,7 @@ def test_a_prune_for_space_never_drops_the_group_saved_to_last(tmp_path, work):
 
 def test_a_prune_retry_still_runs_after_the_clock_steps_back(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
@@ -1433,7 +1431,7 @@ def test_a_prune_retry_still_runs_after_the_clock_steps_back(tmp_path, work):
 
 def test_a_group_saved_to_moments_ago_stays_through_a_clock_step_back(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)
     for name in ("x", "y"):
         (work / name).write_bytes(name.encode() * 12)
     x = store.save(work / "x", group=store.begin(), action="write")
@@ -1448,7 +1446,7 @@ def test_a_group_saved_to_moments_ago_stays_through_a_clock_step_back(tmp_path, 
 
 def test_a_group_saved_to_moments_ago_stays_through_a_clock_step_forward(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)
     for name in ("x", "y"):
         (work / name).write_bytes(name.encode() * 12)
     store.save(work / "x", group=store.begin(), action="write")
@@ -1461,20 +1459,20 @@ def test_a_group_saved_to_moments_ago_stays_through_a_clock_step_forward(tmp_pat
 
 def test_entries_loaded_from_the_index_are_not_busy(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)
     for name in ("x", "y"):
         (work / name).write_bytes(name.encode() * 12)
         store.save(work / name, group=store.begin(), action="write")
         clock.advance(1)
     store.close()
-    again = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock)  # a new process: no call is mid-save
+    again = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)  # a new process: no call is mid-save
     assert len(again.list()) == 1  # its start-up prune dropped x
     again.close()
 
 
 def test_a_clock_that_keeps_stepping_back_prunes_at_most_once_a_minute(tmp_path, work, monkeypatch):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
     for name in ("a", "b", "c"):
         (work / name).write_bytes(name.encode() * 6)
         store.save(work / name, group=store.begin(), action="write")
@@ -1491,4 +1489,18 @@ def test_a_clock_that_keeps_stepping_back_prunes_at_most_once_a_minute(tmp_path,
     clock.now -= 3600
     store.save(work / "s0", group=store.begin(), action="write")
     assert len(runs) == 2
+    store.close()
+
+
+def test_the_store_reads_the_monotonic_source_it_is_given_and_patches_no_global(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock, monotonic=clock.monotonic)
+    for name in ("a", "b"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    assert store.prune()["entries_removed"] == 0  # a was saved to 1 s ago, by the given source
+    clock.mono += 60
+    assert store.prune()["entries_removed"] == 1
+    assert checkpoints.time.monotonic is time.monotonic  # the Clock patched nothing
     store.close()

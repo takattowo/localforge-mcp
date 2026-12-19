@@ -151,7 +151,7 @@ def _writable(operation, path, again=None):
 
 class CheckpointStore:
     def __init__(self, root, *, max_age_seconds=7 * 86400, max_bytes=1_000_000_000,
-                 max_file_bytes=20_000_000, clock=time.time):
+                 max_file_bytes=20_000_000, clock=time.time, monotonic=time.monotonic):
         for name, value in (("max_age_seconds", max_age_seconds), ("max_bytes", max_bytes),
                             ("max_file_bytes", max_file_bytes)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
@@ -161,6 +161,7 @@ class CheckpointStore:
         self.max_bytes = max_bytes
         self.max_file_bytes = max_file_bytes
         self.clock = clock
+        self._monotonic = monotonic  # a clock that never steps: what "busy" and the retry cap read
         self._lock = threading.RLock()
         self._entries = {}  # id -> entry, in index (oldest first) order
         self._labels = {}
@@ -177,7 +178,7 @@ class CheckpointStore:
         self._prune_paused = 0  # restores running: an auto-prune due then waits until they end
         self._prune_due = False
         self._prune_at = None  # when to prune again after a prune that left the store over its limits
-        self._last_auto_prune = float("-inf")  # time.monotonic() of the last one; caps retries a clock step back asks for
+        self._last_auto_prune = float("-inf")  # self._monotonic() of the last one; caps retries a clock step back asks for
         self._ready()  # never blocks; another process's store only makes this one wait
 
     def _load(self):
@@ -353,7 +354,7 @@ class CheckpointStore:
 
     def _auto_prune(self):
         """The prune every PRUNE_EVERY saves. While a restore runs, prune waits and runs after it."""
-        self._last_auto_prune = time.monotonic()
+        self._last_auto_prune = self._monotonic()
         try:
             self.prune()
         except Exception:
@@ -392,7 +393,7 @@ class CheckpointStore:
                 # once a monotonic minute, as a clock that keeps flapping would make every save prune.
                 wait = None if self._prune_at is None else self._prune_at - self.clock()
                 if self._saves >= PRUNE_EVERY or (wait is not None and (wait <= 0 or (
-                        wait > 60 and time.monotonic() - self._last_auto_prune >= 60))):
+                        wait > 60 and self._monotonic() - self._last_auto_prune >= 60))):
                     # Before this save's blob is placed, so it is never taken for an orphan.
                     self._saves = 0
                     self._auto_prune()
@@ -415,7 +416,7 @@ class CheckpointStore:
                     entry["label"] = self._labels[group]
                 self._append({"entry": entry})
                 entry["_ts"] = now
-                entry["_mono"] = time.monotonic()  # not saved to the index: a loaded entry is not busy
+                entry["_mono"] = self._monotonic()  # not saved to the index: a loaded entry is not busy
                 self._entries[entry["id"]] = entry
                 if info is not None:
                     shas[sha256] = size
@@ -813,7 +814,7 @@ class CheckpointStore:
                 if total <= self.max_bytes and count <= MAX_ENTRIES:
                     break
                 # Its last entry, by the monotonic clock: a wall-clock stamp says nothing after a clock step.
-                if g == order[-1] or time.monotonic() - members[g][-1].get("_mono", float("-inf")) < 60:
+                if g == order[-1] or self._monotonic() - members[g][-1].get("_mono", float("-inf")) < 60:
                     held = True
                     continue
                 for e in members[g]:
