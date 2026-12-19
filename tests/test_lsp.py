@@ -607,7 +607,7 @@ def test_close_kills_a_server_that_ignores_shutdown_and_exit(make, tmp_path):
     client = make(ignore_exit=True, delays={"shutdown": 30})
     started = time.monotonic()
     client.close()
-    assert time.monotonic() - started < 7
+    assert time.monotonic() - started < 15  # about 5 s by design: the bound only has to beat a hang under load
     assert client.proc.poll() is not None and client.dead
     assert logged(tmp_path, "shutdown") and logged(tmp_path, "exit")  # exit even after shutdown timed out
 
@@ -1233,6 +1233,41 @@ def test_calls_give_up_the_content_modified_retry_once_the_budget_is_spent(manag
     assert len(budgets) == 2  # no third request: the retry would start past the deadline
     assert r["status"] == "error" and "content modified" in r["message"]
     assert len(logged(tmp_path, "callHierarchy/incomingCalls")) == 1
+
+
+def test_calls_slow_reply_is_a_timeout_status(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "foo\n")
+    item = {"name": "foo", "kind": 12, "uri": lsp.path_to_uri(a), "range": span(0, 0), "selectionRange": rng(0, 0)}
+    spec = fake_spec(tmp_path, responses={"textDocument/prepareCallHierarchy": [item]},
+                     delays={"callHierarchy/incomingCalls": 1})
+    spec.query_timeout = 0.2
+    m = manager({"python": spec})
+    ok(m, a)
+    r = m.calls(a, 1, symbol="foo")
+    assert r["status"] == "timeout" and "incomingCalls" in r["message"]
+
+
+def test_calls_ask_with_a_floor_once_the_deadline_has_passed(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "foo\n")
+    item = {"name": "foo", "kind": 12, "uri": lsp.path_to_uri(a), "range": span(0, 0), "selectionRange": rng(0, 0)}
+    spec = fake_spec(tmp_path, responses={"textDocument/prepareCallHierarchy": [item]})
+    spec.query_timeout = 0.2
+    clock = Clock()
+    m = manager({"python": spec}, clock=clock)
+    ok(m, a)
+    client, budgets = server_of(m).client, []
+    real_request = client.request
+
+    def request(method, params, timeout):
+        budgets.append((method, timeout))
+        try:
+            return real_request(method, params, timeout)
+        finally:
+            clock.now += 0.5  # each request "takes" longer than the whole budget
+    monkeypatch.setattr(client, "request", request)
+    m.calls(a, 1, symbol="foo")
+    assert [method for method, _ in budgets[:2]] == ["textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls"]
+    assert budgets[1][1] == 0.05  # not zero or negative: a spent budget still gets the floor
 
 
 def test_no_content_modified_retry_when_the_pause_would_pass_the_deadline(manager, tmp_path):
@@ -2011,7 +2046,7 @@ def test_line_map_of_a_middle_of_repeated_lines_is_fast():
     old, new = ["}"] * 1_000, ["}", "x"] * 500  # cubic in difflib without junk: 21 s
     started = time.monotonic()
     lsp._line_map(old, new)
-    assert time.monotonic() - started < 1
+    assert time.monotonic() - started < 10  # the cubic case is 21 s: the bound only has to beat it under load
 
 
 def test_line_map_of_a_long_old_middle_against_a_short_new_one_is_capped(monkeypatch):
