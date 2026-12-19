@@ -1178,6 +1178,39 @@ def test_move_across_drives_names_a_copy_it_could_not_put_in_place(tmp_path, mon
     [left] = os.listdir(tmp_path / "out")
     assert left.startswith(".lf-") and left in fault.value.message
 
+def test_writes_retry_a_file_another_program_holds_for_a_moment(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    target, real, calls = (tmp_path / "a.txt").resolve(), os.replace, []
+
+    def held_twice(src, dst):
+        if Path(dst).resolve() != target:
+            return real(src, dst)  # the checkpoint store's own replaces
+        calls.append(src)
+        if len(calls) <= 2:
+            raise PermissionError(errno.EACCES, "Access is denied", str(dst))
+        return real(src, dst)
+    monkeypatch.setattr(os, "replace", held_twice)
+    server.cap.filesystem("write", "a.txt", "one")
+    assert len(calls) == 3 and target.read_text() == "one"
+
+def test_writes_onto_a_file_locked_for_good_fail_fast(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("old")
+    target, real, calls = (tmp_path / "a.txt").resolve(), os.replace, []
+
+    def held(src, dst):
+        if Path(dst).resolve() != target:
+            return real(src, dst)
+        calls.append(src)
+        raise PermissionError(errno.EACCES, "Access is denied", str(dst))
+    monkeypatch.setattr(os, "replace", held)
+    started = time.monotonic()
+    with pytest.raises(RuntimeFault) as fault:
+        server.cap.filesystem("write", "a.txt", "new")
+    assert fault.value.code == "permission_denied" and time.monotonic() - started < 3
+    assert len(calls) > 1 and (tmp_path / "a.txt").read_text() == "old"
+    assert not [n for n in os.listdir(tmp_path) if n.startswith(".localforge-")]
+
 def test_move_across_drives_skips_a_file_deleted_while_checking_for_links(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "proj").mkdir()

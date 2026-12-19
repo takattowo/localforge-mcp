@@ -74,6 +74,7 @@ _JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 # How long a cross-drive move retries putting a file's copy in place: antivirus or the search
 # indexer can hold a file for a moment after it is written (npm retries the same way).
 REPLACE_RETRY_SECONDS = 2
+WRITE_RETRY_SECONDS = 1
 # Most files a folder delete, move or copy backs up; past it the call has no checkpoint.
 FOLDER_CHECKPOINT_FILES = 500
 # Why an edit has no checkpoint, by its checkpoint_skipped, for the result's note.
@@ -110,16 +111,17 @@ def _discard(path, error):
                                        f"removed ({e.strerror or e}): delete it by hand.") from error
 
 
-def _replace_retrying(src, dest):
-    """os.replace, retried on PermissionError for REPLACE_RETRY_SECONDS."""
-    deadline = time.monotonic() + REPLACE_RETRY_SECONDS
+def _replace_retrying(src, dest, seconds=None):
+    """os.replace, retried on PermissionError (on Windows only access denied and sharing violation)
+    for seconds, default REPLACE_RETRY_SECONDS."""
+    deadline = time.monotonic() + (REPLACE_RETRY_SECONDS if seconds is None else seconds)
     while True:
         try:
             return os.replace(src, dest)
-        except PermissionError:
-            if time.monotonic() >= deadline:
+        except PermissionError as e:
+            if getattr(e, "winerror", None) not in (None, 5, 32) or time.monotonic() >= deadline:
                 raise
-            time.sleep(0.25)
+            time.sleep(0.1)
 
 
 def _first_link(folder):
@@ -2718,7 +2720,8 @@ class Capabilities:
         os.close(fd)
         try:
             Path(temp).write_bytes(raw)
-            os.replace(temp, target)
+            # Antivirus or another program may hold the file for a moment; a real lock still fails fast.
+            _replace_retrying(temp, target, WRITE_RETRY_SECONDS)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
