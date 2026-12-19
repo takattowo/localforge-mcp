@@ -516,6 +516,19 @@ def test_a_backup_record_is_on_disk_before_the_edit_goes_ahead(store, work, monk
     assert len(synced) == 1  # a lost settle only costs the overwrote_later_changes flag
 
 
+def test_a_save_replaces_a_damaged_blob_of_the_same_size(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"good")
+    first = store.save(f, group=store.begin(), action="write")
+    blob = store.root / "blobs" / first["sha256"][:2] / first["sha256"]
+    os.chmod(blob, stat.S_IWRITE | stat.S_IREAD)
+    blob.write_bytes(b"bad!")
+    again = store.save(f, group=store.begin(), action="write")
+    f.write_bytes(b"changed")
+    store.restore(entry_id=again["id"])
+    assert f.read_bytes() == b"good"
+
+
 def test_undo_after_a_restore_undoes_the_restore_then_steps_back(store, work):
     f = work / "a.txt"
     f.write_bytes(b"v0")

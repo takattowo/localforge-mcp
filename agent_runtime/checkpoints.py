@@ -323,10 +323,10 @@ class CheckpointStore:
 
     def _place_blob(self, temp, sha256, size):
         """Under the lock: move a staged copy to its blob path, or drop it if that content is
-        stored whole (a blob of the wrong size is a crash's leftover: it is replaced)."""
+        stored whole (a blob of the wrong size or content, left by a crash or a bad disk, is replaced)."""
         blob = self._blob(sha256)
         try:
-            stored = blob.stat().st_size == size
+            stored = blob.stat().st_size == size and _hash_file(blob) == sha256
         except FileNotFoundError:
             stored = False
         if stored:
