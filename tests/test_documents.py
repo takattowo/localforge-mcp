@@ -421,6 +421,13 @@ def test_docx_unreadable_rels_part_still_reads_the_body(tmp_path, rels):
     assert r["text"] == "--- page 1 ---\nbody text" and r["notes"] == ["headers couldn't be read"]
 
 
+def test_docx_deep_header_gives_a_note_and_the_body(tmp_path):
+    deep = "<w:sdt><w:sdtContent>" * 3000 + wp("deep") + "</w:sdtContent></w:sdt>" * 3000
+    body = wp("body text") + f"<w:sectPr>{hdr_ref('rId1')}</w:sectPr>"
+    r = extract(hdr_docx(tmp_path, body, {"rId1": ("header", deep)}))
+    assert r["text"] == "--- page 1 ---\nbody text" and r["notes"] == ["a header couldn't be read"]
+
+
 def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
          + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'

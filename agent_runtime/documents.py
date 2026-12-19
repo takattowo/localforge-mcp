@@ -409,13 +409,28 @@ def _docx_notes(zf, part, tag, heading):
     return f"\n\n--- {heading} ---\n" + "\n".join(items) if items else ""
 
 
+def _part_text(zf, part):
+    """A header or footer part's text on one line, its field results dropped."""
+    root = _xml(zf, part)
+    for parent in list(root.iter()):
+        inside = False  # between a complex field's separate and end: its result
+        for c in list(parent):
+            chars = [_attr(x, "fldCharType") for x in c if _local(x) == "fldChar"]
+            inside = "separate" in chars or (inside and "end" not in chars)
+            if _local(c) == "fldSimple" or (inside and not chars):
+                parent.remove(c)
+    return re.sub(r"\s+", " ", " ".join(_flat(p) for p in _cell_paras(root))).strip()[:300]
+
+
 def _header_lines(zf, sects, bad):
     """"[header] ..." and "[footer] ..." lines from the parts the sectPrs name, each distinct text once.
     shortcut: every field result is dropped (PAGE and NUMPAGES, but also DATE or STYLEREF)."""
     lines = []
     try:
         rels = _rels(zf, "word/document.xml")
-    except DocumentError:
+    except OSError:
+        raise
+    except Exception:  # side parts: damage (RecursionError too) costs a note, not the body
         bad.append("headers couldn't be read")
         return lines
     for ref in (r for s in sects for r in s):
@@ -424,18 +439,12 @@ def _header_lines(zf, sects, bad):
         if rel is None:
             continue
         try:
-            root = _xml(zf, rel[1])
-        except DocumentError:
+            text = _part_text(zf, rel[1])
+        except OSError:
+            raise
+        except Exception:
             bad.append(f"a {kind} couldn't be read")
             continue
-        for parent in list(root.iter()):
-            inside = False  # between a complex field's separate and end: its result
-            for c in list(parent):
-                chars = [_attr(x, "fldCharType") for x in c if _local(x) == "fldChar"]
-                inside = "separate" in chars or (inside and "end" not in chars)
-                if _local(c) == "fldSimple" or (inside and not chars):
-                    parent.remove(c)
-        text = re.sub(r"\s+", " ", " ".join(_flat(p) for p in _cell_paras(root))).strip()[:300]
         if text and f"[{kind}] {text}" not in lines:
             lines.append(f"[{kind}] {text}")
     return lines
@@ -458,7 +467,9 @@ def _docx(path, stack):
                                ("word/endnotes.xml", "endnote", "endnotes")):
         try:
             pages[-1] += _docx_notes(zf, part, tag, heading)
-        except DocumentError:
+        except OSError:
+            raise
+        except Exception:
             bad.append(f"{heading} couldn't be read")
 
     def get(n):
