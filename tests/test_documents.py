@@ -310,6 +310,38 @@ def test_time_budget_stops_between_pages(three_pages, monkeypatch):
     assert r["notes"] == ["stopped after 10 s; continue with pages '3-'"]
 
 
+class FakeClock:
+    """documents._clock for tests: returns .now, which a slowed get moves on."""
+
+    def __init__(self):
+        self.now = 0
+
+    def __call__(self):
+        return self.now
+
+
+def slow_pages(monkeypatch, seconds):
+    """Each page's get takes `seconds` on a fake clock."""
+    clock, real = FakeClock(), documents._load
+
+    def load(*a):
+        total, get = real(*a)
+
+        def timed(n):
+            clock.now += seconds
+            return get(n)
+        return total, timed
+    monkeypatch.setattr(documents, "_clock", clock)
+    monkeypatch.setattr(documents, "_load", load)
+
+
+@pytest.mark.parametrize("spec,seconds,hint", [("1-3", 6, "3-3"), ("1,3,7", 10, "3,7")])
+def test_time_budget_hint_covers_only_the_selected_pages_left(tmp_path, monkeypatch, spec, seconds, hint):
+    path = make_docx(tmp_path, wp("1") + "".join(wp(str(i), before=True) for i in range(2, 8)))
+    slow_pages(monkeypatch, seconds)
+    assert extract(path, pages=spec)["notes"] == [f"stopped after 10 s; continue with pages '{hint}'"]
+
+
 @pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "-", "1--2", "1.5", "4", "4-", "5-9",
                                   "9" * 5000, "12345678", "1," * 150])
 def test_invalid_selectors(three_pages, spec):

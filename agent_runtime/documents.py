@@ -771,7 +771,7 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
             nums, more = _select(ranges, total)
             if not nums:
                 raise _bad(f"Pages {pages!r} are past the end: the file has {total} {unit}")
-            result = _assemble(nums, get, max_chars, offset, start)
+            result = _assemble(nums, get, max_chars, offset, start, any(b is None for _, b in ranges))
             past = [str(a) if a == b else f"{a}-{b or ''}" for a, b in ranges if a > total]
             if past:  # a range only ending past the end is clamped quietly: "1-20" means "up to 20"
                 result["notes"].append(f"left out {unit} past the end: {', '.join(past)} (the file has {total} {unit})")
@@ -785,15 +785,21 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     return {"format": kind, "pages_total": total, **result}
 
 
-def _assemble(nums, get, max_chars, offset, start):
+def _assemble(nums, get, max_chars, offset, start, open_ended=False):
     """Join pages, whole while they fit; the first one is cut if it alone is too long.
-    Stops before a page once TIME_BUDGET_SECONDS have passed since start."""
+    Stops before a page once TIME_BUDGET_SECONDS have passed since start; the note's hint
+    covers only the selected pages left (open_ended: the selection had an open "N-")."""
     parts, returned, notes, used = [], [], [], 0
     result = {}
     for i, n in enumerate(nums):
         if parts and _clock() - start >= TIME_BUDGET_SECONDS:
             result["next_page"] = n
-            notes.append(f"stopped after {TIME_BUDGET_SECONDS} s; continue with pages '{n}-'")
+            rest = nums[i:]
+            if rest == list(range(n, rest[-1] + 1)):
+                hint = f"{n}-" if open_ended else f"{n}-{rest[-1]}"
+            else:
+                hint = ",".join(map(str, rest)) + ("-" if open_ended else "")
+            notes.append(f"stopped after {TIME_BUDGET_SECONDS} s; continue with pages '{hint}'")
             break
         marker, body, note = get(n)
         if i == 0 and offset:
