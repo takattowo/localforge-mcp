@@ -6428,6 +6428,63 @@ def test_process_read_lines_pages_by_limit_bytes(tmp_path):
     assert [line["text"] for line in one["lines"]] == ["line 0000"] and one["more"] is True, one
 
 
+def test_process_read_lines_pays_out_a_stream_that_closed_before_the_cursor_first_and_at_it(tmp_path):
+    server = make(tmp_path)
+    # stdout's unfinished line has its chunk before the cursor; its stream closes (the parent exits) only after
+    # the first read, while a grandchild keeps stderr open and writes x and y.
+    grandchild = ("import sys, time\n"
+                  "time.sleep(0.5); sys.stderr.write('x\\n'); sys.stderr.flush()\n"
+                  "time.sleep(0.5); sys.stderr.write('y\\n'); sys.stderr.flush(); time.sleep(30)")
+    code = ("import subprocess, sys, time\n"
+            "sys.stdout.write('abc'); sys.stdout.flush()\n"
+            f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], stdout=subprocess.DEVNULL,\n"
+            "                 stdin=subprocess.DEVNULL)\n"
+            "time.sleep(8)")
+    pid = server.processes.start([sys.executable, "-c", code])["process_id"]
+    try:
+        assert server.processes.wait(pid, pattern=r"^y$", wait_ms=20000)["reason"] == "matched"
+        first = server.call("process", {"action": "read", "process_id": pid, "max_lines": 1})
+        assert [line["text"] for line in first["lines"]] == ["x"] and first["more"] is True, first
+        stdout_pump = server.processes._get(pid).pumps[0]
+        deadline = time.monotonic() + 20
+        while stdout_pump.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        rest = server.call("process", {"action": "read", "process_id": pid, "after": first["next_after"],
+                                       "max_lines": 10})
+        got = [(line["stream"], line["text"]) for line in rest["lines"]]
+        assert got == [("stdout", "abc"), ("stderr", "y")], rest
+    finally:
+        server.processes.stop(pid, True)
+
+
+def test_plain_read_with_a_wait_returns_the_rest_of_a_chunk_at_once_and_then_waits(tmp_path):
+    server = make(tmp_path)
+    # One write, so most likely one chunk: a cursor inside it leaves the rest of it unread.
+    pid = server.processes.start([sys.executable, "-c", (
+        "import sys, time; sys.stdout.write('Compiled\\nTests passed\\nDone\\n'); sys.stdout.flush(); time.sleep(30)")]
+    )["process_id"]
+    try:
+        first = server.processes.wait(pid, pattern="Compiled", wait_ms=20000)
+        assert first["reason"] == "matched", first
+        began = time.monotonic()
+        rest = server.processes.read(pid, after=first["next_after"], wait_ms=10000)
+        assert rest["stdout"].replace("\r\n", "\n") == "Tests passed\nDone\n", rest
+        assert time.monotonic() - began < 5
+        # Nothing is left now: the next one waits its time.
+        began = time.monotonic()
+        idle = server.processes.read(pid, after=rest["next_after"], wait_ms=1000)
+        assert idle["stdout"] == "" and time.monotonic() - began >= 0.9, idle
+        # A lines cursor stops inside the chunk the same way.
+        page = server.call("process", {"action": "read", "process_id": pid, "max_lines": 1})
+        assert [line["text"] for line in page["lines"]] == ["Compiled"], page
+        began = time.monotonic()
+        rest = server.processes.read(pid, after=page["next_after"], wait_ms=10000)
+        assert rest["stdout"].replace("\r\n", "\n") == "Tests passed\nDone\n", rest
+        assert time.monotonic() - began < 5
+    finally:
+        server.processes.stop(pid, True)
+
+
 def test_process_plain_read_goes_on_from_a_lines_or_wait_cursor(tmp_path):
     server = make(tmp_path)
     # One write, so most likely one chunk.
