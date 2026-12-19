@@ -411,7 +411,8 @@ SCHEMAS = {
         "fixed_string": {"type": "boolean", "description": "Literal match when true, regex when false, default true."},
         "context_lines": {"type": "integer", "description": "Surrounding lines per match, clamped 0..5, ignored with files_only. Returned as before/after lists of 'N<TAB>line'."},
         "include_hidden": {"type": "boolean", "description": "Search hidden files, default false."},
-        "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."}}},
+        "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."},
+        "count": {"type": "boolean", "description": "Per-file match counts instead of lines: counts [{path, count}] (most first), total, files; max_results caps the files listed. Not with files_only."}}},
     "git": {"type": "object", "properties": {
         "action": {"enum": ["status", "diff", "log", "show", "branch", "root", "run"], "description": "Preset operation, or run for an arbitrary git argument array."},
         "args": {"type": "array", "items": {"type": "string"}, "description": "Extra args appended to presets, or the full git args for run."},
@@ -466,7 +467,8 @@ SCHEMAS = {
                 "fixed_string": {"type": "boolean", "description": "Literal match when true, regex when false, default true."},
                 "context_lines": {"type": "integer", "description": "Surrounding lines per match, clamped 0..5, ignored with files_only."},
                 "include_hidden": {"type": "boolean", "description": "Search hidden files, default false."},
-                "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."}}}},
+                "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."},
+                "count": {"type": "boolean", "description": "Per-file match counts instead of lines, as in search."}}}},
         }, "required": ["searches"]},
     "batch": {"type": "object", "properties": {
         "calls": {"type": "array", "minItems": 1, "maxItems": 16,
@@ -651,7 +653,7 @@ class Server:
                         "max_bytes", "old_text", "old", "find", "new_text", "new", "replacement", "expected_occurrences", "edits",
                         "line_start", "start", "line_end", "end", "limit", "glob", "include_hidden", "patch", "overwrite", "replace_all", "cwd"),
         "search": ("query", "pattern", "path", "glob", "exclude", "case_sensitive", "max_results", "files_only",
-                   "fixed_string", "context_lines", "include_hidden", "max_file_size_bytes", "cwd"),
+                   "fixed_string", "context_lines", "include_hidden", "max_file_size_bytes", "cwd", "count"),
         "git": ("action", "args", "cwd", "include_untracked"),
         "execute": ("command", "cmd", "cwd", "timeout", "shell", "env", "input", "kill_on_timeout", "idle_timeout",
                     "inactivity_timeout"),

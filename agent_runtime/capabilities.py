@@ -2170,10 +2170,14 @@ class Capabilities:
 
     def search(self, query=None, path=".", glob=None, exclude=None, case_sensitive=False,
                max_results=200, files_only=False, fixed_string=True, context_lines=0,
-               include_hidden=False, max_file_size_bytes=1_000_000, cwd=None):
+               include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False):
         if int(max_file_size_bytes) <= 0:
             raise RuntimeFault("invalid_arguments", "max_file_size_bytes must be positive")
-        context = max(0, min(int(context_lines or 0), 5))
+        if count and files_only:
+            raise RuntimeFault("invalid_arguments", "count and files_only do not go together: count lists files with "
+                                                    "their match counts, files_only lists files only.")
+        count = bool(count)
+        context = 0 if count else max(0, min(int(context_lines or 0), 5))
         # files_only with a query lists the files whose content matches, like rg -l: one match per
         # file, so max_results counts files. An empty query counts as none.
         by_content = bool(files_only) and bool(query)
@@ -2192,19 +2196,26 @@ class Capabilities:
         if root.is_file():
             if rg:
                 out = self._search_rg_file(rg, root, query, case_sensitive, maximum, names_only, fixed_string, context, applied,
-                                           first_only=by_content)
+                                           first_only=by_content, count=count)
             else:
                 out = self._search_python_file(root, query, case_sensitive, maximum, names_only, fixed_string, context,
-                                               int(max_file_size_bytes), applied, first_only=by_content)
+                                               int(max_file_size_bytes), applied, first_only=by_content, count=count)
         elif not root.is_dir():
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         elif rg:
             out = self._search_rg(rg, root, query, glob or [], applied, case_sensitive, maximum, names_only, fixed_string,
-                                  context, bool(include_hidden), first_only=by_content)
+                                  context, bool(include_hidden), first_only=by_content, count=count)
         else:
             out = self._search_python(root, query, glob or [], applied, case_sensitive, maximum, names_only, fixed_string,
-                                      context, int(max_file_size_bytes), bool(include_hidden), first_only=by_content)
-        if not names_only:
+                                      context, int(max_file_size_bytes), bool(include_hidden), first_only=by_content,
+                                      count=count)
+        if count:
+            counts = sorted(({"path": p, "count": n} for p, n in out.pop("counts", {}).items()),
+                            key=lambda c: (-c["count"], c["path"]))
+            out.pop("results", None)
+            out.update(counts=counts[:maximum], total=sum(c["count"] for c in counts), files=len(counts),
+                       truncated=len(counts) > maximum)
+        elif not names_only:
             self._group_by_file(out)
         if int(max_results) > MAX_SEARCH_RESULTS and out.get("truncated"):
             out = self._noted(out, f"max_results {int(max_results)} is over the cap of {MAX_SEARCH_RESULTS}, so this page "
@@ -2240,7 +2251,7 @@ class Capabilities:
         Filesystem tools resolve relative paths against the same cwd,
         so the short form stays usable and saves tokens per match.
         """
-        for entry in out.get("results", []):
+        for entry in [*out.get("results", []), *out.get("counts", [])]:
             try:
                 entry["path"] = str(Path(entry["path"]).relative_to(base))
             except (KeyError, TypeError, ValueError):
@@ -2336,7 +2347,7 @@ class Capabilities:
         return result
 
     def _search_rg(self, rg, root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, include_hidden,
-                   first_only=False):
+                   first_only=False, count=False):
         command = [rg]
         if include_hidden:
             command.append("--hidden")
@@ -2359,7 +2370,7 @@ class Capabilities:
             return out
         if query is None:
             raise RuntimeFault("invalid_arguments", "Content search requires query")
-        command += ["--json"]
+        command += ["--count", "-H"] if count else ["--json"]
         if fixed_string:
             command.append("-F")
         if not case_sensitive:
@@ -2373,6 +2384,8 @@ class Capabilities:
         command += ["-e", query, str(root)]
         notes = []
         result = self._run_rg_regex(command, notes, cwd=str(root))
+        if count:
+            return self._rg_counts(result, notes, excludes)
         events = []
         for line in result.stdout.splitlines():
             try:
@@ -2389,6 +2402,23 @@ class Capabilities:
         if notes:
             out["note"] = notes[0]
         err = self._rg_error(result)
+        if err is not None:
+            out["error"] = err
+        return out
+
+    @staticmethod
+    def _rg_counts(result, notes, excludes):
+        """A count search's result: {path: matching lines} from rg --count's path:N lines."""
+        counts = {}
+        for line in result.stdout.splitlines():
+            # rpartition: a Windows path has a colon of its own.
+            path, _, number = line.rpartition(":")
+            if path and number.isdigit():
+                counts[path] = int(number)
+        out = {"engine": "ripgrep", "counts": counts, "exit_code": result.returncode, "applied_excludes": excludes}
+        if notes:
+            out["note"] = notes[0]
+        err = Capabilities._rg_error(result)
         if err is not None:
             out["error"] = err
         return out
@@ -2427,12 +2457,12 @@ class Capabilities:
         return lines[::-1] if step < 0 else lines
 
     def _search_rg_file(self, rg, target, query, case_sensitive, maximum, files_only, fixed_string, context, applied,
-                        first_only=False):
+                        first_only=False, count=False):
         if files_only:
             return {"engine": "ripgrep", "results": [{"path": str(target)}], "exit_code": 0, "truncated": False, "applied_excludes": applied}
         if query is None:
             raise RuntimeFault("invalid_arguments", "Content search requires query")
-        command = [rg, "--json"]
+        command = [rg, "--count", "-H"] if count else [rg, "--json"]
         if fixed_string:
             command.append("-F")
         if not case_sensitive:
@@ -2446,6 +2476,8 @@ class Capabilities:
         command += ["-e", query, str(target)]
         notes = []
         result = self._run_rg_regex(command, notes)
+        if count:
+            return self._rg_counts(result, notes, applied)
         events = []
         for line in result.stdout.splitlines():
             try:
@@ -2464,7 +2496,7 @@ class Capabilities:
         return out
 
     def _search_python_file(self, target, query, case_sensitive, maximum, files_only, fixed_string, context, max_size, applied,
-                            first_only=False):
+                            first_only=False, count=False):
         if files_only:
             return {"engine": "python", "results": [{"path": str(target)}], "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2475,7 +2507,7 @@ class Capabilities:
         except OSError:
             return {"engine": "python", "results": [], "truncated": False, "applied_excludes": applied}
         return self._search_python(target, query, [], applied, case_sensitive, maximum, False, fixed_string, context, max_size, True,
-                                   first_only=first_only)
+                                   first_only=first_only, count=count)
 
     @staticmethod
     def _compile_fallback(query, fixed_string, case_sensitive):
@@ -2488,8 +2520,8 @@ class Capabilities:
 
     @staticmethod
     def _search_python(root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, max_size, include_hidden,
-                       first_only=False):
-        results = []
+                       first_only=False, count=False):
+        results, counts = [], {}
         pattern = Capabilities._compile_fallback(query, fixed_string, case_sensitive) if query is not None else None
         include_res = [r for r in (_glob_regex(p, folders=False) for p in includes) if r is not None]
         excluded = [r for r in (_glob_regex(p) for p in excludes) if r is not None]
@@ -2569,6 +2601,9 @@ class Capabilities:
                             matched = query.lower() in line.lower()
                         if matched:
                             counted += 1
+                            if count:
+                                counts[str(item)] = counts.get(str(item), 0) + 1
+                                continue
                             if kept >= maximum:
                                 continue
                             # Stopped early only when a match is left out.
@@ -2587,6 +2622,8 @@ class Capabilities:
                     pass
                 if stopped:
                     break
+        if count:
+            return {"engine": "python", "counts": counts, "applied_excludes": excludes}
         if not files_only:
             return {"engine": "python", **_spread_page(results, maximum, counted, not stopped),
                     "applied_excludes": excludes}
