@@ -453,12 +453,13 @@ class CheckpointStore:
                 self._check_target(entry["path"])
             undo_group = self.begin("restore" if skipped is None else "undo")
             own = undo_group if skipped is not None else None
+            last = {(e["group"], e["key"]): e for e in self._entries.values()}  # each file's last entry per group
             restored = []
             self._prune_paused += 1  # a prune now could drop the blobs this restore reads
             try:
                 for entry in targets:
                     try:
-                        restored.append(self._restore_one(entry, undo_group, own))
+                        restored.append(self._restore_one(entry, last[entry["group"], entry["key"]], undo_group, own))
                     except (OSError, CheckpointError) as e:
                         done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
                         code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
@@ -526,16 +527,21 @@ class CheckpointStore:
                 skipped.append(target["id"])
             else:
                 raise CheckpointError("not_found", f"nothing to undo: every checkpoint of {path} matches it as it is now")
-            return {**self._restore([target], skipped), "undone": target["id"]}
+            # A move is undone whole: its source comes back and its destination goes.
+            moved = target["action"] in ("move_source", "move_destination")
+            targets = list(self._firsts(target["group"]).values()) if moved else [target]
+            return {**self._restore(targets, skipped), "undone": target["id"]}
 
-    def _restore_one(self, entry, undo_group, own=None):
+    def _restore_one(self, entry, last, undo_group, own=None):
+        """Put back one file. last: the file's last entry in entry's group, whose settled
+        hash tells whether something changed the file after that call."""
         path = entry["path"]
         current = _hash_file(path)
         item = {"path": path, "entry_id": entry["id"]}
-        if entry["settled"] and current != entry["after_sha256"]:
-            item["overwrote_later_changes"] = True
         if current == entry["sha256"]:  # both None: still no file
             return {**item, "result": "unchanged"}
+        if last["settled"] and current != last["after_sha256"]:
+            item["overwrote_later_changes"] = True
         backup = self.save(path, group=undo_group, action="restore", _undone=own)
         if "skipped" in backup:  # writing anyway would lose the current content
             raise CheckpointError("restore_failed", f"{path}: couldn't back up the current file first "

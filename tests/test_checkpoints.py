@@ -529,6 +529,35 @@ def test_an_undo_whose_mark_cannot_be_written_warns_and_the_next_undo_skips_it(s
     assert store.undo(f)["undone"] == e1["id"] and f.read_bytes() == b"v0"
 
 
+def move(store, src, dst):
+    """What a move does: save both ends in one group, rename, settle both."""
+    group = store.begin("move")
+    ends = [store.save(src, group=group, action="move_source"), store.save(dst, group=group, action="move_destination")]
+    os.rename(src, dst)
+    for end in ends:
+        store.settle(end["id"])
+
+
+@pytest.mark.parametrize("end", ["destination", "source"])
+def test_undo_of_either_end_of_a_move_puts_the_whole_move_back(store, work, end):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"moved")
+    move(store, a, b)
+    result = store.undo(b if end == "destination" else a)
+    assert a.read_bytes() == b"moved" and not b.exists()
+    assert sorted(r["path"] for r in result["restored"]) == [str(a), str(b)]
+
+
+def test_a_file_edited_twice_in_one_call_is_not_flagged_as_changed_later(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    group = store.begin()
+    edit(store, f, b"v1", group)
+    edit(store, f, b"v2", group)
+    restored = store.restore(group=group)["restored"]
+    assert f.read_bytes() == b"v0" and "overwrote_later_changes" not in restored[0]
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)
