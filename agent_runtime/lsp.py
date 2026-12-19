@@ -908,6 +908,8 @@ def _diag_entries(items, text):
 
 
 MAX_DIFF_LINES = 20_000  # longer texts skip check_edit's drifted-message pairing
+PREFETCH_WORKERS = 2  # prefetch threads per manager; each can pull for up to ready_timeout
+IGNORED_PARTS = {".git", "node_modules", ".venv", "venv", "__pycache__", "site-packages"}  # never prefetched
 
 
 def _line_map(old_lines, new_lines):
@@ -983,6 +985,7 @@ class LspManager:
         self._lock = threading.RLock()
         self._closers = []  # threads running client.close()
         self._doc_locks = {}  # uri_key -> _DocLock while held or awaited: one file's ops run one at a time
+        self._prefetching = set()  # uri_keys with a prefetch worker running
         self._closed = threading.Event()
         idle = min((s.idle_timeout for s in self.specs.values()), default=600)
         threading.Thread(target=self._reaper, args=(min(30, max(0.5, idle / 2)),), daemon=True).start()
@@ -1664,25 +1667,34 @@ class LspManager:
 
     def prefetch(self, path):
         """Warm path's diagnostics in the background when a ready server already serves it, so the next
-        check_edit has a cached baseline. Never starts a server and never blocks; True when it started."""
+        check_edit has a cached baseline. Never starts a server and never blocks; True when it started.
+        One worker per file and PREFETCH_WORKERS per manager at most; ignored folders are skipped."""
+        if IGNORED_PARTS.intersection(Path(path).parts):
+            return False
         spec, root = self.route(path)
         if spec is None:
             return False
+        key = _key(path)
         with self._lock:
             s = self._servers.get((spec.language, _key(root)))
             client = s.client if s is not None and not self._closed.is_set() else None
-        if client is None or self._state(s) != "ready":
-            return False
-        threading.Thread(target=self._prefetch, args=(s, client, path), daemon=True).start()
+            if (client is None or self._state(s) != "ready" or key in self._prefetching
+                    or len(self._prefetching) >= PREFETCH_WORKERS):
+                return False
+            self._prefetching.add(key)
+        threading.Thread(target=self._prefetch, args=(s, client, path, key), daemon=True).start()
         return True
 
-    def _prefetch(self, s, client, path):
+    def _prefetch(self, s, client, path, key):
         try:
             with self._hold(path, self.clock() + 2 * s.spec.edit_wait + 1):  # only the push: a slow pull must not make checks busy
                 self._push(s, client, path, self._read(path), True)
             self._fresh_diag(s, client, path, self.clock() + s.spec.ready_timeout)  # stored if still current
         except Exception:  # noqa: BLE001 - a warm-up only: the next real call reports any problem
             pass
+        finally:
+            with self._lock:
+                self._prefetching.discard(key)
 
     def definition(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
         return self._at("textDocument/definition", path, line, symbol, column, occurrence, wait)

@@ -1719,6 +1719,15 @@ def test_prefetch_without_a_ready_server_does_nothing(manager, tmp_path):
     assert m.status() == [] and not logged(tmp_path, "initialize")
 
 
+def test_prefetch_runs_one_worker_per_file_two_at_most_and_skips_ignored_folders(manager, tmp_path):
+    a, b, c = (touch(tmp_path / f"{n}.py", "E1\n") for n in "abc")
+    m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 6}})})
+    ok(m, a)
+    assert [m.prefetch(a) for _ in range(10)] == [True] + [False] * 9  # a's worker is still pulling
+    assert m.prefetch(b) and not m.prefetch(c)
+    assert not m.prefetch(touch(tmp_path / "node_modules" / "d.py", "E1\n"))
+
+
 def test_prefetch_returns_at_once_while_the_pull_is_slow(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 6}})})
