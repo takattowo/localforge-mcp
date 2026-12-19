@@ -2791,7 +2791,6 @@ def test_the_progress_timer_starts_again_after_a_failed_write(capsys):
 
 
 def test_a_progress_timer_that_cannot_start_leaves_nothing_behind(monkeypatch):
-    import types
     import agent_runtime.server as server_module
     from agent_runtime.server import _Progress
     sent = []
@@ -2800,7 +2799,7 @@ def test_a_progress_timer_that_cannot_start_leaves_nothing_behind(monkeypatch):
     class NoThread(threading.Thread):
         def start(self):
             raise RuntimeError("can't start new thread")
-    monkeypatch.setattr(server_module, "threading", types.SimpleNamespace(Thread=NoThread))
+    monkeypatch.setattr(server_module.threading, "Thread", NoThread)  # current_thread keeps working for others
     assert progress.start("a", threading.Event()) is None
     monkeypatch.undo()
     key = progress.start("b", threading.Event())
@@ -2809,6 +2808,15 @@ def test_a_progress_timer_that_cannot_start_leaves_nothing_behind(monkeypatch):
         time.sleep(0.01)
     progress.stop(key)
     assert sent and {m["params"]["progressToken"] for m in sent} == {"b"}
+
+
+def test_a_missing_state_file_is_silent_and_an_unreadable_one_warns(tmp_path, capsys):
+    from agent_runtime.state import StateStore
+    assert StateStore(tmp_path / "none.json").load() == {}
+    assert capsys.readouterr().err == ""
+    (tmp_path / "bad.json").write_text("{not json")
+    assert StateStore(tmp_path / "bad.json").load() == {}
+    assert "ignoring unreadable state file" in capsys.readouterr().err
 
 
 def test_a_call_the_pool_refuses_gets_no_progress(tmp_path, monkeypatch):

@@ -15,6 +15,8 @@ class StateStore:
     def load(self):
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}  # a fresh config: nothing saved yet
         except (OSError, ValueError) as e:
             print(f"localforge: ignoring unreadable state file {self.path}: {e}", file=sys.stderr)
             return {}
