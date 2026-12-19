@@ -6035,9 +6035,9 @@ def test_execute_stops_a_command_silent_past_its_idle_timeout(tmp_path):
     assert out["success"] is False and out["error_type"] == "idle_timeout", out
     assert "asking" in out["stdout"] and "no output for 3 s" in out["hint"] and "process write" in out["hint"], out
     assert time.monotonic() - started < 12 and _exec_entries(server) == []
-    # Output resets the clock: printing every 0.3 s for 2 s outlives a 1 s idle timeout.
+    # Output resets the clock: printing every 0.3 s for 5 s outlives a 3 s idle timeout (3, for the slow start).
     chatty = server.call("execute", {"command": [sys.executable, "-c", (
-        "import time\nfor n in range(7): print(n, flush=True); time.sleep(0.3)")], "inactivity_timeout": "1"})
+        "import time\nfor n in range(17): print(n, flush=True); time.sleep(0.3)")], "inactivity_timeout": "3"})
     assert chatty["success"] and chatty["error_type"] is None, chatty
 
 
