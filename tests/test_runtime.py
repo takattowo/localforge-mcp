@@ -1251,6 +1251,22 @@ def test_a_failed_patch_write_still_tells_the_servers_about_the_files_written(tm
         server.cap.filesystem("apply_patch", ".", patch=patch)
     assert told == [("a.txt", "before", False), ("b.txt", "before", False)]
 
+def test_a_patch_write_failing_with_any_error_still_tells_the_servers(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    for name in "abc":
+        (tmp_path / f"{name}.txt").write_text("old\n")
+    # c's new line can't be encoded in latin-1, so its write raises after a and b are on disk.
+    patch = "".join(f"--- a/{n}.txt\n+++ b/{n}.txt\n@@ -1 +1 @@\n-old\n+{new}\n"
+                    for n, new in (("a", "new"), ("b", "new"), ("c", "\u20ac")))
+    told = []
+    monkeypatch.setattr(server.cap.lsp, "before", lambda path: "before")
+    monkeypatch.setattr(server.cap.lsp, "after_edit",
+                        lambda path, before, check=True: told.append((Path(path).name, before, check)))
+    with pytest.raises(UnicodeEncodeError):
+        server.cap.filesystem("apply_patch", ".", patch=patch, encoding="latin-1")
+    assert (tmp_path / "b.txt").read_text() == "new\n"
+    assert told == [("a.txt", "before", False), ("b.txt", "before", False)]
+
 def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
     import tracemalloc
     server = make(tmp_path)
@@ -1269,6 +1285,19 @@ def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
     [r] = out["ranges"]
     assert "text" not in r and "1 of the ranges came back without text" in out["note"]
     assert peak < 2_000_000, peak
+
+def test_range_text_skips_a_range_over_its_budget_and_reads_on(tmp_path):
+    server = make(tmp_path)
+    # About 100 characters a line: 240-460 is over the text budget, 1440-1560 fits.
+    (tmp_path / "a.txt").write_text("".join(("hit " if n in (300, 400, 1500) else "row ") + f"{n:05d} {'x' * 90}\n"
+                                            for n in range(1, 2001)))
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
+                                       "range_pad": 60, "range_gap": 0})
+    by_start = {r["start"]: r for r in out["ranges"]}
+    assert sorted((r["start"], r["end"]) for r in out["ranges"]) == [(240, 460), (1440, 1560)]
+    assert "text" not in by_start[240]
+    assert by_start[1440]["text"].startswith("1440\trow 01440 ") and "1500\thit 01500 " in by_start[1440]["text"]
+    assert "1 of the ranges came back without text" in out["note"]
 
 def test_a_file_named_like_a_glob_error_is_no_invalid_glob(tmp_path, monkeypatch):
     server = make(tmp_path)

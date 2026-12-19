@@ -411,11 +411,13 @@ def _mtime(path):
 def _file_lines(path, windows, budget=None):
     """{line number: text} for the lines inside windows, sorted (first, last) pairs (1-based), LF only like
     the search engines, without a UTF-8 byte order mark; keeps no other line and reads no further than the
-    last window. Each line is kept cut by _cap_line; once the kept lines hold budget characters (a newline
-    each), reading stops and the next line wanted maps to None. None when the file can't be read or is
-    binary (a NUL in its first 8 KB, as the engines see it)."""
+    last window. Each line is kept cut by _cap_line; a window whose lines would take the kept ones past
+    budget characters (a newline each) keeps none, its first line maps to None, and reading goes on for
+    the windows after it. None when the file can't be read or is binary (a NUL in its first 8 KB, as the
+    engines see it)."""
     lines, windows = {}, iter(windows)
     first, last = next(windows, (1, 0))
+    left = budget  # the budget as the current window starts
     try:
         with open(path, "rb") as handle:
             head = handle.read(8192)
@@ -427,14 +429,18 @@ def _file_lines(path, windows, budget=None):
                     first, last = next(windows, (None, None))
                     if first is None:
                         return lines
-                if number >= first:
-                    if budget is not None and budget <= 0:
-                        lines[number] = None  # not read: over the budget
-                        return lines
-                    line = raw.rstrip(b"\n").decode("utf-8", "replace")
-                    lines[number] = line = _cap_line(line[:-1] if line.endswith("\r") else line)
-                    if budget is not None:
-                        budget -= len(line) + 1
+                    left = budget
+                if number < first or lines.get(first, "") is None:
+                    continue  # before the window, or the window is already over the budget
+                line = raw.rstrip(b"\n").decode("utf-8", "replace")
+                lines[number] = line = _cap_line(line[:-1] if line.endswith("\r") else line)
+                if budget is not None:
+                    budget -= len(line) + 1
+                    if budget < 0:
+                        # Over the budget: drop the window, mark it bare, and read on for a smaller one after it.
+                        for n in range(first, number + 1):
+                            del lines[n]
+                        lines[first], budget = None, left
     except OSError:
         return None
     return lines
@@ -2149,23 +2155,26 @@ class Capabilities:
                     planned.append((dest, updated, creating, bom, codec, original, info))
                 results, diffs = [], []
                 group = self.checkpoints.begin("apply_patch") if self.checkpoints else None
-                for dest, updated, creating, bom, codec, original, info in planned:
-                    try:
+                try:
+                    for dest, updated, creating, bom, codec, original, info in planned:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         entry_id = self._checkpoint(info, dest, "apply_patch", group, note=False)
                         # build_new keeps untouched lines byte-exact,
                         # so the result is written verbatim.
                         written = self._atomic_write(dest, updated, codec, bom=bom)
-                    except OSError as e:
-                        # The servers still hear about the files already written.
-                        for entry in results:
-                            self.lsp.after_edit(Path(entry["path"]), lsp_befores.get(entry["path"]), check=False)
+                        self._remember(dest)
+                        self._settle(entry_id)
+                        results.append({"path": str(dest), "created": creating, "bytes": written, **info})
+                        # Like write: a new file's diff would only repeat it.
+                        diffs.append(None if creating else (original, updated))
+                except BaseException as e:
+                    # Any error, a cancel too: the servers still hear about the files already written
+                    # (after_edit never raises, so the error survives).
+                    for entry in results:
+                        self.lsp.after_edit(Path(entry["path"]), lsp_befores.get(entry["path"]), check=False)
+                    if isinstance(e, OSError):
                         _fs_error("apply_patch", dest, e)
-                    self._remember(dest)
-                    self._settle(entry_id)
-                    results.append({"path": str(dest), "created": creating, "bytes": written, **info})
-                    # Like write: a new file's diff would only repeat it.
-                    diffs.append(None if creating else (original, updated))
+                    raise
                 lsp_blocks, lsp_note = self.lsp.after_patch([(Path(e["path"]), lsp_befores.get(e["path"])) for e in results])
             for entry, change, block in zip(results, diffs, lsp_blocks):
                 if change:
@@ -2994,8 +3003,7 @@ class Capabilities:
             left, bare = RANGE_TEXT_CHARS, 0
             for file, r in shown:
                 got = read[file]
-                cut = None if got is None else next((n for n, line in got.items() if line is None), None)
-                if got is None or (cut is not None and r["end"] >= cut):
+                if got is None or got.get(r["start"], "") is None:
                     # Gone or unreadable since the search, or past what the budget let in: no text rather than
                     # an empty or partial one.
                     bare += 1
