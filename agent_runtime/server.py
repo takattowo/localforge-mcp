@@ -414,8 +414,8 @@ SCHEMAS = {
         "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."},
         "count": {"type": "boolean", "description": "Per-file counts of matching lines (blocks with multiline) instead of lines: counts [{path, count}] (most first), total, files; max_results caps the files listed. Not with files_only or max_per_file."},
         "multiline": {"type": "boolean", "description": "Let a regex span lines (. matches a line break too; a break in the query matches LF, so CRLF files need \\r?\\n). A match is a block of consecutive matching lines (a match on the same or the next line joins it), with line (its first), end_line and text (the block's lines); context_lines go around the whole block."},
-        "offset": {"type": "integer", "description": "Page through every match in path order, then line order (no round-robin spread): skip this many (files with files_only or count), return up to max_results, and next_offset when more remain. 0 or more."},
-        "sort": {"enum": ["path", "mtime"], "description": "files_only order: path (default) or mtime, newest first (to find recent work). mtime without files_only is refused."},
+        "offset": {"type": "integer", "description": "Page through every match in path order, then line order (no round-robin spread): skip this many (files with files_only or count), return up to max_results, and next_offset when more remain (not on a page with incomplete: true, where ripgrep stopped early; see error). 0 or more."},
+        "sort": {"enum": ["path", "mtime"], "description": "files_only order: path (default) or mtime, newest first (ties in path order), to find recent work. mtime without files_only is refused."},
         "max_per_file": {"type": "integer", "description": "At most this many matches per file, 1 or more; a file cut short gets more_in_file: true. Not with count."}}},
     "git": {"type": "object", "properties": {
         "action": {"enum": ["status", "diff", "log", "show", "branch", "root", "run"], "description": "Preset operation, or run for an arbitrary git argument array."},
