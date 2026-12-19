@@ -95,6 +95,45 @@ def test_detect_none_for_plain_zip_xlsx_and_text(tmp_path):
     assert detect(zipped(tmp_path / "d.zip", {"word/document.xml": "<x/>"})) is None
 
 
+def truncate_half(path):
+    data = open(path, "rb").read()
+    open(path, "wb").write(data[:len(data) // 2])
+    return path
+
+
+def test_detect_truncated_office_zip_is_corrupt(tmp_path):
+    for path in (make_docx(tmp_path, wp("x" * 2000), name="t.bin"),  # by its first member
+                 zipped(tmp_path / "u.pptx", {"hello.txt": "hi" * 500, "ppt/presentation.xml": "<x/>"})):  # by name
+        with pytest.raises(DocumentError) as e:
+            detect(truncate_half(path))
+        assert e.value.code == "corrupt" and "zip directory" in e.value.message
+    assert detect(truncate_half(zipped(tmp_path / "plain.zip", {"hello.txt": "hi" * 500}))) is None
+
+
+def test_detect_pdf_marker_after_junk_only_in_a_pdf(tmp_path):
+    t = tmp_path / "notes.txt"
+    t.write_bytes(b"how to spot a PDF: it starts with %PDF-1.7\n")
+    assert detect(str(t)) is None
+    p = tmp_path / "j.pdf"
+    p.write_bytes(b"0123456789%PDF-1.4\n%%EOF\n")
+    assert detect(str(p)) == "pdf"
+
+
+OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 504
+
+
+def test_ole_office_file_is_unsupported_with_advice(tmp_path):
+    p = tmp_path / "locked.docx"
+    p.write_bytes(OLE)
+    assert detect(str(p)) == "ole"
+    with pytest.raises(DocumentError) as e:
+        extract(str(p))
+    assert e.value.code == "unsupported" and "(OLE)" in e.value.message and ".docx" in e.value.message
+    m = tmp_path / "setup.msi"
+    m.write_bytes(OLE)
+    assert detect(str(m)) is None
+
+
 def test_extract_unsupported_file(tmp_path):
     t = tmp_path / "c.txt"
     t.write_text("just text")

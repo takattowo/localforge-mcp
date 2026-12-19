@@ -16,6 +16,7 @@ path). detect() sorts files by content; extract() returns one result dict:
 Errors raise DocumentError(code, message) with code unsupported,
 missing_extra, encrypted, invalid_arguments or corrupt.
 """
+import os
 import posixpath
 import re
 import zipfile
@@ -40,17 +41,36 @@ def _bad(message):
 
 # ---- detection ----
 
+_OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_OLE_EXT = {".doc", ".docx", ".docm", ".ppt", ".pptx", ".pptm", ".xls", ".xlsx", ".xlsm"}
+_ZIP_EXT = {".docx", ".docm", ".pptx", ".pptm"}
+_OLE_MESSAGE = ("a password-protected or legacy Office file (OLE); "
+                "save it without a password as .docx, .pptx or PDF")
+
+
 def detect(path):
-    """Return "pdf", "docx", "pptx" or None, by content and not by file name."""
+    """Return "pdf", "docx", "pptx", "ole" (an Office file extract refuses) or None, by
+    content; the extension only settles unclear cases. Reads the first 1 KB, and for a
+    zip its directory. Raises DocumentError("corrupt") for a damaged Office zip."""
+    ext = os.path.splitext(str(path))[1].lower()
     with open(path, "rb") as f:
         head = f.read(1024)
+    # Readers accept junk before the header, up to 1 KB; trust that only in a .pdf.
+    if head.startswith(b"%PDF-") or (ext == ".pdf" and b"%PDF-" in head):
+        return "pdf"
+    if head.startswith(_OLE):
+        return "ole" if ext in _OLE_EXT else None
     if not head.startswith(b"PK"):
-        # Readers accept junk before the header, up to 1 KB.
-        return "pdf" if b"%PDF-" in head else None
+        return None
     try:
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError):
+        first = head[30:30 + int.from_bytes(head[26:28], "little")]  # the first local header's name
+        if head.startswith(b"PK\x03\x04") and (
+                first in (b"[Content_Types].xml", b"_rels/.rels")
+                or first.startswith((b"word/", b"ppt/", b"docProps/")) or ext in _ZIP_EXT):
+            raise DocumentError("corrupt", "this file is damaged: its zip directory can't be read") from None
         return None
     if "[Content_Types].xml" in names:
         if "word/document.xml" in names:
@@ -457,6 +477,8 @@ def extract(path, *, pages=None, max_chars=100_000, offset=0):
     characters of the first returned page (to continue a cut page).
     """
     kind = detect(path)
+    if kind == "ole":
+        raise DocumentError("unsupported", _OLE_MESSAGE)
     if kind is None:
         raise DocumentError("unsupported", "Not a PDF, .docx or .pptx file")
     if not isinstance(max_chars, int) or max_chars < MIN_CHARS:
