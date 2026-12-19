@@ -312,6 +312,14 @@ def test_a_folder_over_half_of_checkpoint_max_bytes_is_not_backed_up(tmp_path):
     assert done["checkpoint_skipped"] == "too_large_group" and server.cap.checkpoints.list() == []
 
 
+def test_a_delete_refused_for_a_folder_that_is_not_empty_stores_nothing(tmp_path):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    with pytest.raises(RuntimeFault):
+        server.call("filesystem", {"action": "delete", "path": "d"})
+    assert files_under(tmp_path / "d") == ["a.txt", "sub/b.txt"] and server.cap.checkpoints.list() == []
+
+
 def fs(server, **arguments):
     return server.call("filesystem", arguments)
 

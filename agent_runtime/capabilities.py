@@ -2078,8 +2078,12 @@ class Capabilities:
             with self._locked_paths([target]):
                 try:
                     count = sum(1 for _ in target.rglob("*")) + 1 if target.is_dir() else 1
-                    ids = (self._checkpoint_folder(saved, target, "delete", lambda f: [(f, "delete")])
-                           if target.is_dir() else [self._checkpoint(saved, target, "delete")])
+                    if not target.is_dir():
+                        ids = [self._checkpoint(saved, target, "delete")]
+                    elif recursive:
+                        ids = self._checkpoint_folder(saved, target, "delete", lambda f: [(f, "delete")])
+                    else:
+                        ids = []  # an empty folder has nothing to back up, and a full one is refused
                     _delete(target, recursive)
                 except OSError as e:
                     _fs_error("delete", target, e)
