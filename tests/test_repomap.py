@@ -250,6 +250,8 @@ export const handler = async (req, res) => {
 const helper = (a: number) => a * 2;
 type Id = string;
 export enum Mode { A, B }
+export const Panel = React.memo(function Panel() {
+const Svc = require("svc");
 """
 CS = """
 namespace App.Core
@@ -390,7 +392,8 @@ CASES = [
         "export const handler = async (req, res) => {",
         "const helper = (a: number) => a * 2;",
         "type Id = string;",
-        "export enum Mode { A, B }"], ["return null", "retries"]),
+        "export enum Mode { A, B }",
+        "export const Panel = React.memo(function Panel() {"], ["return null", "retries", "require"]),
     ("view.tsx", "export function View() { return 1; }\n", ["export function View() { return 1; }"], []),
     ("util.mjs", JS, ["export function a() {}", "function b(x) { return x; }"], []),
     ("Core.cs", CS, [

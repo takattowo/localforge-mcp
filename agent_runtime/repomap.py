@@ -138,6 +138,8 @@ def _ts_rules():
         (rf"^{_SP}*(?:export{_SP}+)?(?:default{_SP}+)?(?:declare{_SP}+)?(?:async{_SP}+)?function\b{_SP}*\*?{_SP}*{n}", False, None),
         (rf"^(?:export{_SP}+)?(?:default{_SP}+)?(?:const|let|var){_SP}+{n}{_SP}*(?::[^=\n]+)?={_SP}*(?:async{_SP}*)?"
          rf"(?:\([^)\n]*\)|[A-Za-z_$][\w$]*){_SP}*(?::[^=\n]+)?=>", False, None),
+        # a PascalCase const built by a call: React.memo(...), forwardRef(...), a store slice
+        (rf"^(?:export{_SP}+)?(?:default{_SP}+)?const{_SP}+(?P<name>[A-Z][\w$]*){_SP}*(?::[^=\n]+)?={_SP}*(?!require\b|import\b)[\w.]+\(", False, None),
         (rf"^{_SP}*(?:export{_SP}+)?(?:declare{_SP}+)?type{_SP}+{n}{_SP}*(?:<[^>\n]*>)?{_SP}*=", False, None),
         (rf"^{_SP}*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set){_SP}+)*(?:\*{_SP}*)?{_NOT_CALL}{n}"
          rf"{_SP}*(?:<[^>\n]*>)?{_SP}*\([^)\n]*\){_SP}*(?::{_SP}*[^={{;\n]+)?{_SP}*\{{{_SP}*$", False, "any"),
