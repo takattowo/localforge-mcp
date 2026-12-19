@@ -138,8 +138,12 @@ def _member(zf, name):
             data = f.read(MAX_MEMBER_BYTES + 1)
     except KeyError:
         raise DocumentError("corrupt", f"The file has no {name}") from None
-    except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error) as e:  # OSError stays one
+    except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error) as e:
         raise DocumentError("corrupt", f"Cannot read {name}: {e}") from None
+    except OSError as e:  # a real I/O error has an errno; a damaged bzip2 or lzma stream raises a bare OSError
+        if type(e) is OSError and e.errno is None:
+            raise DocumentError("corrupt", f"Cannot read {name}: {e}") from None
+        raise
     except RuntimeError:  # zipfile's "password required"
         raise DocumentError("unsupported", f"{name} is an encrypted part, which this reader can't open") from None
     if len(data) > MAX_MEMBER_BYTES:

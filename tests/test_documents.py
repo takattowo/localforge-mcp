@@ -191,14 +191,37 @@ def test_io_errors_are_not_called_corrupt(tmp_path, monkeypatch):
         detect(path)
 
 
-def test_member_os_errors_stay_os_errors(tmp_path, monkeypatch):
-    path = make_docx(tmp_path, wp("x"))
+@pytest.mark.parametrize("target", ["word/document.xml", "word/_rels/document.xml.rels", "word/rId1.xml",
+                                    "word/footnotes.xml"])
+def test_member_os_errors_stay_os_errors(tmp_path, monkeypatch, target):
+    body = wp("x") + '<w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr>'
+    path = zipped(tmp_path / "m.docx", {
+        "[Content_Types].xml": CONTENT_TYPES,
+        "word/_rels/document.xml.rels": f'<Relationships xmlns="{RELS}">{rel("rId1", "header", "rId1.xml")}</Relationships>',
+        "word/document.xml": f'<w:document xmlns:w="{W}" xmlns:r="{R}"><w:body>{body}</w:body></w:document>',
+        "word/rId1.xml": f'<w:hdr xmlns:w="{W}">{wp("H")}</w:hdr>',
+        "word/footnotes.xml": notes_part("footnote", [(1, "n")])})
+    real = zipfile.ZipFile.open
 
-    def locked(*a, **k):
-        raise PermissionError("locked")
+    def locked(self, name, *a, **k):
+        if getattr(name, "filename", name) == target:
+            raise PermissionError("locked")
+        return real(self, name, *a, **k)
     monkeypatch.setattr(zipfile.ZipFile, "open", locked)
     with pytest.raises(PermissionError):
         extract(path)
+
+
+def test_a_damaged_bzip2_member_is_corrupt_not_an_io_error(tmp_path):
+    path = tmp_path / "b.docx"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_BZIP2) as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>{wp("hello " * 50)}</w:body></w:document>')
+    _, data_at = local_header(str(path), "word/document.xml")
+    set_bytes(str(path), data_at + 4, b"\xff" * 8)  # past "BZh9": the block header
+    with pytest.raises(DocumentError) as e:
+        extract(str(path))
+    assert e.value.code == "corrupt"
 
 
 def test_unexpected_errors_become_corrupt(tmp_path, monkeypatch):
