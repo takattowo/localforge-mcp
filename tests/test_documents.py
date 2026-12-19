@@ -471,8 +471,9 @@ def tbl(*rows, x, y):
             f"<a:graphic><a:graphicData><a:tbl>{trs}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
 
 
-def make_pptx(tmp_path, slides, order=None, name="d.pptx"):
-    """slides: list of dicts with shapes (str), hidden (bool) and notes (str or None)."""
+def make_pptx(tmp_path, slides, order=None, name="d.pptx", extra=None):
+    """slides: list of dicts with shapes (str), hidden (bool), notes (str or None) and rels
+    (more slide Relationship elements); extra: more zip members."""
     order = order or list(range(1, len(slides) + 1))
     members = {"[Content_Types].xml": CONTENT_TYPES}
     ids = "".join(f'<p:sldId id="{256 + k}" r:id="rId{k + 10}"/>' for k in order)
@@ -485,13 +486,29 @@ def make_pptx(tmp_path, slides, order=None, name="d.pptx"):
         show = ' show="0"' if s.get("hidden") else ""
         members[f"ppt/slides/slide{k}.xml"] = (f"<p:sld {NS}{show}><p:cSld><p:spTree>{s.get('shapes', '')}</p:spTree></p:cSld></p:sld>")
         srels = f'<Relationship Id="rId1" Type="{R}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        srels += s.get("rels", "")
         if s.get("notes"):
             srels += f'<Relationship Id="rId2" Type="{R}/notesSlide" Target="../notesSlides/notesSlide{k}.xml"/>'
             shapes = sp(ph="sldImg") + sp(s["notes"], ph="body") + sp("NUMBERPLACE", ph="sldNum")
             members[f"ppt/notesSlides/notesSlide{k}.xml"] = (
                 f"<p:notes {NS}><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:notes>")
         members[f"ppt/slides/_rels/slide{k}.xml.rels"] = f'<Relationships xmlns="{RELS}">{srels}</Relationships>'
+    members.update(extra or {})
     return zipped(tmp_path / name, members)
+
+
+DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+
+
+def frame(uri, inner, y=0):
+    return (f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="f"/><p:cNvGraphicFramePr/><p:nvPr/>'
+            f'</p:nvGraphicFramePr><p:xfrm><a:off x="0" y="{y}"/><a:ext cx="1" cy="1"/></p:xfrm>'
+            f'<a:graphic><a:graphicData uri="{uri}">{inner}</a:graphicData></a:graphic></p:graphicFrame>')
+
+
+def rel(rid, kind, target):
+    return f'<Relationship Id="{rid}" Type="{R}/{kind}" Target="{target}"/>'
 
 
 # ---- pptx ----
@@ -553,8 +570,46 @@ def test_deep_pptx_group_nesting_is_corrupt(tmp_path):
 
 
 def test_pptx_slide_without_text_gets_a_note(tmp_path):
-    r = extract(make_pptx(tmp_path, [{"shapes": ""}, {"shapes": sp("words")}]))
-    assert r["notes"] == ["slide 1 has no text (pictures only?)"]
+    pic = '<p:pic><p:nvPicPr><p:cNvPr id="5" name="p"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr></p:pic>'
+    r = extract(make_pptx(tmp_path, [{"shapes": ""}, {"shapes": sp("words")}, {"shapes": pic}]))
+    assert r["notes"] == ["slide 1 has no text", "slide 3 has no text (pictures only?)"]
+
+
+def test_pptx_smartart_text_one_line_per_point(tmp_path):
+    data = (f'<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}"><dgm:ptLst>'
+            '<dgm:pt modelId="0" type="doc"><dgm:t><a:bodyPr/><a:p/></dgm:t></dgm:pt>'
+            '<dgm:pt modelId="1"><dgm:t><a:p><a:r><a:t>Plan</a:t></a:r></a:p></dgm:t></dgm:pt>'
+            '<dgm:pt modelId="2" type="parTrans"/>'
+            '<dgm:pt modelId="3"><dgm:t><a:p><a:r><a:t>Bu</a:t></a:r><a:r><a:t>ild</a:t></a:r></a:p></dgm:t></dgm:pt>'
+            "</dgm:ptLst></dgm:dataModel>")
+    ids = f'<dgm:relIds xmlns:dgm="{DGM}" r:dm="rId5" r:lo="rId6" r:qs="rId7" r:cs="rId8"/>'
+    shapes = sp("Steps", x=0, y=0) + frame(DGM, ids, y=100)
+    path = make_pptx(tmp_path, [{"shapes": shapes, "rels": rel("rId5", "diagramData", "../diagrams/data1.xml")}],
+                     extra={"ppt/diagrams/data1.xml": data})
+    assert body_of(extract(path)) == "Steps\nPlan\nBuild"
+
+
+def test_pptx_chart_titles_and_unreadable_chart(tmp_path):
+    titled = (f'<c:chartSpace xmlns:c="{CHART}" xmlns:a="{A}"><c:chart><c:title><c:tx><c:rich><a:bodyPr/>'
+              "<a:p><a:r><a:t>Sales </a:t></a:r><a:r><a:t>2026</a:t></a:r></a:p></c:rich></c:tx></c:title>"
+              "<c:plotArea><c:valAx><c:title><c:tx><c:rich><a:p><a:r><a:t>Axis</a:t></a:r></a:p></c:rich></c:tx>"
+              "</c:title></c:valAx></c:plotArea></c:chart></c:chartSpace>")
+    untitled = f'<c:chartSpace xmlns:c="{CHART}"><c:chart><c:plotArea/></c:chart></c:chartSpace>'
+    shapes = "".join(frame(CHART, f'<c:chart xmlns:c="{CHART}" r:id="{rid}"/>', y=y)
+                     for rid, y in (("rId5", 0), ("rId6", 100), ("rId9", 200)))  # rId9 has no part
+    rels = rel("rId5", "chart", "../charts/chart1.xml") + rel("rId6", "chart", "../charts/chart2.xml")
+    path = make_pptx(tmp_path, [{"shapes": shapes, "rels": rels}],
+                     extra={"ppt/charts/chart1.xml": titled, "ppt/charts/chart2.xml": untitled})
+    r = extract(path)
+    assert body_of(r) == "[chart: Sales 2026]\n[chart]"
+    assert r["notes"] == ["slide 1 has a chart that couldn't be read"]
+
+
+def test_pptx_alternate_content_and_footer_placeholders(tmp_path):
+    alt = (f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="p14">{sp("new", x=0, y=100)}</mc:Choice>'
+           f'<mc:Fallback>{sp("old", x=0, y=100)}</mc:Fallback></mc:AlternateContent>')
+    shapes = sp("Body", x=0, y=0) + alt + sp("Footer text", ph="ftr") + sp("3", ph="sldNum") + sp("Dec", ph="dt")
+    assert body_of(extract(make_pptx(tmp_path, [{"shapes": shapes}]))) == "Body\nnew"
 
 
 # ---- pdf ----

@@ -453,26 +453,59 @@ def _placeholder(sp):
     return None
 
 
-def _shape_items(tree):
-    """[(position, lines, is_title)] for the shapes under tree, groups flattened into one item."""
+def _frame_lines(frame, zf, rels, bad):
+    """A graphicFrame's lines: table rows, "[chart: title]", or SmartArt text one line per point.
+    A chart or SmartArt whose part can't be read adds its kind to bad."""
+    data = next((c for c in frame.iter() if _local(c) == "graphicData"), None)
+    uri = (data.get("uri") or "") if data is not None else ""
+    kind = "chart" if uri.endswith("/chart") else "SmartArt" if uri.endswith("/diagram") else None
+    if kind is None:
+        return ["| " + " | ".join(_tc_text(tc) for tc in tr if _local(tc) == "tc") + " |"
+                for t in frame.iter() if _local(t) == "tbl" for tr in t if _local(tr) == "tr"]
+    ref = next((c for c in data if _local(c) in ("chart", "relIds")), None)
+    rel = rels.get(_attr(ref, "dm" if kind == "SmartArt" else "id")) if ref is not None else None
+    try:
+        root = _xml(zf, rel[1]) if rel is not None else None
+    except DocumentError:
+        root = None
+    if root is None:
+        bad.append(kind)
+        return []
+    if kind == "SmartArt":
+        return [" ".join(ls) for pt in root.iter() if _local(pt) == "pt"
+                for t in pt if _local(t) == "t" for ls in [_paragraph_lines(t)] if ls]
+    chart = next((c for c in root if _local(c) == "chart"), root)
+    title = next((c for c in chart if _local(c) == "title"), None)  # not an axis title
+    text = ""
+    if title is not None:
+        rich = next((c for c in title.iter() if _local(c) == "rich"), None)
+        text = " ".join(_paragraph_lines(rich) if rich is not None else
+                        [v.text.strip() for v in title.iter() if _local(v) == "v" and (v.text or "").strip()])
+    return [f"[chart: {text}]" if text else "[chart]"]
+
+
+def _shape_items(tree, ctx):
+    """[(position, lines, is_title)] for the shapes under tree, groups flattened into one item.
+    ctx is (zip, slide rels, list collecting unreadable chart/SmartArt kinds)."""
     items = []
     for el in tree:
         tag = _local(el)
         title = False
         if tag == "sp":
+            ph = _placeholder(el)
+            if ph in ("ftr", "dt", "sldNum"):
+                continue
             body = next((c for c in el if _local(c) == "txBody"), None)
             lines = _paragraph_lines(body) if body is not None else []
-            title = _placeholder(el) in ("title", "ctrTitle")
+            title = ph in ("title", "ctrTitle")
         elif tag == "grpSp":
-            lines = [line for _, ls, _ in sorted(_shape_items(el), key=lambda i: i[0]) for line in ls]
+            lines = [line for _, ls, _ in sorted(_shape_items(el, ctx), key=lambda i: i[0]) for line in ls]
         elif tag == "graphicFrame":
-            lines = []
-            for t in el.iter():
-                if _local(t) == "tbl":
-                    for tr in t:
-                        if _local(tr) == "tr":
-                            cells = [_tc_text(tc) for tc in tr if _local(tc) == "tc"]
-                            lines.append("| " + " | ".join(cells) + " |")
+            lines = _frame_lines(el, *ctx)
+        elif tag == "AlternateContent":  # the Choice; the Fallback is a copy
+            choice = next((c for c in el if _local(c) == "Choice"), None)
+            items += _shape_items(choice, ctx) if choice is not None else []
+            continue
         else:
             continue
         if lines:
@@ -482,19 +515,21 @@ def _shape_items(tree):
 
 def _slide_text(zf, part):
     root = _xml(zf, part)
+    rels, bad = _rels(zf, part), []
     tree = next((c for c in root.iter() if _local(c) == "spTree"), None)
-    items = _shape_items(tree) if tree is not None else []
+    items = _shape_items(tree, (zf, rels, bad)) if tree is not None else []
     lines = ["# " + " ".join(ls) for _, ls, title in items if title]
     lines += [line for _, ls, title in sorted((i for i in items if not i[2]), key=lambda i: i[0]) for line in ls]
     body = "\n".join(lines)
-    notes_part = next((t for kind, t in _rels(zf, part).values() if kind == "notesSlide"), None)
+    notes_part = next((t for kind, t in rels.values() if kind == "notesSlide"), None)
     if notes_part and notes_part in zf.namelist():
         notes_tree = next((c for c in _xml(zf, notes_part).iter() if _local(c) == "spTree"), [])
         notes = [line for sp in notes_tree if _local(sp) == "sp" and _placeholder(sp) == "body"
                  for tb in sp if _local(tb) == "txBody" for line in _paragraph_lines(tb)]
         if notes:
             body = (body + "\n\n" if body else "") + "Notes:\n" + "\n".join(notes)
-    return body, root.get("show") == "0"
+    pics = tree is not None and any(_local(e) == "pic" for e in tree.iter())
+    return body, root.get("show") == "0", bad, pics
 
 
 def _pptx(path, stack):
@@ -509,9 +544,11 @@ def _pptx(path, stack):
         slides.append(rel[1])
 
     def get(n):
-        body, hidden = _slide_text(zf, slides[n - 1])
-        note = None if body else f"slide {n} has no text (pictures only?)"
-        return f"--- slide {n}{' (hidden)' if hidden else ''} ---", body, note
+        body, hidden, bad, pics = _slide_text(zf, slides[n - 1])
+        notes = [f"slide {n} has a {kind} that couldn't be read" for kind in dict.fromkeys(bad)]
+        if not body and not bad:
+            notes.append(f"slide {n} has no text" + (" (pictures only?)" if pics else ""))
+        return f"--- slide {n}{' (hidden)' if hidden else ''} ---", body, "; ".join(notes) or None
     return len(slides), get
 
 
