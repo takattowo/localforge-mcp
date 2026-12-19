@@ -1227,13 +1227,16 @@ class LspManager:
             with self._lock:  # a change other files may see, as a didChange is
                 if s.client is not client:
                     continue  # restarted meanwhile: the new server reads the disk
+                # an open file's content is ours, not the disk's (LSP): only a closed one changes what others see
+                closed = any(uri_key(e["uri"]) not in s.docs for e in events)
                 mark = {"at": self.clock(), "refreshed": client.diagnostics_refreshed,
                         "seq": client.diagnostics_seq, "epoch": s.epoch}
                 try:
                     client.notify("workspace/didChangeWatchedFiles", {"changes": events})
                 except LspError:
                     continue  # a dead client restarts on its next use
-                self._bump(s, mark)
+                if closed:
+                    self._bump(s, mark)
 
     def _read(self, path):
         """path's text as servers see it (UTF-8, BOM stripped); when unreadable, close it where open and refuse."""

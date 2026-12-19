@@ -1789,6 +1789,28 @@ def test_a_push_re_baseline_falls_back_for_a_file_not_published_again(manager, t
     assert (r["status"], r["new_count"], r["error_count"]) == ("ok", 1, 2)
 
 
+def test_files_changed_voids_cached_baselines_only_for_a_file_not_open(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    assert m.diagnostics(a)["status"] == "ok"  # cached as the baseline
+    touch(a, "E1\nE2\n")
+    m.files_changed([(a, 2)])  # the edit tools send this first; the server still holds a's pushed text
+    wait_until(lambda: logged(tmp_path, "workspace/didChangeWatchedFiles"))
+    sent = len(read_log(tmp_path))
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["new_count"]) == ("ok", 1)
+    assert read_log(tmp_path)[sent]["method"] == "textDocument/didChange"  # no baseline fetch first
+    touch(b, "y\n")
+    m.files_changed([(b, 2)])  # b is not open: what a sees may change
+    wait_until(lambda: len(logged(tmp_path, "workspace/didChangeWatchedFiles")) == 2)
+    sent = len(read_log(tmp_path))
+    touch(a, "E2\n")
+    r = m.check_edit(a, "E1\nE2\n", "E2\n")
+    assert (r["status"], r["fixed_count"]) == ("ok", 1)
+    assert read_log(tmp_path)[sent]["method"] == "textDocument/diagnostic"  # fetched again first
+
+
 def test_check_edit_without_a_cached_baseline(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\nE2\n")
     m = manager({"python": lint_spec(tmp_path)})
