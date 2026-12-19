@@ -515,6 +515,18 @@ def test_a_prune_between_picking_a_restore_target_and_writing_it_waits(tmp_path,
     store.close()
 
 
+def test_a_restore_or_undo_that_finds_nothing_leaves_pruning_running(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"same")
+    edit(store, f, b"same")  # an undo of it would change nothing
+    for attempt in (lambda: store.restore(entry_id="none"), lambda: store.restore(group="none"),
+                    lambda: store.undo(work / "never.txt"), lambda: store.undo(f)):
+        with pytest.raises(CheckpointError) as caught:
+            attempt()
+        assert caught.value.code == "not_found"
+    assert "skipped" not in store.prune()
+
+
 def test_a_restore_flushes_the_file_to_disk_before_it_replaces_the_old_one(store, work, monkeypatch):
     f = work / "a.txt"
     f.write_bytes(b"seventeen bytes!!")

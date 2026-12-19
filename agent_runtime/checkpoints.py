@@ -474,15 +474,35 @@ class CheckpointStore:
         if (entry_id is None) == (group is None):
             raise CheckpointError("invalid_arguments", "restore takes entry_id or group, not both or neither")
         self._require()
-        with self._lock:
+
+        def pick():
             if entry_id is not None:
-                targets = [self._get(entry_id)]
-            else:
-                targets = list(self._firsts(group).values())
-                if not targets:
-                    raise CheckpointError("not_found", f"No checkpoints in group {group}")
-            self._prune_paused += 1  # in the hold that picked the targets: a prune now could drop them
-        return self._restore(targets)
+                return [self._get(entry_id)]
+            targets = list(self._firsts(group).values())
+            if not targets:
+                raise CheckpointError("not_found", f"No checkpoints in group {group}")
+            return targets
+
+        with self._pausing(pick) as targets:
+            return self._restore(targets)
+
+    @contextlib.contextmanager
+    def _pausing(self, pick):
+        """Pause pruning while a restore writes back the targets pick() chose: a prune in between
+        could drop them. pick runs under the lock, in the same hold that pauses; a prune due
+        meanwhile runs once the last restore ends."""
+        with self._lock:
+            picked = pick()  # a not_found raises before the pause
+            self._prune_paused += 1
+        try:
+            yield picked
+        finally:
+            with self._lock:
+                self._prune_paused -= 1
+                due = self._prune_due and not self._prune_paused
+                self._prune_due = self._prune_due and not due
+            if due:
+                self._auto_prune()
 
     def _firsts(self, group):
         """The earliest entry per file of a group: what a group restore writes back."""
@@ -523,56 +543,47 @@ class CheckpointStore:
 
     def _restore(self, targets, skipped=None, revived=()):
         """Write targets back, every check done first, then mark what that undid. skipped is set
-        for an undo. The caller paused pruning (_prune_paused += 1) in the lock hold that picked
-        targets; this lifts it. The store lock is taken per file and for the marking only, so saves go on
-        while a big group is written."""
+        for an undo. Callers run it inside _pausing. The store lock is taken per file and for the
+        marking only, so saves go on while a big group is written."""
         what = "restore" if skipped is None else "undo"
-        try:
-            missing = [e["path"] for e in targets if e["existed"] and not self._blob(e["sha256"]).is_file()]
-            if missing:
-                raise CheckpointError("blob_missing", "Backup content is gone (pruned or deleted) for: "
-                                      + ", ".join(missing) + "; nothing was restored")
-            folders = [e["path"] for e in targets if os.path.isdir(e["path"])]
-            if folders:
-                raise CheckpointError("restore_failed", "A folder is there now: " + ", ".join(folders)
-                                      + "; nothing was restored")
-            for entry in targets:
-                self._check_target(entry["path"])
-            undo_group = self.begin(what)
-            own = undo_group if skipped is not None else None
-            with self._lock:
-                pos, by_key, last = self._scan()
-            restored = []
-            for entry in targets:
-                try:
-                    restored.append(self._restore_one(entry, last[entry["group"], entry["key"]], undo_group, own))
-                except (OSError, CheckpointError) as e:
-                    changed = [r["path"] for r in restored if r["result"] != "unchanged"]
-                    code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
-                                 else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
-                    err = CheckpointError(code, f"{why}. Restored before it: {', '.join(changed) or 'none'}; "
-                                          f"restore group {undo_group} puts those back.")
-                    err.restored, err.undo_group = changed, undo_group
-                    raise err from e
-            result = {"restored": restored, "undo_group": undo_group}
-            with self._lock:
-                marks, clears = self._marks_for(targets, skipped, revived, pos, by_key)
-                try:
-                    self._mark(marks, undo_group, clears)
-                except OSError as e:
-                    result["warning"] = f"the {what} worked but couldn't be recorded: {_one_line(e)}"
-                if self._over_limits([e for e in self._entries.values() if e["group"] == undo_group]):
-                    del result["undo_group"]  # the next prune drops it
-                    result["note"] = (f"too big to keep a redo: what this {what} replaced is over "
-                                      "checkpoint_max_bytes, so its backup goes at the next prune")
-            return result
-        finally:
-            with self._lock:
-                self._prune_paused -= 1
-                due = self._prune_due and not self._prune_paused
-                self._prune_due = self._prune_due and not due
-            if due:
-                self._auto_prune()
+        missing = [e["path"] for e in targets if e["existed"] and not self._blob(e["sha256"]).is_file()]
+        if missing:
+            raise CheckpointError("blob_missing", "Backup content is gone (pruned or deleted) for: "
+                                  + ", ".join(missing) + "; nothing was restored")
+        folders = [e["path"] for e in targets if os.path.isdir(e["path"])]
+        if folders:
+            raise CheckpointError("restore_failed", "A folder is there now: " + ", ".join(folders)
+                                  + "; nothing was restored")
+        for entry in targets:
+            self._check_target(entry["path"])
+        undo_group = self.begin(what)
+        own = undo_group if skipped is not None else None
+        with self._lock:
+            pos, by_key, last = self._scan()
+        restored = []
+        for entry in targets:
+            try:
+                restored.append(self._restore_one(entry, last[entry["group"], entry["key"]], undo_group, own))
+            except (OSError, CheckpointError) as e:
+                changed = [r["path"] for r in restored if r["result"] != "unchanged"]
+                code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
+                             else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
+                err = CheckpointError(code, f"{why}. Restored before it: {', '.join(changed) or 'none'}; "
+                                      f"restore group {undo_group} puts those back.")
+                err.restored, err.undo_group = changed, undo_group
+                raise err from e
+        result = {"restored": restored, "undo_group": undo_group}
+        with self._lock:
+            marks, clears = self._marks_for(targets, skipped, revived, pos, by_key)
+            try:
+                self._mark(marks, undo_group, clears)
+            except OSError as e:
+                result["warning"] = f"the {what} worked but couldn't be recorded: {_one_line(e)}"
+            if self._over_limits([e for e in self._entries.values() if e["group"] == undo_group]):
+                del result["undo_group"]  # the next prune drops it
+                result["note"] = (f"too big to keep a redo: what this {what} replaced is over "
+                                  "checkpoint_max_bytes, so its backup goes at the next prune")
+        return result
 
     def _check_target(self, path):
         """Before any write: refuse a target whose current file can't be backed up, or whose
@@ -612,7 +623,7 @@ class CheckpointStore:
         key = _path_key(path)
         # Callers must hold the path locks of undo_paths(path) (capabilities does): an edit in
         # flight, saved but not yet written, would otherwise be taken for a no-op and skipped.
-        with self._lock:
+        def pick():
             queue = [e for e in reversed(self._entries.values()) if e["key"] == key and e["undone"] is None]
             if not queue:
                 raise CheckpointError("not_found", f"No edit of {path} left to undo")
@@ -636,8 +647,10 @@ class CheckpointStore:
             # A move is undone whole: its source comes back and its destination goes.
             moved = target["action"] in MOVES
             targets = list(self._firsts(target["group"]).values()) if moved else [target]
-            self._prune_paused += 1  # in the hold that picked the targets: a prune now could drop them
-        return {**self._restore(targets, skipped, revived), "undone": target["id"]}
+            return targets, skipped, revived, target
+
+        with self._pausing(pick) as (targets, skipped, revived, target):
+            return {**self._restore(targets, skipped, revived), "undone": target["id"]}
 
     def _restore_one(self, entry, last, undo_group, own=None):
         """Put back one file, holding the store lock for that file only. last: the file's last
