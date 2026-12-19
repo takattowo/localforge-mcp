@@ -400,6 +400,13 @@ def test_docx_footnotes_and_endnotes_appended(tmp_path):
                          "\n\n--- endnotes ---\n[1] an end")
 
 
+def test_docx_damaged_footnotes_give_a_note(tmp_path):
+    path = zipped(tmp_path / "f.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/footnotes.xml": "<w:footnotes",
+                                        "word/document.xml": f'<w:document xmlns:w="{W}"><w:body>{wp("main")}</w:body></w:document>'})
+    r = extract(path)
+    assert body_of(r) == "main" and r["notes"] == ["footnotes couldn't be read"]
+
+
 def test_docx_page_breaks_split_pages(tmp_path):
     body = (wp("p1 a") + wp("p1 b", PAGE_BREAK, "p2 a")        # explicit break inside a paragraph
             + wp("p3 a", before=True)                          # pageBreakBefore

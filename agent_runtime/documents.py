@@ -414,11 +414,17 @@ def _docx(path, stack):
     out = _Pages([next((_attr(t, "val") for t in s if _local(t) == "type"), None) for s in sects])
     _docx_walk(root, out)
     pages = out.finish()
-    pages[-1] += _docx_notes(zf, "word/footnotes.xml", "footnote", "footnotes")
-    pages[-1] += _docx_notes(zf, "word/endnotes.xml", "endnote", "endnotes")
+    bad = []  # side parts that couldn't be read; the body still is
+    for part, tag, heading in (("word/footnotes.xml", "footnote", "footnotes"),
+                               ("word/endnotes.xml", "endnote", "endnotes")):
+        try:
+            pages[-1] += _docx_notes(zf, part, tag, heading)
+        except DocumentError:
+            bad.append(f"{heading} couldn't be read")
 
     def get(n):
-        return f"--- page {n} ---", pages[n - 1], None if pages[n - 1].strip() else f"page {n} has no text"
+        notes = ([] if pages[n - 1].strip() else [f"page {n} has no text"]) + (bad if n == len(pages) else [])
+        return f"--- page {n} ---", pages[n - 1], "; ".join(notes) or None
     return len(pages), get
 
 
