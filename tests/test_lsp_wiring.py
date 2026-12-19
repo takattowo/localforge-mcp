@@ -95,6 +95,7 @@ def test_the_lsp_tool_is_listed_only_when_lsp_can_run(lsp_server, tmp_path):
     assert "lsp" in names(server) and len(names(server)) == 12
     assert "lsp" not in names(make(ws))
     assert "lsp" not in names(make(ws, lsp=True, mode="WORKSPACE"))  # a mode that runs no programs runs no servers
+    assert "lsp" not in names(make(ws, lsp=True, mode="READ_ONLY"))
     with pytest.raises(RuntimeFault, match="Unknown tool: lsp"):
         make(ws).call("lsp", {"action": "status"})
 
@@ -112,6 +113,28 @@ def test_one_manager_made_on_first_use_with_the_read_roots_and_closed_by_cleanup
     server.cleanup()
     r = server.call("lsp", {"action": "hover", "path": str(f), "line": 1, "symbol": "x"})
     assert (r["status"], r["reason"]) == ("unavailable", "the language servers are shut down")
+
+
+@pytest.mark.lsp
+def test_the_lsp_config_keys_reach_the_specs_and_the_manager(tmp_path, monkeypatch):
+    server = make(tmp_path, lsp=True, lsp_edit_wait={"python": 4.5}, lsp_idle_timeout={"python": 7})
+    assert (server.cap.lsp.specs["python"].edit_wait, server.cap.lsp.specs["python"].idle_timeout) == (4.5, 7)
+    assert set(make(tmp_path, lsp=True, lsp_languages=["typescript"]).cap.lsp.specs) == {"typescript"}
+    seen = {}
+
+    class Spy:
+        def __init__(self, roots, **kw):
+            seen.update(kw)
+
+        def close_all(self):
+            pass
+    monkeypatch.setattr(lsp, "LspManager", Spy)
+    bp, ts, repo = str(tmp_path / "bp.exe"), str(tmp_path / "tsserver.js"), str(tmp_path / "repo")
+    server = make(tmp_path, lsp=True, lsp_overrides={"python": bp}, lsp_tsserver=ts,
+                  lsp_opt_in={"csharp": [repo]}, lsp_max_open=7)
+    server.cap.lsp.manager()
+    assert (seen["overrides"], seen["tsserver"], seen["opt_in"], seen["max_open"]) == (
+        {"python": bp}, ts, {"csharp": [repo]}, 7)
 
 
 @pytest.mark.lsp
