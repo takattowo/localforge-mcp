@@ -207,3 +207,54 @@ def test_a_move_across_drives_is_backed_up_and_settled_too(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "replace", _other_drive)
     done = server.call("filesystem", {"action": "move", "path": "a.txt", "destination": "out/a.txt"})
     assert server.cap.checkpoints.get(done["checkpoint"]["destination"])["after_sha256"] == sha(b"a")
+
+
+def tree(root):
+    (root / "sub").mkdir(parents=True)
+    (root / "a.txt").write_bytes(b"a")
+    (root / "sub" / "b.txt").write_bytes(b"bb")
+
+
+def files_under(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+
+def test_a_folder_delete_backs_up_each_file_and_a_group_restore_brings_them_back(tmp_path):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    done = server.call("filesystem", {"action": "delete", "path": "d", "recursive": True})
+    assert done["checkpoint_files"] == 2 and "checkpoint_skipped" not in done
+    server.cap.checkpoints.restore(group=done["checkpoint_group"])
+    assert files_under(tmp_path / "d") == ["a.txt", "sub/b.txt"] and (tmp_path / "d" / "sub" / "b.txt").read_bytes() == b"bb"
+
+
+def test_a_folder_move_and_copy_are_put_back_by_their_group(tmp_path):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    copied = server.call("filesystem", {"action": "copy", "path": "d", "destination": "c", "recursive": True})
+    moved = server.call("filesystem", {"action": "move", "path": "d", "destination": "m"})
+    assert copied["checkpoint_files"] == moved["checkpoint_files"] == 2
+    store = server.cap.checkpoints
+    store.restore(group=moved["checkpoint_group"])
+    store.restore(group=copied["checkpoint_group"])
+    assert files_under(tmp_path / "d") == ["a.txt", "sub/b.txt"]
+    assert files_under(tmp_path / "m") == files_under(tmp_path / "c") == []
+
+
+def test_a_folder_past_the_file_cap_is_deleted_without_a_checkpoint(tmp_path, monkeypatch):
+    from agent_runtime import capabilities
+    assert capabilities.FOLDER_CHECKPOINT_FILES == 500
+    monkeypatch.setattr(capabilities, "FOLDER_CHECKPOINT_FILES", 1)
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    done = server.call("filesystem", {"action": "delete", "path": "d", "recursive": True})
+    assert done["checkpoint_skipped"] == "too_many_files" and "checkpoint_group" not in done
+    assert not (tmp_path / "d").exists() and server.cap.checkpoints.list() == []
+
+
+def test_a_folder_over_half_of_checkpoint_max_bytes_is_not_backed_up(tmp_path):
+    server = make(tmp_path, checkpoint_max_bytes=4, checkpoint_max_file_bytes=4)
+    tree(tmp_path / "d")
+    (tmp_path / "d" / "c.txt").write_bytes(b"c")
+    done = server.call("filesystem", {"action": "delete", "path": "d", "recursive": True})
+    assert done["checkpoint_skipped"] == "too_large_group" and server.cap.checkpoints.list() == []

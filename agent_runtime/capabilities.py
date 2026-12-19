@@ -1529,10 +1529,13 @@ class Capabilities:
             out["checkpoint"] = saved["id"]
             return saved["id"]
         out["checkpoint_skipped"] = saved["skipped"]
-        self._noted(out, f"No checkpoint: {SKIPPED_WHY.get(saved['skipped'], saved['skipped'])}"
-                         + (f" ({saved['error']})" if saved.get("error") else "")
-                         + "; this edit can't be undone with filesystem undo.")
+        self._skip_note(out, saved["skipped"], saved.get("error"))
         return None
+
+    def _skip_note(self, out, reason, error=None):
+        self._noted(out, f"No checkpoint: {SKIPPED_WHY.get(reason, reason)}"
+                         + (f" ({error})" if error else "")
+                         + "; this edit can't be undone with filesystem undo.")
 
     def _checkpoint_files(self, out, items, label):
         """Back up several (path, action) files as one group: a move's two ends, a folder's
@@ -1550,6 +1553,35 @@ class Capabilities:
         if any(ids):
             out["checkpoint_group"] = group
         return ids
+
+    def _checkpoint_folder(self, out, folder, label, ends, sized=True):
+        """Back up a folder delete, move or copy: each regular file under folder (links are
+        skipped) gives the (path, action) pairs ends(file), all in one group. Past
+        FOLDER_CHECKPOINT_FILES files, or with sized a file over max_file_bytes or a total over
+        max_bytes / 2, nothing is saved. out gets checkpoint_files. Returns the ids to settle."""
+        if self.checkpoints is None:
+            return []
+        files, total = [], 0
+        for root, _, names in os.walk(folder):
+            for name in names:
+                path = Path(root) / name
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                files.append(path)
+                total += info.st_size
+                why = ("too_many_files" if len(files) > FOLDER_CHECKPOINT_FILES
+                       else "too_large" if sized and info.st_size > self.checkpoints.max_file_bytes
+                       else "too_large_group" if sized and total > self.checkpoints.max_bytes / 2 else None)
+                if why:
+                    out["checkpoint_skipped"] = why
+                    self._skip_note(out, why)
+                    return []
+        out["checkpoint_files"] = len(files)
+        return self._checkpoint_files(out, [item for f in files for item in ends(f)], label) if files else []
 
     def _settle(self, entry_id):
         """Record the file's state after a finished edit. The edit is done either way: a lost
@@ -1632,10 +1664,15 @@ class Capabilities:
                         if not recursive:
                             raise RuntimeFault("invalid_arguments", "copying a directory requires recursive=true")
                         self._check_destination("copy", src, dest, overwrite)
+                        saved = {}
+                        ids = self._checkpoint_folder(saved, src, "copy", lambda f: [
+                            (dest / f.relative_to(src), "copy_destination")], sized=False)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copytree(src, dest)
                         count = sum(1 for _ in dest.rglob("*")) + 1
-                        return {"source": str(src), "destination": str(dest), "copied_items": count}
+                        for entry_id in ids:
+                            self._settle(entry_id)
+                        return {"source": str(src), "destination": str(dest), "copied_items": count, **saved}
                 except OSError as e:
                     _fs_error("copy", src, e)
             raise RuntimeFault("not_file", f"Not a file or directory: {src}")
@@ -1954,7 +1991,8 @@ class Capabilities:
             with self._locked_paths([target]):
                 try:
                     count = sum(1 for _ in target.rglob("*")) + 1 if target.is_dir() else 1
-                    ids = [] if target.is_dir() else [self._checkpoint(saved, target, "delete")]
+                    ids = (self._checkpoint_folder(saved, target, "delete", lambda f: [(f, "delete")])
+                           if target.is_dir() else [self._checkpoint(saved, target, "delete")])
                     _delete(target, recursive)
                 except OSError as e:
                     _fs_error("delete", target, e)
@@ -1969,11 +2007,13 @@ class Capabilities:
             saved = {}
             with self._locked_paths([target, dest]):
                 self._check_destination("move", target, dest, overwrite)
-                ids = [] if target.is_dir() else self._checkpoint_files(
-                    saved, [(target, "move_source"), (dest, "move_destination")], "move")
-                if ids and all(ids):
+                ids = (self._checkpoint_folder(saved, target, "move", lambda f: [
+                           (f, "move_source"), (dest / f.relative_to(target), "move_destination")])
+                       if target.is_dir() else self._checkpoint_files(
+                           saved, [(target, "move_source"), (dest, "move_destination")], "move"))
+                if ids and all(ids) and not target.is_dir():
                     saved["checkpoint"] = {"source": ids[0], "destination": ids[1]}
-                note = saved.pop("note", None)
+                skip_note = saved.pop("note", None)
                 try:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     # The resolved dest has the on-disk case; the name asked for may not.
@@ -2012,13 +2052,13 @@ class Capabilities:
                             self._remember(dest)
                             for entry_id in ids:
                                 self._settle(entry_id)
-                            return self._noted({**done, **saved}, note)
+                            return self._noted({**done, **saved}, skip_note)
                 except OSError as e:
                     _fs_error("move", target, e)
                 self._remember(dest)
                 for entry_id in ids:
                     self._settle(entry_id)
-            return self._noted({"source": str(target), "destination": str(dest), **saved}, note)
+            return self._noted({"source": str(target), "destination": str(dest), **saved}, skip_note)
         raise RuntimeFault("invalid_action", f"Unknown filesystem action: {action}")
 
     @staticmethod
