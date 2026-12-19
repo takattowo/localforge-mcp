@@ -127,21 +127,25 @@ def _clear_read_only(path):
     return True
 
 
-def _writable(operation, path):
-    """Run operation(); on PermissionError clear path's read-only attribute and retry once,
-    putting the attribute back if the retry fails too."""
+def _writable(operation, path, again=None):
+    """Run operation(); on PermissionError clear path's read-only attribute and run again()
+    (default: operation), putting the attribute back if that fails too. With again given, it
+    also runs when the attribute was not the cause."""
+    cleared = False
     try:
         return operation()
     except PermissionError:
-        if not _clear_read_only(path):
+        cleared = _clear_read_only(path)
+        if not cleared and again is None:
             raise
     try:
-        return operation()
+        return (again or operation)()
     except OSError:
-        try:
-            os.chmod(path, stat.S_IREAD)
-        except OSError:
-            pass
+        if cleared:
+            try:
+                os.chmod(path, stat.S_IREAD)
+            except OSError:
+                pass
         raise
 
 
@@ -643,10 +647,8 @@ class CheckpointStore:
                                       "matches its sha256); that file was left as it is")
             if mode is not None:
                 os.chmod(temp, mode)  # the file's permissions from before the edit
-            try:
-                _writable(lambda: os.replace(temp, dest), dest)
-            except PermissionError:
-                _replace(temp, dest)  # a virus scanner may still hold the file an edit just wrote
+            # The retries (a virus scanner may still hold the file an edit just wrote) run with the read-only attribute cleared.
+            _writable(lambda: os.replace(temp, dest), dest, again=lambda: _replace(temp, dest))
         finally:
             if os.path.exists(temp):
                 os.chmod(temp, stat.S_IWRITE | stat.S_IREAD)

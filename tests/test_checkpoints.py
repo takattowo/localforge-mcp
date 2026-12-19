@@ -953,3 +953,26 @@ def test_a_save_retries_when_windows_briefly_holds_the_copy_it_drops(store, work
 
     monkeypatch.setattr(os, "unlink", flaky)
     assert "id" in store.save(f, group=store.begin(), action="write") and calls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="read-only attributes block a replace on Windows only")
+def test_a_read_only_file_stays_writable_while_a_restore_retries_the_replace(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    os.chmod(f, 0o444)
+    real, calls = os.replace, []
+
+    def flaky(src, dst):
+        if str(dst) == str(f):
+            calls.append(dst)
+            if not os.stat(dst).st_mode & stat.S_IWRITE or len(calls) == 2:  # read-only, then a scanner's hold
+                raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    try:
+        store.restore(entry_id=entry["id"])
+        assert f.read_bytes() == b"v0"
+    finally:
+        os.chmod(f, 0o666)
