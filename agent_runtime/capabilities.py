@@ -1186,6 +1186,11 @@ class Capabilities:
         raise RuntimeFault("invalid_action", "workspace action must be get, set_cwd or map")
 
     def _repo_map(self, path, budget_tokens, focus):
+        if not (focus is None or isinstance(focus, str) or
+                (isinstance(focus, list) and all(isinstance(item, str) for item in focus))):
+            raise RuntimeFault("invalid_arguments", "focus must be a string or a list of strings")
+        if budget_tokens is not None and (isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int)):
+            raise RuntimeFault("invalid_arguments", "budget_tokens must be an integer")
         # Default the cwd, as git and search do; the cwd itself never moves.
         root = self.paths.resolve(path or ".", cwd=self.cwd, access="read", must_exist=True)
         if not root.is_dir():

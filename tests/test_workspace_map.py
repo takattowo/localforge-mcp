@@ -119,6 +119,18 @@ def test_focus_takes_one_path_or_a_list(tmp_path):
     assert first(focus="lonely.py") == first(focus=["lonely.py"]) == "lonely.py"
 
 
+@pytest.mark.parametrize("arguments, message", [
+    ({"focus": 5}, "focus must be a string or a list of strings"),
+    ({"focus": [1]}, "focus must be a string or a list of strings"),
+    ({"budget_tokens": True}, "budget_tokens must be an integer"),
+])
+def test_map_refuses_a_focus_or_budget_of_the_wrong_type(tmp_path, arguments, message):
+    repo = _repo(tmp_path / "repo")
+    with pytest.raises(RuntimeFault, match=message) as caught:
+        _map(make(tmp_path), repo, **arguments)
+    assert caught.value.code == "invalid_arguments"
+
+
 def test_map_limits_come_from_the_config(tmp_path, monkeypatch):
     repo = _repo(tmp_path / "repo")
     assert "file cap: mapped 1 of 2 files" in _map(make(tmp_path, repo_map_max_files=1), repo)["notes"]
