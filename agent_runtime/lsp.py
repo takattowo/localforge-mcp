@@ -19,6 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from .job import adopt as job_adopt
+from .job import track as job_track
+
 
 @dataclass
 class ServerSpec:
@@ -305,6 +308,14 @@ class _Slot:
         self.event, self.reply = threading.Event(), None
 
 
+def _close_quietly(pipes):
+    for pipe in pipes:
+        try:
+            pipe.close()
+        except (OSError, ValueError):
+            pass
+
+
 def _reap(proc):
     try:
         proc.kill()
@@ -314,6 +325,9 @@ def _reap(proc):
         proc.wait(2)
     except subprocess.TimeoutExpired:
         pass
+    # Off-thread: closing a pipe that a blocked reader holds waits for that read to end.
+    pipes = [p for p in (proc.stdin, proc.stdout, proc.stderr) if p is not None]
+    threading.Thread(target=_close_quietly, args=(pipes,), daemon=True).start()
 
 
 def default_spawn(argv, cwd, env):
@@ -322,14 +336,20 @@ def default_spawn(argv, cwd, env):
     if os.name == "nt":
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         proc = subprocess.Popen(argv, cwd=cwd, env=env, creationflags=flags, **pipes)
+        job_adopt(proc.pid)  # dies with LocalForge, however that ends
+        job = job_track(proc.pid)  # reaches tsserver and MSBuild hosts even after their parent exited
 
         def kill_tree():
-            # tsserver and MSBuild hosts outlive their parent: always the whole tree.
-            try:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            # Both: taskkill /T follows parent links but only while the root lives; the job also reaches
+            # orphans, but misses what a launcher .exe started before job_track ran.
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if job is not None:
+                job.terminate()
             _reap(proc)
     else:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, **pipes)
@@ -347,9 +367,9 @@ class LspClient:
     """One language server over stdio. start() spawns and initializes it; request() and notify() talk to it;
     a reader thread answers its requests and keeps diagnostics, progress and logs; close() stops it."""
 
-    def __init__(self, spec_argv, root, *, spawn=default_spawn, settings=None, initialization_options=None,
+    def __init__(self, argv, root, *, spawn=default_spawn, settings=None, initialization_options=None,
                  clock=time.monotonic):
-        self.argv, self.root = list(spec_argv), Path(root)
+        self.argv, self.root = list(argv), Path(root)
         self.spawn, self.clock = spawn, clock
         self.settings = settings or {}
         self.initialization_options = initialization_options or {}
@@ -598,7 +618,7 @@ class LspClient:
                 for key in ("message", "percentage"):
                     if value.get(key) is not None:
                         entry[key] = value[key]
-                entry["done"] = kind == "end"
+                entry["done"] = kind == "end" or (kind == "report" and entry.get("done", False))
                 self._last_progress = token
                 self.changed.notify_all()
         elif method in ("window/logMessage", "window/showMessage"):
@@ -923,11 +943,11 @@ class LspManager:
     def _boot(self, s, client):
         try:
             client.start(s.spec.startup_timeout)
-        except (LspError, OSError) as e:
+        except LspError as e:
             with self._lock:
                 if s.client is client:
                     s.client, s.state = None, "failed"
-                    s.reason, s.stderr = f"start failed: {getattr(e, 'message', e)}", list(client.stderr)[-5:]
+                    s.reason, s.stderr = f"start failed: {e.message}", list(client.stderr)[-5:]
             return
         with self._lock:
             if s.client is client:

@@ -536,6 +536,37 @@ def test_logs_and_stderr_rings(make):
     assert client.stderr[0] == "warming up"
 
 
+def test_finished_tokens_are_pruned_and_reports_after_end_do_not_reopen(make):
+    client = make(after_initialized=[
+        progress("t1", {"kind": "begin", "title": "A"}), progress("t1", {"kind": "end"}),
+        progress("t2", {"kind": "begin", "title": "B"}), progress("t2", {"kind": "end"}),
+        progress("t2", {"kind": "report", "message": "late"}),
+        progress("t3", {"kind": "begin", "title": "C"}), progress("t3", {"kind": "end"}),
+        {"method": "window/logMessage", "params": {"type": 3, "message": "sentinel"}}])
+    assert client.wait_for(lambda: client.logs, 5)
+    assert set(client.progress) == {"t2", "t3"}  # finished ones go, except the newest before a begin
+    assert client.progress["t2"]["done"] and not client.progress_active()
+
+
+def process_alive(pid):
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+    return str(pid) in out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects are Windows only")
+def test_kill_tree_reaches_an_orphaned_grandchild(tmp_path):
+    # The base interpreter: a venv's python.exe is a launcher that starts the real one before the job is set,
+    # which is a race default_spawn shares with LocalForge's other job users.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    script = ("import subprocess, sys, time; time.sleep(0.2); "
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); print(p.pid, flush=True)")
+    proc, kill_tree = lsp.default_spawn([python, "-c", script], str(tmp_path), None)
+    grandchild = int(proc.stdout.readline())
+    assert proc.wait(10) == 0 and process_alive(grandchild)  # its parent is gone
+    kill_tree()
+    wait_until(lambda: not process_alive(grandchild))
+
+
 def test_wait_for_uses_the_clock(tmp_path):
     proc = FakeProc()
     ticks = itertools.count(0, 10)

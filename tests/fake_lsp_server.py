@@ -139,7 +139,9 @@ def main():
             reply["result"] = sc.get("responses", {}).get(method)
         delay = sc.get("delays", {}).get(method, 0)
         if delay:
-            threading.Timer(delay, send, [reply]).start()
+            timer = threading.Timer(delay, send, [reply])
+            timer.daemon = True
+            timer.start()
         else:
             send(reply)
     if sc.get("ignore_exit"):
