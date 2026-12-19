@@ -910,3 +910,15 @@ def test_a_failed_group_restore_names_what_it_did_in_fields_too(store, work, mon
         store.restore(group=group)
     assert caught.value.restored == [str(a)]
     assert f"restore group {caught.value.undo_group} puts" in caught.value.message
+
+
+def test_a_save_replaces_a_truncated_blob_of_the_same_content(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"old content")
+    first = edit(store, f, b"new")
+    store._blob(first["sha256"]).write_bytes(b"old")  # a crash left it short
+    f.write_bytes(b"old content")
+    second = store.save(f, group=store.begin(), action="write")
+    f.write_bytes(b"newer")
+    store.restore(entry_id=second["id"])
+    assert f.read_bytes() == b"old content"

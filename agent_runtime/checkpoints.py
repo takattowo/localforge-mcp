@@ -308,10 +308,15 @@ class CheckpointStore:
             raise
         return temp, sha256, size
 
-    def _place_blob(self, temp, sha256):
-        """Under the lock: move a staged copy to its blob path, or drop it if that content is stored."""
+    def _place_blob(self, temp, sha256, size):
+        """Under the lock: move a staged copy to its blob path, or drop it if that content is
+        stored whole (a blob of the wrong size is a crash's leftover: it is replaced)."""
         blob = self._blob(sha256)
-        if blob.exists():
+        try:
+            stored = blob.stat().st_size == size
+        except FileNotFoundError:
+            stored = False
+        if stored:
             os.unlink(temp)
         else:
             blob.parent.mkdir(parents=True, exist_ok=True)
@@ -356,7 +361,7 @@ class CheckpointStore:
                     self._saves = 0
                     self._auto_prune()
                 if temp is not None:
-                    self._place_blob(temp, sha256)
+                    self._place_blob(temp, sha256, size)
                     temp = None
                 now = self.clock()
                 entry = {"id": self._new_id(), "group": group,
