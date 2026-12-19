@@ -1346,7 +1346,8 @@ class LspManager:
                 if not fresh:
                     self._push(s, path, old_text, False)
                     before, fresh = self._fresh_diag(s, path, self.clock() + wait)
-                self._push(s, path, new_text, True)  # equals the disk now, so a save
+                # no didSave though it equals the disk now: basedpyright re-checks on save, ~250 ms per check
+                self._push(s, path, new_text, False)
                 if fresh:
                     after, fresh = self._fresh_diag(s, path, self.clock() + wait)
             ms = round((time.monotonic() - started) * 1000)
