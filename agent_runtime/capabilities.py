@@ -1568,10 +1568,11 @@ class Capabilities:
         return ids
 
     def _checkpoint_folder(self, out, folder, label, ends, sized=True):
-        """Back up a folder delete, move or copy: each regular file under folder (links, and
-        folders reached through them, are skipped) gives the (path, action) pairs ends(file), all in one group. Past
-        FOLDER_CHECKPOINT_FILES files, or with sized a file over max_file_bytes or a total over
-        max_bytes / 2, nothing is saved. out gets checkpoint_files. Returns the ids to settle."""
+        """Back up a folder delete, move or copy: each regular file under folder gives the
+        (path, action) pairs ends(file), all in one group; links, and folders reached through
+        them, are skipped and counted in a note. Past FOLDER_CHECKPOINT_FILES files, or with sized
+        a file over max_file_bytes or a total over max_bytes / 2, nothing is saved. out gets
+        checkpoint_files, the files actually saved. Returns the ids to settle."""
         if self.checkpoints is None:
             return []
         if repomap._is_link(folder):
