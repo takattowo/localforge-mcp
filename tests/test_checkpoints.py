@@ -316,24 +316,71 @@ def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, m
     assert len(calls) == 2
 
 
+def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=100, clock=clock)
+    groups = []
+    for tag, count, size in (("big", 5, 30), ("small", 5, 10), ("newest", 1, 10)):
+        group = store.begin()
+        for i in range(count):
+            f = work / f"{tag}{i}"
+            f.write_bytes((f"{tag}{i}".encode() * size)[:size])
+            store.save(f, group=group, action="apply_patch")
+        groups.append(group)
+        clock.now += 1
+    # 210 bytes: dropping "big" whole gets to 60, so "small" stays whole too.
+    assert store.prune()["entries_removed"] == 5
+    assert [len(store.list(group=g)) for g in groups] == [0, 5, 1]
+
+
+def test_prune_always_keeps_the_newest_group(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=100, clock=clock)
+    older, newest = store.begin(), store.begin()
+    (work / "old").write_bytes(b"o" * 10)
+    store.save(work / "old", group=older, action="write")
+    for i in range(3):
+        (work / f"n{i}").write_bytes(b"%d" % i * 60)
+        store.save(work / f"n{i}", group=newest, action="apply_patch")  # 180 bytes, over max_bytes alone
+    clock.now += 8 * DAY
+    assert store.prune()["entries_removed"] == 1
+    assert len(store.list(group=newest)) == 3 and len(blob_files(store)) == 3
+
+
+def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch):
+    monkeypatch.setattr(checkpoints, "MAX_ENTRIES", 3)
+    store = CheckpointStore(tmp_path / "ck")
+    (work / "a").write_bytes(b"a")
+    groups = []
+    for count in (2, 1, 2):
+        group = store.begin()
+        for _ in range(count):
+            store.save(work / "a", group=group, action="write")
+        groups.append(group)
+    assert store.prune()["entries_removed"] == 2
+    assert [len(store.list(group=g)) for g in groups] == [0, 1, 2]
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)
     (work / "a").write_bytes(b"a")
     store.save(work / "a", group=store.begin(), action="write")
+    kept = store.save(work / "a", group=store.begin(), action="write")
     clock.now += 8 * DAY
     store.close()
     reopened = CheckpointStore(tmp_path / "ck", clock=clock)
-    assert reopened.list() == []
+    assert [e["id"] for e in reopened.list()] == [kept["id"]]  # the newest group always stays
     reopened.close()
     store = CheckpointStore(tmp_path / "ck", max_bytes=1, clock=clock)
     for i in range(199):
         (work / "a").write_bytes(b"x%d" % i)
-        store.save(work / "a", group=store.begin(), action="write")
-    assert len(store.list(limit=500)) == 199
+        last = store.save(work / "a", group=store.begin(), action="write")
+    assert len(store.list(limit=500)) == 200
     newest = store.save(work / "a", group=store.begin(), action="write")
-    # Every blob is over the 1-byte limit; the prune runs before the 200th entry is added.
-    assert [e["id"] for e in store.list(limit=500)] == [newest["id"]]
+    # Every blob is over the 1-byte limit; the prune runs before the 200th save's entry is
+    # added, and keeps only the newest group there was.
+    assert [e["id"] for e in store.list(limit=500)] == [newest["id"], last["id"]]
 
 
 def test_the_index_survives_a_restart_and_skips_a_corrupt_line(tmp_path, work):

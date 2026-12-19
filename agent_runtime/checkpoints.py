@@ -28,6 +28,8 @@ ACTIONS = frozenset({"write", "replace_text", "multi_edit", "apply_patch", "dele
 CHUNK = 1 << 20
 # Saves between automatic prunes.
 PRUNE_EVERY = 200
+# Most entries kept: past it prune drops the oldest groups.
+MAX_ENTRIES = 50_000
 # Fields an index entry record must have.
 _REQUIRED = ("id", "group", "time", "path", "key", "action", "existed")
 
@@ -485,27 +487,36 @@ class CheckpointStore:
     # pruning ---------------------------------------------------------
 
     def prune(self):
-        """Drop entries past max_age_seconds, then the oldest while the blobs they
-        reference total over max_bytes, then delete blobs nothing references."""
+        """Drop whole groups, never part of one, and always keep the newest group: those whose
+        newest entry is past max_age_seconds, then the oldest while the blobs they reference
+        total over max_bytes or the entries number over MAX_ENTRIES. Then delete blobs nothing
+        references."""
         self._require()
         with self._lock:
+            members, last = {}, {}
+            for i, e in enumerate(self._entries.values()):
+                members.setdefault(e["group"], []).append(e)
+                last[e["group"]] = i
+            order = sorted(members, key=last.get)  # oldest first, by each group's newest entry
             cutoff = self.clock() - self.max_age_seconds
-            kept = [e for e in self._entries.values() if e["_ts"] >= cutoff]
+            kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff] + order[-1:]
             refs, sizes = {}, {}
-            for e in kept:
-                if e["existed"]:
-                    refs[e["sha256"]] = refs.get(e["sha256"], 0) + 1
-                    sizes[e["sha256"]] = e["size"] or 0
-            total = sum(sizes.values())
-            drop = 0
-            while total > self.max_bytes and drop < len(kept):
-                e = kept[drop]
+            for g in kept:
+                for e in members[g]:
+                    if e["existed"]:
+                        refs[e["sha256"]] = refs.get(e["sha256"], 0) + 1
+                        sizes[e["sha256"]] = e["size"] or 0
+            total, count, drop = sum(sizes.values()), sum(len(members[g]) for g in kept), 0
+            while drop < len(kept) - 1 and (total > self.max_bytes or count > MAX_ENTRIES):
+                for e in members[kept[drop]]:
+                    count -= 1
+                    if e["existed"]:
+                        refs[e["sha256"]] -= 1
+                        if not refs[e["sha256"]]:
+                            total -= sizes.pop(e["sha256"])
                 drop += 1
-                if e["existed"]:
-                    refs[e["sha256"]] -= 1
-                    if not refs[e["sha256"]]:
-                        total -= sizes.pop(e["sha256"])
-            kept = kept[drop:]
+            keep = set(kept[drop:])
+            kept = [e for e in self._entries.values() if e["group"] in keep]
             removed = len(self._entries) - len(kept)
             if removed or self._rewrite_due:
                 self._rewrite(kept)
