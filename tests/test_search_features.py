@@ -128,3 +128,24 @@ def test_sort_mtime_lists_newest_files_first(tmp_path, request, engine):
     with pytest.raises(RuntimeFault) as content:
         server.call("search", {"query": "hit", "sort": "mtime"})
     assert content.value.code == "invalid_arguments" and "files_only" in content.value.message
+
+
+@ENGINES
+def test_max_per_file_caps_each_file(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n" * 5)
+    (tmp_path / "b.txt").write_text("hit\n")
+    out = server.call("search", {"query": "hit", "max_per_file": 2, "context_lines": 1})
+    a, b = sorted(out["results"], key=lambda e: e["path"])
+    assert [m["line"] for m in a["matches"]] == [1, 2] and a["more_in_file"] is True
+    assert a["matches"][1]["after"] == ["3\thit"]
+    assert [m["line"] for m in b["matches"]] == [1] and "more_in_file" not in b
+    assert out["match_count"] == 3 and out["truncated"] is False
+    page = server.call("search", {"query": "hit", "max_per_file": 2, "offset": 1, "max_results": 1})
+    assert flat(page) == [("a.txt", 2)] and page["next_offset"] == 2
+    page = server.call("search", {"query": "hit", "max_per_file": 2, "offset": 2, "max_results": 1})
+    assert flat(page) == [("b.txt", 1)] and "next_offset" not in page
+    with pytest.raises(RuntimeFault) as zero:
+        server.call("search", {"query": "hit", "max_per_file": 0})
+    assert zero.value.code == "invalid_arguments"

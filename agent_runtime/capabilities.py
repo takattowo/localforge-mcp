@@ -352,6 +352,22 @@ def _path_order(path):
     return Path(path).parts
 
 
+def _cap_events(events, per_file):
+    """Paths whose matches max_per_file cut. ripgrep ran with -m per_file + 1: that extra match
+    only marks the cut, so it becomes a context line (the line is still there for context_lines)."""
+    if not per_file:
+        return set()
+    seen, cut = {}, set()
+    for event in events:
+        if event.get("type") == "match":
+            path = _rg_text(event["data"]["path"])
+            seen[path] = seen.get(path, 0) + 1
+            if seen[path] > per_file:
+                event["type"] = "context"
+                cut.add(path)
+    return cut
+
+
 def _mtime(path):
     """Modification time for newest-first lists; a file gone since the walk sorts last."""
     try:
@@ -2184,7 +2200,7 @@ class Capabilities:
     def search(self, query=None, path=".", glob=None, exclude=None, case_sensitive=False,
                max_results=200, files_only=False, fixed_string=True, context_lines=0,
                include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False, multiline=False,
-               offset=None, sort="path"):
+               offset=None, sort="path", max_per_file=None):
         if int(max_file_size_bytes) <= 0:
             raise RuntimeFault("invalid_arguments", "max_file_size_bytes must be positive")
         if count and files_only:
@@ -2192,6 +2208,8 @@ class Capabilities:
                                                     "their match counts, files_only lists files only.")
         if offset is not None and int(offset) < 0:
             raise RuntimeFault("invalid_arguments", "offset must be 0 or more")
+        if max_per_file is not None and int(max_per_file) < 1:
+            raise RuntimeFault("invalid_arguments", "max_per_file must be 1 or more")
         if sort not in ("path", "mtime"):
             raise RuntimeFault("invalid_arguments", "sort must be path or mtime")
         newest = sort == "mtime"
@@ -2200,7 +2218,8 @@ class Capabilities:
         count = bool(count)
         start = int(offset or 0)
         # Engine options beyond the shared positional ones.
-        opts = {"count": count, "multiline": bool(multiline), "ordered": offset is not None and not newest}
+        opts = {"count": count, "multiline": bool(multiline), "ordered": offset is not None and not newest,
+                "per_file": None if max_per_file is None else int(max_per_file)}
         context = 0 if count else max(0, min(int(context_lines or 0), 5))
         # files_only with a query lists the files whose content matches, like rg -l: one match per
         # file, so max_results counts files. An empty query counts as none.
@@ -2253,6 +2272,10 @@ class Capabilities:
             out = self._noted(out, "More remain: pass offset 0, then each next_offset, to page through all of them in order.")
         if not count and not names_only:
             self._group_by_file(out)
+        more = set(out.pop("more_in_file", ()))
+        for entry in out.get("results", []):
+            if entry["path"] in more:
+                entry["more_in_file"] = True
         if int(max_results) > MAX_SEARCH_RESULTS and out.get("truncated"):
             out = self._noted(out, f"max_results {int(max_results)} is over the cap of {MAX_SEARCH_RESULTS}, so this page "
                                    f"holds {MAX_SEARCH_RESULTS}: the first ones in file order (spread across files when "
@@ -2383,7 +2406,7 @@ class Capabilities:
         return result
 
     def _search_rg(self, rg, root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, include_hidden,
-                   first_only=False, count=False, multiline=False, ordered=False):
+                   first_only=False, count=False, multiline=False, ordered=False, per_file=None):
         command = [rg]
         if include_hidden:
             command.append("--hidden")
@@ -2418,6 +2441,9 @@ class Capabilities:
         if first_only:
             # One match per file: the caller lists files, like rg -l.
             command += ["-m", "1"]
+        elif per_file:
+            # One more than the cap: the extra match shows that the file has more (see _cap_events).
+            command += ["-m", str(per_file if count else per_file + 1)]
         if multiline:
             command += ["-U", "--multiline-dotall"]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
@@ -2432,6 +2458,7 @@ class Capabilities:
                 events.append(json.loads(line))
             except ValueError:
                 continue
+        cut = _cap_events(events, per_file)
         # Up to max_results per file and SEARCH_SPREAD_FACTOR times that in
         # all, so a cut page can be spread across files; ripgrep's output
         # is read whole, so the total is exact.
@@ -2441,7 +2468,7 @@ class Capabilities:
             matches = sorted(self._rg_matches(events, len(events), context, multiline=multiline),
                              key=lambda m: _path_order(m["path"]))[:maximum]
         total = sum(1 for event in events if event.get("type") == "match")
-        out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "exit_code": result.returncode,
+        out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "more_in_file": sorted(cut), "exit_code": result.returncode,
                "applied_excludes": excludes}
         if notes:
             out["note"] = notes[0]
@@ -2504,7 +2531,7 @@ class Capabilities:
         return lines[::-1] if step < 0 else lines
 
     def _search_rg_file(self, rg, target, query, case_sensitive, maximum, files_only, fixed_string, context, applied,
-                        first_only=False, count=False, multiline=False, ordered=False):
+                        first_only=False, count=False, multiline=False, ordered=False, per_file=None):
         if files_only:
             return {"engine": "ripgrep", "results": [{"path": str(target)}], "exit_code": 0, "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2519,6 +2546,9 @@ class Capabilities:
         if first_only:
             # One match per file: the caller lists files, like rg -l.
             command += ["-m", "1"]
+        elif per_file:
+            # One more than the cap: the extra match shows that the file has more (see _cap_events).
+            command += ["-m", str(per_file if count else per_file + 1)]
         if multiline:
             command += ["-U", "--multiline-dotall"]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
@@ -2533,9 +2563,10 @@ class Capabilities:
                 events.append(json.loads(line))
             except ValueError:
                 continue
+        cut = _cap_events(events, per_file)
         matches = self._rg_matches(events, maximum, context, multiline=multiline)
         total = sum(1 for event in events if event.get("type") == "match")
-        out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "exit_code": result.returncode,
+        out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "more_in_file": sorted(cut), "exit_code": result.returncode,
                "applied_excludes": applied}
         if notes:
             out["note"] = notes[0]
@@ -2545,7 +2576,7 @@ class Capabilities:
         return out
 
     def _search_python_file(self, target, query, case_sensitive, maximum, files_only, fixed_string, context, max_size, applied,
-                            first_only=False, count=False, multiline=False, ordered=False):
+                            first_only=False, count=False, multiline=False, ordered=False, per_file=None):
         if files_only:
             return {"engine": "python", "results": [{"path": str(target)}], "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2556,7 +2587,7 @@ class Capabilities:
         except OSError:
             return {"engine": "python", "results": [], "truncated": False, "applied_excludes": applied}
         return self._search_python(target, query, [], applied, case_sensitive, maximum, False, fixed_string, context, max_size, True,
-                                   first_only=first_only, count=count, multiline=multiline, ordered=ordered)
+                                   first_only=first_only, count=count, multiline=multiline, ordered=ordered, per_file=per_file)
 
     @staticmethod
     def _compile_fallback(query, fixed_string, case_sensitive, multiline=False):
@@ -2600,8 +2631,8 @@ class Capabilities:
 
     @staticmethod
     def _search_python(root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, max_size, include_hidden,
-                       first_only=False, count=False, multiline=False, ordered=False):
-        results, counts = [], {}
+                       first_only=False, count=False, multiline=False, ordered=False, per_file=None):
+        results, counts, more = [], {}, set()
         pattern = Capabilities._compile_fallback(query, fixed_string, case_sensitive, multiline) if query is not None else None
         include_res = [r for r in (_glob_regex(p, folders=False) for p in includes) if r is not None]
         excluded = [r for r in (_glob_regex(p) for p in excludes) if r is not None]
@@ -2672,8 +2703,12 @@ class Capabilities:
                     lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
                     if not text or text.endswith("\n"):
                         lines.pop()
-                    kept = 0
+                    kept = in_file = 0
                     for number, end, line in Capabilities._python_hits(text, lines, pattern, query, case_sensitive, multiline):
+                        if per_file and in_file >= per_file:
+                            more.add(str(item))
+                            break
+                        in_file += 1
                         counted += 1
                         if count:
                             counts[str(item)] = counts.get(str(item), 0) + 1
@@ -2701,7 +2736,7 @@ class Capabilities:
         if count:
             return {"engine": "python", "counts": counts, "applied_excludes": excludes}
         if not files_only:
-            return {"engine": "python", **_spread_page(results, maximum, counted, not stopped),
+            return {"engine": "python", **_spread_page(results, maximum, counted, not stopped), "more_in_file": sorted(more),
                     "applied_excludes": excludes}
         # Collected up to one extra result: it marks a cut page.
         return {"engine": "python", "results": results[:maximum], "truncated": len(results) > maximum, "applied_excludes": excludes}
