@@ -496,6 +496,15 @@ def test_docx_and_pptx_parsed_once_while_unchanged(tmp_path, monkeypatch):
     assert len(documents._CACHE) == 4
 
 
+def test_cached_pptx_read_after_chdir(tmp_path, monkeypatch):
+    path = make_pptx(tmp_path, [{"shapes": sp("a")}, {"shapes": sp("b")}])
+    monkeypatch.chdir(tmp_path)
+    assert body_of(extract("d.pptx", pages="1")) == "a"
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    assert body_of(extract(path, pages="2")) == "b"
+
+
 def test_zip_member_over_50mb_refused(tmp_path):
     big = f'<w:document xmlns:w="{W}"><w:body>{wp("x")}</w:body>' + " " * (51 * 1024 * 1024) + "</w:document>"
     path = zipped(tmp_path / "big.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": big})

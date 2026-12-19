@@ -643,8 +643,9 @@ def _load(kind, path, stack):
     paging through a big one parses it once; pypdf already reads pages on demand."""
     if kind == "pdf":
         return _pdf(path, stack)
+    path = os.path.abspath(path)  # a cached pptx get reopens it, maybe after a chdir
     st = os.stat(path)
-    key = (kind, os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    key = (kind, path, st.st_mtime_ns, st.st_size)
     with _CACHE_LOCK:
         hit = _CACHE.pop(key, None)
     if hit is None:
