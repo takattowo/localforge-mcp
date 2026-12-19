@@ -15,6 +15,7 @@ import pytest
 from agent_runtime.config import Config
 from agent_runtime.server import Server
 from agent_runtime.errors import RuntimeFault
+from agent_runtime.security import find_rg
 
 def make(tmp, mode="DEVELOPMENT", network="unrestricted", **kwargs):
     # Keep saved output out of the real %TEMP% folder and out of tmp.
@@ -2913,7 +2914,7 @@ def test_read_lines_past_the_end_shows_the_last_lines(tmp_path):
 
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_context_near_matches_and_lone_cr(tmp_path, request, engine):
-    if engine == "ripgrep" and not shutil.which("rg"):
+    if engine == "ripgrep" and not find_rg():
         pytest.skip("ripgrep unavailable")
     if engine == "python":
         request.getfixturevalue("no_rg")
@@ -3200,7 +3201,7 @@ def test_copy_and_move_destinations_count_as_written(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_folder_glob_and_exact_truncation(tmp_path, monkeypatch, request, engine):
-    if engine == "ripgrep" and not shutil.which("rg"):
+    if engine == "ripgrep" and not find_rg():
         pytest.skip("ripgrep unavailable")
     if engine == "python":
         request.getfixturevalue("no_rg")
@@ -3232,7 +3233,7 @@ def test_search_folder_glob_and_exact_truncation(tmp_path, monkeypatch, request,
 
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_spreads_capped_matches_across_files(tmp_path, request, engine):
-    if engine == "ripgrep" and not shutil.which("rg"):
+    if engine == "ripgrep" and not find_rg():
         pytest.skip("ripgrep unavailable")
     if engine == "python":
         request.getfixturevalue("no_rg")
@@ -3271,7 +3272,7 @@ def test_python_search_total_is_exact_unless_it_stopped_early(tmp_path, no_rg):
 def test_search_globs_follow_ripgrep_rules(tmp_path, request, engine):
     # Expectations recorded from ripgrep 16.0.0 run from the search root;
     # the Python fallback must give the same answers.
-    if engine == "ripgrep" and not shutil.which("rg"):
+    if engine == "ripgrep" and not find_rg():
         pytest.skip("ripgrep unavailable")
     if engine == "python":
         request.getfixturevalue("no_rg")
@@ -3328,8 +3329,10 @@ def test_search_globs_follow_ripgrep_rules(tmp_path, request, engine):
     assert files(glob=["/"]) == defaults
     assert files(glob=["//"]) == []
     assert files(exclude=["/"]) == defaults
-    # A class never matches "/" (ripgrep 16), even when its range covers it.
-    assert files(glob=["*/*[ -~]*"]) == ["scripts/build", "src/a.py"]
+    # A class never matches "/" (ripgrep 16), even when its range covers it; ripgrep 15 (Quick's 15.1.0) lets it.
+    version = subprocess.run([find_rg(), "--version"], capture_output=True, text=True).stdout if engine == "ripgrep" else ""
+    if engine == "python" or int(re.search(r"ripgrep (\d+)", version).group(1)) >= 16:
+        assert files(glob=["*/*[ -~]*"]) == ["scripts/build", "src/a.py"]
     # A range followed by -X is extended: [a-c-z] is a to z, so y.cs matches.
     assert files(glob=["[a-c-z]*.cs"]) == ["src/deep/er/y.cs"]
 
@@ -3445,7 +3448,7 @@ def test_execute_clip_keeps_head_and_tail(tmp_path):
 
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_context_numbered_and_per_file(tmp_path, request, engine):
-    if engine == "ripgrep" and not shutil.which("rg"):
+    if engine == "ripgrep" and not find_rg():
         pytest.skip("ripgrep unavailable")
     if engine == "python":
         request.getfixturevalue("no_rg")
@@ -5257,7 +5260,7 @@ def test_gc_keeps_an_exited_entry_whose_pipes_are_still_held(tmp_path):
 
 @pytest.mark.parametrize("engine", ["ripgrep", "python"])
 def test_search_groups_matches_by_file(tmp_path, request, engine):
-    if engine == "ripgrep" and not shutil.which("rg"):
+    if engine == "ripgrep" and not find_rg():
         pytest.skip("ripgrep unavailable")
     if engine == "python":
         request.getfixturevalue("no_rg")

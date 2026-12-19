@@ -2502,7 +2502,8 @@ class Capabilities:
         command = [rg]
         if include_hidden:
             command.append("--hidden")
-        for pattern in includes:
+        # A lone / names no file: ripgrep 16 and the Python engine ignore it, but 15.1.0 (Quick's) then lists nothing.
+        for pattern in (p for p in includes if p != "/"):
             command += ["-g", pattern]
         for pattern in excludes:
             command += ["-g", "!" + pattern]
