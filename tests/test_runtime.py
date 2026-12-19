@@ -6121,6 +6121,39 @@ def test_process_status_notes_a_no_match_exit(tmp_path):
     assert "note" not in server.processes.wait(failed, wait_ms=20000)
 
 
+def test_process_status_counts_stderr_the_buffer_dropped(tmp_path):
+    # The no-match note needs empty stderr: stderr trimmed from the buffer still counts.
+    server = make(tmp_path, process_buffer_bytes=16)
+    pid = server.processes.start([GREP, "needle", "missing.txt"])["process_id"]
+    done = server.processes.wait(pid, wait_ms=20000)
+    assert done["state"] == "exited" and done["exit_code"] and "note" not in done, done
+
+
+def test_process_status_gives_no_note_while_its_pumps_still_read(tmp_path, monkeypatch):
+    from agent_runtime.processes import ProcessManager
+    gate, pump = threading.Event(), ProcessManager._pump
+
+    def late_stderr(self, item, pipe, stream):
+        # stderr is read only once the gate opens, as when its pump lags the exit.
+        if stream == "stderr":
+            gate.wait(20)
+        pump(self, item, pipe, stream)
+
+    monkeypatch.setattr(ProcessManager, "_pump", late_stderr)
+    server = make(tmp_path)
+    pid = server.processes.start([GREP, "needle", "missing.txt"])["process_id"]
+    try:
+        deadline = time.monotonic() + 20
+        while server.processes.status(pid)["state"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        early = server.processes.status(pid)
+        assert early["state"] == "exited" and "note" not in early, early
+    finally:
+        gate.set()
+    done = server.processes.wait(pid, wait_ms=20000)
+    assert done["exit_code"] and "note" not in done, done
+
+
 def _read_all_lines(server, pid, **args):
     """Pages of a filtered process read, from 0 until more is false."""
     pages, after = [], 0

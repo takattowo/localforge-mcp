@@ -64,6 +64,8 @@ class Managed:
     idle_timeout: float = 0
     last_output: float = field(default_factory=time.monotonic)
     ended: str | None = None
+    # Any non-blank stderr came, even if the buffer dropped it since.
+    stderr_seen: bool = False
 
     def __post_init__(self):
         self.chunk_cond = threading.Condition(self.lock)
@@ -194,6 +196,7 @@ class ProcessManager:
                     continue
                 text = redact(text)
                 with item.lock:
+                    item.stderr_seen |= stream == "stderr" and bool(text.strip())
                     item.chunks.append(Chunk(item.next_seq, stream, text, time.time(), len(data)))
                     item.next_seq += 1
                     item.bytes += len(data)
@@ -206,6 +209,7 @@ class ProcessManager:
             tail = decoder.decode(b"", final=True)
             with item.lock:
                 if tail:
+                    item.stderr_seen |= stream == "stderr" and bool(tail.strip())
                     item.chunks.append(Chunk(item.next_seq, stream, redact(tail), time.time(), 0))
                     item.next_seq += 1
                 # Wake readers so a wait ends promptly when
@@ -737,10 +741,9 @@ class ProcessManager:
         }
         if item.ended:
             result["ended"] = item.ended
-        if code:
-            with item.lock:
-                stderr_empty = not any(c.stream == "stderr" and c.text.strip() for c in item.chunks)
-            note = harmless_exit(item.command, code, stderr_empty)
+        if code and not held(item):
+            # Once the pumps are done: before, stderr may still be unread.
+            note = harmless_exit(item.command, code, not item.stderr_seen and "stderr" not in item.dropped)
             if note:
                 result["note"] = note
         return result
