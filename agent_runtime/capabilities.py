@@ -23,10 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
-from . import documents
-from . import repomap
-from .checkpoints import clear_read_only
-from . import checkpoints, documents
+from . import checkpoints, documents, repomap
 from .checkpoints import CheckpointError, CheckpointStore, clear_read_only
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
