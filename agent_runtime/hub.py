@@ -650,6 +650,7 @@ class Hub:
         self.instances = {}
         self.specs, self.problems, self.names = {}, {}, []
         self.file_error = None
+        self.read_error, self._misses = None, 0
         self._stamp = _NONE
         self._reaper = None
         self.cache = self._load_cache()
@@ -664,10 +665,13 @@ class Hub:
         try:
             info = os.stat(self.path)
             stamp = (info.st_mtime_ns, info.st_size)
-        except OSError:
+        except FileNotFoundError:
             stamp = None
+        except OSError as e:
+            return self._unreadable(e)
         with self._lock:
             if stamp == self._stamp:
+                self.read_error, self._misses = None, 0
                 return
             specs, problems, names, servers = {}, {}, [], {}
             if stamp is not None:
@@ -676,14 +680,14 @@ class Hub:
                     servers = data.get("mcpServers", data.get("servers", {})) if isinstance(data, dict) else None
                     if not isinstance(servers, dict):
                         raise ValueError('expected {"mcpServers": {"name": {...}}}')
-                except OSError:
-                    # Held by an editor or a virus scan, say: the last config and stamp stay, so the next call reads it.
-                    return
+                except OSError as e:
+                    return self._unreadable(e)
                 except (ValueError, RecursionError) as e:
                     # Half saved, say: refused until fixed, but what runs keeps running.
                     self._stamp, self.file_error = stamp, f"the servers file {self.path} can't be used: {e}"
+                    self.read_error, self._misses = None, 0
                     return
-            self._stamp, self.file_error = stamp, None
+            self._stamp, self.file_error, self.read_error, self._misses = stamp, None, None, 0
             for name, raw in servers.items():
                 names.append(name)
                 try:
@@ -696,6 +700,14 @@ class Hub:
                      if key_of(specs.get(inst.name)) != inst.key or not specs[inst.name]["enabled"]]
         for inst in stale:
             self._stop(inst)
+
+    def _unreadable(self, error):
+        """Held by an editor's replace or a virus scan, say: the last config and stamp stay, so the next call looks
+        again. read_error says so when there is no config to keep, or after 3 calls in a row."""
+        with self._lock:
+            self._misses += 1
+            if self._misses >= 3 or not isinstance(self._stamp, tuple):
+                self.read_error = f"the servers file {self.path} can't be read: {_line(error, 200)}"
 
     def _config(self):
         """specs, problems and names from one reload: a parallel reload replaces all three."""
@@ -710,7 +722,8 @@ class Hub:
             raise RuntimeFault("invalid_config", problems[name])
         if name not in specs:
             known = ", ".join(names) or "none"
-            raise RuntimeFault("unknown_server", f"Unknown mcp server: {name}. Known servers: {known}. "
+            unread = f" ({self.read_error})" if self.read_error else ""
+            raise RuntimeFault("unknown_server", f"Unknown mcp server: {name}. Known servers: {known}{unread}. "
                                                  f"Add one with action add, or edit {self.path}.")
         spec = specs[name]
         if not spec["enabled"]:
@@ -1026,7 +1039,8 @@ class Hub:
                 if cached.get("instructions"):
                     row["instructions"] = _trim(cached["instructions"], 500)
             rows.append(row)
-        return {"file": str(self.path), **({"error": self.file_error} if self.file_error else {}), "servers": rows}
+        return {"file": str(self.path), **({"error": self.file_error} if self.file_error else {}),
+                **({"read_error": self.read_error} if self.read_error else {}), "servers": rows}
 
     def search(self, query, server=None, limit=None, cancel=None):
         if not isinstance(query, str):

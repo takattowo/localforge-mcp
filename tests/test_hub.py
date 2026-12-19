@@ -451,6 +451,39 @@ def test_a_servers_file_that_cannot_be_read_keeps_the_last_config(tmp_path, monk
     assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
 
 
+def test_a_servers_file_that_cannot_be_looked_at_keeps_the_last_config(tmp_path, monkeypatch):
+    import os
+    server = hub(tmp_path, {"fake": fake()})
+    pid = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
+    path, stat, fails = tmp_path / "localforge.mcp.json", os.stat, [1]
+
+    def held(target, *args, **kwargs):
+        if target == path and fails[0]:
+            fails[0] -= 1
+            raise PermissionError(13, "Access is denied")
+        return stat(target, *args, **kwargs)
+    monkeypatch.setattr(os, "stat", held)
+    # An editor's replace, say: not a deleted file, so the config and the running server stay, and nothing is said.
+    listed = mcp(server, action="servers")
+    assert [item["name"] for item in listed["servers"]] == ["fake"] and "read_error" not in listed
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
+    # Three calls in a row are said, and the next good look clears it.
+    fails[0] = 3
+    assert ["read_error" in mcp(server, action="servers") for _ in range(3)] == [False, False, True]
+    assert "read_error" not in mcp(server, action="servers")
+    assert mcp(server, action="call", server="fake", tool="whoami")["content"][0] == pid
+
+
+def test_a_servers_file_that_can_never_be_read_says_why(tmp_path):
+    folder = tmp_path / "servers"
+    folder.mkdir()
+    server = hub(tmp_path, {}, mcp_servers_file=str(folder))
+    listed = mcp(server, action="servers")
+    assert listed["servers"] == [] and "can't be read" in listed["read_error"]
+    with pytest.raises(RuntimeFault, match="Known servers: none .the servers file .* can't be read"):
+        mcp(server, action="call", server="fake", tool="echo")
+
+
 def test_a_half_saved_servers_file_is_reported_and_keeps_its_servers_running(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     pid = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
