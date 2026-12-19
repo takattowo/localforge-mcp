@@ -1667,6 +1667,7 @@ class Capabilities:
             if action == "checkpoints":
                 return {"checkpoints": [], "note": "checkpoints is off in the config"}
             raise RuntimeFault("invalid_arguments", f"checkpoints is off in the config, so there is nothing to {action}")
+        existed = {}  # each file's existence just before the restore, for the language servers
         try:
             if action == "checkpoints":
                 file = folder = None
@@ -1706,7 +1707,6 @@ class Capabilities:
 
                 def run():
                     return store.undo(target)
-            existed = {}  # each file's existence just before the restore, for the language servers
 
             def tracked(run=run):
                 if self.lsp.existing() is not None:

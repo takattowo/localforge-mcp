@@ -140,6 +140,18 @@ def test_a_settle_that_fails_does_not_fail_the_edit(tmp_path, monkeypatch, error
     assert done["checkpoint"] and (tmp_path / "a.txt").read_text() == "x"
 
 
+def test_a_store_error_while_listing_is_its_runtime_fault(tmp_path, monkeypatch):
+    server = make(tmp_path)
+
+    def failing(**kwargs):
+        raise CheckpointError("in_use", "this checkpoint store is closed")
+
+    monkeypatch.setattr(server.cap.checkpoints, "list", failing)
+    with pytest.raises(RuntimeFault) as caught:
+        server.call("filesystem", {"action": "checkpoints"})
+    assert (caught.value.code, caught.value.message) == ("in_use", "this checkpoint store is closed")
+
+
 PATCH = """--- a/a.txt
 +++ b/a.txt
 @@ -1,1 +1,1 @@
