@@ -26,7 +26,7 @@ from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography
-from .processes import held
+from .processes import harmless_exit, held
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
 def _fs_error(action, target, exc):
@@ -2947,6 +2947,10 @@ class Capabilities:
         # PowerShell 5.1 rejects && and || with this (unlocalized) error id.
         and_or_failed = (shell and isinstance(command, str) and ("&&" in command or "||" in command)
                          and "InvalidEndOfLine" in err)
+        # rg finding nothing, robocopy copying: a nonzero code that is no failure.
+        note = harmless_exit(command, proc.returncode, not err.strip()) if error_type == "process_exit" else None
+        if note:
+            error_type = None
         if not out and not err and error_type not in (None, "backgrounded"):
             err = ("[no output captured on stdout/stderr; the child may have written directly "
                    "to the console or died during startup (e.g. missing environment)]")
@@ -2954,7 +2958,7 @@ class Capabilities:
         err, err_cut, err_path = self._inline_output("stderr", err)
         out_cut = out_cut or "stdout" in dropped
         err_cut = err_cut or "stderr" in dropped
-        result = {"success": proc.returncode == 0 and error_type is None, "command": command, "cwd": str(work),
+        result = {"success": (proc.returncode == 0 or note is not None) and error_type is None, "command": command, "cwd": str(work),
                 "exit_code": proc.returncode, "stdout": out, "stderr": err,
                 "stdout_truncated": out_cut, "stderr_truncated": err_cut,
                 "duration_ms": int((time.monotonic() - started) * 1000), "error_type": error_type}
@@ -2978,6 +2982,8 @@ class Capabilities:
                     "(or 'if ($?) { ... }'), or make separate calls.")
         if hint:
             result["hint"] = hint
+        if note:
+            result["note"] = note
         if timeout is not None and effective_timeout > float(self.cfg.default_timeout_seconds):
             result["warning"] = (
                 "timeout exceeds the configured default "

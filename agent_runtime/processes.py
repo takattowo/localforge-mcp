@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import os
 import re
+import shlex
 import signal
 import subprocess
 import threading
@@ -87,6 +88,44 @@ def idle_seconds(value, default):
     if not 0 <= seconds <= 86400:
         raise RuntimeFault("invalid_arguments", "idle_timeout must be 0 (off) or a number of seconds up to 86400")
     return seconds
+
+
+def harmless_exit(command, code, stderr_empty):
+    """A note when a nonzero exit code means no match or success with info, else None.
+
+    Told by the program's name (argv[0], or a string command's first word when the
+    string chains nothing): rg, grep, findstr exit 1 with empty stderr; robocopy 1..7;
+    git diff --exit-code/--quiet and git grep exit 1.
+    """
+    if not code:
+        return None
+    if isinstance(command, str):
+        if any(op in command for op in ("|", ";", "&&", "||")):
+            return None
+        try:
+            words = [word.strip("\"'") for word in shlex.split(command, posix=False)]
+        except ValueError:
+            return None
+    else:
+        words = list(command)
+    if not words:
+        return None
+    name = re.split(r"[\\/]", words[0])[-1].lower()
+    name = name[:-4] if name.endswith(".exe") else name
+    if name in ("rg", "grep", "findstr") and code == 1 and stderr_empty:
+        return "exit code 1: no matches"
+    if name == "robocopy" and 1 <= code <= 7:
+        return f"robocopy exit code {code}: files copied or extra files found, no failure (8 and up is a failure)"
+    if name == "git" and code == 1:
+        rest = words[1:]
+        while rest and rest[0].startswith("-"):
+            # -C and -c take a value.
+            rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
+        if rest and rest[0] == "diff" and ("--exit-code" in rest or "--quiet" in rest):
+            return "exit code 1: differences found"
+        if rest and rest[0] == "grep":
+            return "exit code 1: no matches"
+    return None
 
 
 # Dropped ids remembered for process_not_found; the oldest go first.
@@ -600,6 +639,12 @@ class ProcessManager:
         }
         if item.ended:
             result["ended"] = item.ended
+        if code:
+            with item.lock:
+                stderr_empty = not any(c.stream == "stderr" and c.text.strip() for c in item.chunks)
+            note = harmless_exit(item.command, code, stderr_empty)
+            if note:
+                result["note"] = note
         return result
 
     def list(self):

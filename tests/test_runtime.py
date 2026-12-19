@@ -6061,3 +6061,61 @@ def test_process_interrupt_sends_ctrl_c(tmp_path, call):
         assert exc.value.code == "process_exited"
     finally:
         server.processes.stop(pid, True)
+
+
+GREP = "findstr" if os.name == "nt" else "grep"
+
+
+def test_execute_counts_no_match_exits_as_success(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hay\n")
+    for command in ([GREP, "needle", "a.txt"], [GREP.upper() + ".exe" if os.name == "nt" else GREP, "needle", "a.txt"],
+                    f"{GREP} needle a.txt"):
+        out = server.cap.execute(command)
+        assert out["success"] is True and out["exit_code"] == 1 and out["error_type"] is None, out
+        assert "no matches" in out["note"], out
+    # Exit 1 with stderr (a missing file) still fails, as does a chain, whose exit code is not grep's own.
+    missing = server.cap.execute([GREP, "needle", "missing.txt"])
+    assert missing["success"] is False and missing["error_type"] == "process_exit" and "note" not in missing, missing
+    chained = server.cap.execute(f"{GREP} needle a.txt && echo found")
+    assert chained["success"] is False and "note" not in chained, chained
+    if shutil.which("rg"):
+        rg = server.cap.execute(["rg", "needle", "a.txt"])
+        assert rg["success"] and rg["exit_code"] == 1 and "no matches" in rg["note"], rg
+    # git grep and git diff --exit-code/--quiet, also through the git tool.
+    (tmp_path / "b.txt").write_text("straw\n")
+    diff = server.cap.execute(["git", "diff", "--no-index", "--exit-code", "a.txt", "b.txt"])
+    assert diff["success"] and diff["exit_code"] == 1 and "differences found" in diff["note"], diff
+    assert server.cap.git("run", ["diff", "--no-index", "--quiet", "a.txt", "b.txt"])["success"]
+    grep = server.cap.git("run", ["grep", "--no-index", "needle"])
+    assert grep["success"] and grep["exit_code"] == 1 and "no matches" in grep["note"], grep
+    # Without --exit-code or --quiet, an exit 1 from git diff is left alone.
+    plain = server.cap.execute(["git", "diff", "--no-index", "a.txt", "b.txt"])
+    assert plain["success"] is False and "note" not in plain, plain
+    # A sequential batch goes on past a no-match search.
+    batch = server.call("batch", {"sequential": True, "calls": [
+        {"tool": "execute", "arguments": {"command": [GREP, "needle", "a.txt"]}},
+        {"tool": "execute", "arguments": {"command": [sys.executable, "-c", "print('next')"]}}]})
+    assert batch["stopped_at"] is None and batch["completed"] == 2, batch
+
+
+@pytest.mark.skipif(os.name != "nt", reason="robocopy is Windows only")
+def test_execute_counts_robocopy_info_exits_as_success(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.txt").write_text("x")
+    copied = server.cap.execute(["robocopy", "src", "dst"])
+    assert copied["success"] and copied["exit_code"] == 1 and "no failure" in copied["note"], copied
+    failed = server.cap.execute(["robocopy", "nowhere", "dst"])
+    assert failed["success"] is False and failed["exit_code"] >= 8 and "note" not in failed, failed
+
+
+def test_process_status_notes_a_no_match_exit(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hay\n")
+    pid = server.processes.start([GREP, "needle", "a.txt"])["process_id"]
+    done = server.processes.wait(pid, wait_ms=20000)
+    assert done["exit_code"] == 1 and "no matches" in done["note"], done
+    assert "no matches" in server.processes.status(pid)["note"]
+    failed = server.processes.start([sys.executable, "-c", "raise SystemExit(1)"])["process_id"]
+    assert "note" not in server.processes.wait(failed, wait_ms=20000)
