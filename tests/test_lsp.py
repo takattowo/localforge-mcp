@@ -821,6 +821,20 @@ def test_idle_stop_closes_in_the_background(manager, tmp_path):
     assert m.ensure(f)["status"] == "starting"  # the next use starts it again
 
 
+def test_a_use_while_loading_keeps_the_server_from_idling(manager, tmp_path):
+    clock = Clock()
+    spec = fake_spec(tmp_path, after_initialized=[progress("t", {"kind": "begin", "title": "Indexing"})])
+    spec.idle_timeout, spec.ready_timeout = 60, 200
+    m = manager({"python": spec}, clock=clock)
+    f = touch(tmp_path / "a.py")
+    wait_until(lambda: m.ensure(f)["state"] == "loading")
+    clock.now = 50
+    assert m.ensure(f)["state"] == "loading"  # a use, though not ready yet
+    clock.now = 100
+    m.reap()
+    assert m.status()[0]["state"] == "loading"
+
+
 # --- document sync ---
 
 def doc_events(tmp_path):

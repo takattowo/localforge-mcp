@@ -912,8 +912,8 @@ class LspManager:
         if launch:
             self._launch(s)
         state = self._wait_ready(s, wait) if wait else self._state(s)
+        s.last_used = self.clock()  # any use, ready or not, keeps the reaper off
         if state == "ready":
-            s.last_used = self.clock()
             return s, None
         if state in ("unavailable", "failed"):
             return None, {"status": "unavailable", **base, "state": state, "reason": s.reason, "stderr": s.stderr}
@@ -977,6 +977,7 @@ class LspManager:
             state = self._state(s)
             if state not in ("starting", "loading") or self.clock() >= deadline:
                 return state
+            s.last_used = self.clock()  # a waiting caller is a use
             time.sleep(0.05)
 
     def _check_crash(self, s):
