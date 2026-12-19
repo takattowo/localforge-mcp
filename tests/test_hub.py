@@ -793,6 +793,28 @@ def test_close_all_waits_for_the_stop_of_an_instance_a_call_replaced(tmp_path, m
     assert old in stopped
 
 
+def test_a_stopper_that_fails_to_start_stops_the_replaced_instance_inline(tmp_path, monkeypatch):
+    import threading
+    server = hub(tmp_path, {"fake": fake()})
+    old_pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
+    spec = server.hub.specs["fake"]
+    server.hub.specs = {**server.hub.specs, "fake": {**spec, "timeout_seconds": spec["timeout_seconds"] + 1}}
+    failed = []
+
+    class Flaky(threading.Thread):
+        def start(self):
+            if getattr(self._target, "__name__", "") == "_stop_replaced" and not failed:
+                failed.append(True)
+                raise RuntimeError("can't start new thread")
+            super().start()
+    monkeypatch.setattr(threading, "Thread", Flaky)
+    server.hub._instance("fake")
+    assert failed and until(lambda: not alive(old_pid)) and not server.hub._stoppers
+    # A stopper close_all finds unstarted must not end close_all early.
+    server.hub._stoppers.add(Flaky(target=lambda: None))
+    server.hub.close_all()
+
+
 def test_a_server_stopped_before_its_start_runs_starts_no_process(tmp_path, monkeypatch):
     import agent_runtime.hub as hub_module
     pids = []

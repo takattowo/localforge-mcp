@@ -806,9 +806,16 @@ class Hub:
         if replaced is not None:
             # Out of instances now, so neither the reaper nor close_all would ever stop it: close_all waits for this.
             stopper = threading.Thread(target=self._stop_replaced, args=(replaced,), daemon=True)
+            # Added and started under one lock, so close_all never finds it unstarted.
             with self._lock:
                 self._stoppers.add(stopper)
-            stopper.start()
+                try:
+                    stopper.start()
+                except Exception:
+                    self._stoppers.discard(stopper)
+                    stopper = None
+            if stopper is None:
+                self._stop(replaced)
         threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
         return inst
 
@@ -900,7 +907,10 @@ class Hub:
         # A server a call replaced is being stopped in a thread: it must be gone when LocalForge is.
         deadline = time.monotonic() + 3
         for stopper in stoppers:
-            stopper.join(max(0.0, deadline - time.monotonic()))
+            try:
+                stopper.join(max(0.0, deadline - time.monotonic()))
+            except RuntimeError:  # never started: nothing to wait for
+                pass
 
     def _ready(self, inst, timeout, cancel=None):
         deadline = time.monotonic() + timeout
