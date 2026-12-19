@@ -1,5 +1,6 @@
 """Language servers wired into LocalForge: config, the lsp tool, edit checks, read warm-up, change notices."""
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -208,3 +209,114 @@ def test_reads_skip_prefetch_for_other_files_and_never_fail_on_it(lsp_server, tm
     assert calls == []
     assert server.call("filesystem", {"action": "read", "path": str(a)})["content"] == "x = 1\n"  # it raised
     assert calls == [a.resolve()]
+
+
+# --- edits report new errors (D3) ---
+
+def edit(server, action, path, **args):
+    shapes = {"write": {"content": args.get("new", "")},
+              "replace_text": {"old_text": args.get("old"), "new_text": args.get("new")},
+              "multi_edit": {"edits": [{"old_text": args.get("old"), "new_text": args.get("new")}]}}
+    return server.call("filesystem", {"action": action, "path": str(path), **shapes[action]})
+
+
+@pytest.mark.lsp
+@pytest.mark.parametrize("action", ["write", "replace_text", "multi_edit"])
+def test_each_edit_gets_an_lsp_block_by_the_edit_result_rule(lsp_server, action):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py", "x = 1\n")
+    first = edit(server, action, a, old="x = 1\n", new="x = 2\n")
+    assert first["lsp"]["status"] == "starting" and first["lsp"]["message"]  # the edit started it, never waited
+    started(server, a)
+    r = edit(server, action, a, old="x = 2\n", new="x = E2\n")
+    assert (r["lsp"]["new_count"], r["lsp"]["fixed_count"], r["lsp"]["new_errors"][0]["code"]) == (1, 0, "E2")
+    assert r["lsp"]["new_errors"][0]["line"] == 1 and "severity" not in r["lsp"]["new_errors"][0]
+    r = edit(server, action, a, old="x = E2\n", new="x = 3\n")
+    assert r["lsp"] == {"new_errors": [], "new_count": 0, "fixed_count": 1}
+    assert edit(server, action, a, old="x = 3\n", new="x = 4\n")["lsp"] == "ok"
+    assert (ws / "a.py").read_text() == "x = 4\n"
+
+
+@pytest.mark.lsp
+def test_apply_patch_puts_a_block_on_each_file(lsp_server):
+    server, ws = lsp_server()
+    a, b = tl.touch(ws / "a.py", "x = 1\n"), tl.touch(ws / "b.py", "y = 1\n")
+    started(server, a)
+    patch = ("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = E5\n"
+             "--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n"
+             "--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+text\n")
+    files = server.call("filesystem", {"action": "apply_patch", "path": str(ws), "patch": patch})["files"]
+    by_name = {Path(f["path"]).name: f for f in files}
+    assert by_name["a.py"]["lsp"]["new_count"] == 1 and by_name["b.py"]["lsp"] == "ok" and "lsp" not in by_name["c.txt"]
+
+
+@pytest.mark.lsp
+def test_no_block_without_a_server_for_the_file_or_with_lsp_off(lsp_server, tmp_path):
+    server, ws = lsp_server()
+    assert "lsp" not in edit(server, "write", ws / "notes.txt", new="E1\n")
+    assert "lsp" not in edit(server, "write", ws / "node_modules" / "m.py", new="E1\n")
+    assert server.cap.lsp.existing() is None
+    off = make(tmp_path / "ws")
+    assert "lsp" not in edit(off, "write", ws / "a.py", new="E1\n")
+
+
+@pytest.mark.lsp
+def test_unavailable_shows_once_per_language_root_and_reason(lsp_server):
+    server, ws = lsp_server(tl.missing_spec(markers=()))
+    a = tl.touch(ws / "a.py")
+    r = edit(server, "write", a, new="x = 2\n")
+    assert r["lsp"]["status"] == "unavailable" and "no-such-langserver-xyz not found" in r["lsp"]["reason"]
+    assert "lsp" not in edit(server, "write", a, new="x = 3\n")
+    assert "lsp" not in edit(server, "write", ws / "b.py", new="x = 3\n")  # same server, same reason
+
+
+@pytest.mark.lsp
+def test_the_manager_hears_of_the_write_before_the_check_with_texts_decoded_like_its_own(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    a = ws / "a.py"
+    a.write_bytes(b"\xef\xbb\xbfx = 1\r\n\xff\n")
+    m = server.cap.lsp.manager()
+    seen = []
+    monkeypatch.setattr(m, "files_changed", lambda changes: seen.append(("changed", changes)))
+    monkeypatch.setattr(m, "check_edit", lambda p, old, new: seen.append(("check", p, old, new)) or {
+        "status": "timeout", "busy": True, "message": "busy"})
+    r = edit(server, "write", a, new="x = 2\n")  # keeps the byte order mark
+    assert r["lsp"] == {"status": "busy"} and a.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert seen == [("changed", [(a.resolve(), 2)]), ("check", a.resolve(), "x = 1\r\n\ufffd\n", "x = 2\n")]
+    seen.clear()
+    edit(server, "write", ws / "new.py", new="y = 1\n")
+    assert seen == [("changed", [((ws / "new.py").resolve(), 1)]), ("check", (ws / "new.py").resolve(), "", "y = 1\n")]
+
+
+@pytest.mark.lsp
+def test_lsp_failures_never_fail_the_edit(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py")
+    m = server.cap.lsp.manager()
+    monkeypatch.setattr(m, "check_edit", lambda *a: 1 / 0)
+    r = edit(server, "write", a, new="x = 2\n")
+    assert r["lsp"]["status"] == "error" and "ZeroDivisionError" in r["lsp"]["message"]
+    monkeypatch.setattr(m, "check_edit", lambda *a: {"status": "error", "message": "boom", "language": "python"})
+    assert edit(server, "write", a, new="x = 3\n")["lsp"] == {"status": "error", "message": "boom"}
+    assert a.read_text() == "x = 3\n"
+
+
+@pytest.mark.lsp
+def test_an_open_file_written_without_a_check_is_synced(lsp_server, tmp_path):
+    server, ws = lsp_server(lsp_check_edits=False)
+    a = tl.touch(ws / "a.py", "x = 1\n")
+    started(server, a)  # symbols opened a
+    assert "lsp" not in edit(server, "write", a, new="x = 2\n")
+    tl.wait_until(lambda: [e for e in tl.logged(tmp_path, "textDocument/didChange")
+                           if e["params"]["contentChanges"][0]["text"] == "x = 2\n"])
+    assert "lsp" not in edit(server, "write", ws / "b.py", new="E1\n")  # not open, no check: nothing at all
+    assert not opened(tmp_path, ws / "b.py")
+
+
+@pytest.mark.lsp
+def test_edit_checks_and_the_lsp_block_both_show(lsp_server):
+    server, ws = lsp_server(edit_checks={"*.py": [sys.executable, "-c", "pass"]})
+    a = tl.touch(ws / "a.py")
+    started(server, a)
+    r = edit(server, "write", a, new="x = 2\n")
+    assert r["check"]["ok"] and r["lsp"] == "ok"

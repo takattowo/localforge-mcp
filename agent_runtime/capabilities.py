@@ -1915,6 +1915,7 @@ class Capabilities:
             flagged = {}
             with self._locked_paths([target]):
                 self._flag_changed(flagged, target)
+                lsp_before = self.lsp.before(target)
                 try:
                     # An existing file keeps its line endings; a new
                     # file is written exactly as sent.
@@ -1955,6 +1956,7 @@ class Capabilities:
             elif existed and int(self.cfg.edit_diff_max_bytes) > 0:
                 result["diff_skipped"] = "too_large"
             self._add_check(result, target)
+            self._add_lsp(result, target, lsp_before)
             return result
         if action == "replace_text":
             if not target.is_file():
@@ -1970,6 +1972,7 @@ class Capabilities:
             flagged = {}
             with self._locked_paths([target]):
                 self._flag_changed(flagged, target)
+                lsp_before = self.lsp.before(target)
                 try:
                     original, eol, bom, codec = self._read_text(target, encoding)
                 except OSError as e:
@@ -1994,6 +1997,7 @@ class Capabilities:
                 result["match"] = tiers[0]
             self._add_diff(result, original, updated)
             self._add_check(result, target)
+            self._add_lsp(result, target, lsp_before)
             return result
         if action == "multi_edit" and self.cfg.advanced_features:
             if not isinstance(edits, list) or not edits:
@@ -2023,6 +2027,7 @@ class Capabilities:
             flagged = {}
             with self._locked_paths([target]):
                 self._flag_changed(flagged, target)
+                lsp_before = self.lsp.before(target)
                 try:
                     original, eol, bom, codec = self._read_text(target, encoding)
                 except OSError as e:
@@ -2055,6 +2060,7 @@ class Capabilities:
             result = {"path": str(target), "edits": applied, "bytes": written, **flagged}
             self._add_diff(result, original, content)
             self._add_check(result, target)
+            self._add_lsp(result, target, lsp_before)
             return result
         if action == "apply_patch":
             if patch is None:
@@ -2077,7 +2083,7 @@ class Capabilities:
                 seen[key] = rel
                 planned_paths.append((fp, rel, dest))
             with self._locked_paths([dest for _, _, dest in planned_paths]):
-                planned = []
+                planned, lsp_befores = [], {}
                 for fp, rel, dest in planned_paths:
                     creating = fp.old_path == "/dev/null"
                     if creating:
@@ -2106,6 +2112,7 @@ class Capabilities:
                         info["hunks"] = moved
                     if not creating:
                         self._flag_changed(info, dest)
+                    lsp_befores[str(dest)] = self.lsp.before(dest)
                     planned.append((dest, updated, creating, bom, codec, original, info))
                 results, diffs = [], []
                 group = self.checkpoints.begin("apply_patch") if self.checkpoints else None
@@ -2127,6 +2134,7 @@ class Capabilities:
                 if change:
                     self._add_diff(entry, *change)
                 self._add_check(entry, Path(entry["path"]))
+                self._add_lsp(entry, Path(entry["path"]), lsp_befores.get(entry["path"]))
             done = {"base": str(target), "files": results}
             saved = sum("checkpoint" in entry for entry in results)
             unsaved = []
@@ -2365,6 +2373,12 @@ class Capabilities:
             result["diff"] = diff
             if cut:
                 result["diff_truncated"] = True
+
+    def _add_lsp(self, result, target, before):
+        """The language servers' lsp block (new errors), after _add_check so both show; never fails the edit."""
+        block = self.lsp.after_edit(target, before)
+        if block is not None:
+            result["lsp"] = block
 
     def _add_check(self, result, target):
         """Run the edit_checks command whose glob matches the edited file.
