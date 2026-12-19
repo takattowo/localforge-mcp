@@ -28,6 +28,7 @@ Scenario keys (all optional):
          "cross": true      each word X1 (X, digits) in another open text is an error on line 1 here,
          "rid_by_items": true  a pull's resultId follows its items instead of the version,
          "no_version": true  pushes carry no version,
+         "quiet_changes": true  nothing is pushed for a didChange (push mode),
          "stale_push": true  push the previous text's set (and version) after the current one,
          "empty_first": true  push [] for the new version first,
          "push_delay": s   the current set goes out s seconds after the change}
@@ -149,6 +150,8 @@ def main():
                 timer.daemon = True
                 timer.start()
         if linting.get("mode") != "push":
+            return
+        if linting.get("quiet_changes") and "text" not in td:  # a didChange: nothing is published
             return
         if linting.get("empty_first"):
             publish(td["uri"], tag(d["version"]), [])

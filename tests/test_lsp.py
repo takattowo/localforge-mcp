@@ -1554,6 +1554,24 @@ def test_no_fresh_set_in_time_is_a_timeout_with_the_last_one(manager, tmp_path):
     assert (r["status"], r["stale"], r["total"]) == ("timeout", True, 1)
 
 
+def test_a_stale_set_keeps_the_columns_of_its_own_text(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "\U0001F600\U0001F600 E1\n")
+    m = manager({"python": lint_spec(tmp_path, pull=False, wait=0.5, quiet_changes=True)})
+    ok(m, a)
+    assert m.diagnostics(a)["diagnostics"][0]["column"] == 4
+    touch(a, "ab E1\n")  # nothing is published for the edit
+    r = m.diagnostics(a)
+    assert (r["status"], r["stale"], r["diagnostics"][0]["column"]) == ("timeout", True, 4)
+
+
+def test_nothing_known_is_a_timeout_that_says_so(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, pull=False, wait=0.4, push_delay=30)})
+    ok(m, a)
+    r = m.diagnostics(a)
+    assert (r["status"], r["known"], r["total"], "stale" in r) == ("timeout", False, 0, False)
+
+
 def test_push_keeps_the_set_for_the_current_version(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, pull=False, stale_push=True)})  # a late push for the old text

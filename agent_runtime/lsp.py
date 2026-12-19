@@ -1440,9 +1440,11 @@ class LspManager:
             return e if mark is not own and e["seq"] > own["seq"] and self.clock() >= mark["at"] + settle else None
         best = client.wait_for(final, max(0, deadline - self.clock()))
         if not best:
-            e = client.diagnostics.get(key)
-            return {**record, "items": e["diagnostics"] if e else (diag or {}).get("items", []),
-                    "fresh": False, "at": self.clock()}, False
+            with client.changed:  # the reader thread writes diagnostics under this lock
+                e = client.diagnostics.get(key)
+            if e and e["version"] == version:  # not fresh, but for this version: its columns fit the text
+                return {**record, "items": e["diagnostics"], "fresh": False, "at": self.clock()}, False
+            return diag, False  # the last record, with the text it was for; None when nothing is known
         first = not (diag and diag["fresh"] and diag["version"] == version and diag["epoch"] == want["epoch"])
         if first and best["seq"] > mark["seq"]:  # the first look at this version and epoch, with a new push
             end, seen = min(deadline, self.clock() + 0.5), best["seq"]
@@ -1459,22 +1461,20 @@ class LspManager:
     def diagnostics(self, path, wait=0, max_results=50):
         """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set;
         without one, status timeout and stale with the last known set."""
-        key = _key(path)
-
         def work(s, client):
             budget = max(wait, s.spec.edit_wait)
             text = self._read(path)
             self._push(s, client, path, text, True)
             diag, fresh = self._fresh_diag(s, client, path, self.clock() + budget)
-            with self._lock:
-                seen = (s.docs.get(key) or {}).get("text", text)
-            entries = _diag_entries((diag or {}).get("items"), seen)
+            entries = _diag_entries((diag or {}).get("items"), (diag or {}).get("text"))  # the text it was for
             counts = dict.fromkeys(SEVERITIES, 0)
             for e in entries:
                 counts[e["severity"]] += 1
             result = {"diagnostics": entries[:max_results], "total": len(entries),
                       "truncated": len(entries) > max_results, "counts": counts}
-            if not fresh:
+            if not fresh and diag is None:
+                result.update(status="timeout", known=False, message=f"no diagnostics within {budget:g} s")
+            elif not fresh:
                 result.update(status="timeout", stale=True,
                               message=f"no fresh diagnostics within {budget:g} s: these are the last known")
             return result
