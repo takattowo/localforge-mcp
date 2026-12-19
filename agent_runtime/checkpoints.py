@@ -160,6 +160,8 @@ class CheckpointStore:
         self._rewrite_due = False
         self._lock_file = None  # the open .lock while this store owns the root
         self._closed = False
+        self._prune_paused = 0  # restores running: an auto-prune due then waits until they end
+        self._prune_due = False
         self._ready()  # never blocks; another process's store only makes this one wait
 
     def _load(self):
@@ -299,6 +301,16 @@ class CheckpointStore:
             blob.parent.mkdir(parents=True, exist_ok=True)
             os.replace(temp, blob)
 
+    def _auto_prune(self):
+        """The prune every PRUNE_EVERY saves. While a restore runs it waits, then runs once."""
+        if self._prune_paused:
+            self._prune_due = True
+            return
+        try:
+            self.prune()
+        except OSError:
+            pass  # the next prune tries again; the save still counts
+
     def save(self, path, *, group, action):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
         failure returns {"skipped": "error", ...} so the edit still goes ahead."""
@@ -328,10 +340,7 @@ class CheckpointStore:
                 if self._saves >= PRUNE_EVERY:
                     # Before this save's blob is placed, so it is never taken for an orphan.
                     self._saves = 0
-                    try:
-                        self.prune()
-                    except OSError:
-                        pass  # the next prune tries again; the save still counts
+                    self._auto_prune()
                 if temp is not None:
                     self._place_blob(temp, sha256)
                     temp = None
@@ -424,23 +433,49 @@ class CheckpointStore:
             if folders:
                 raise CheckpointError("restore_failed", "A folder is there now: " + ", ".join(folders)
                                       + "; nothing was restored")
+            for entry in targets:
+                self._check_target(entry["path"])
             undo_group = self.begin("restore")
             restored = []
-            for entry in targets:
-                try:
-                    restored.append(self._restore_one(entry, undo_group))
-                except (OSError, CheckpointError) as e:
-                    done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
-                    code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
-                                 else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
-                    raise CheckpointError(code, f"{why}. Restored before it: {done}; "
-                                          f"restore group {undo_group} puts those back.") from e
-            if group is not None:
-                # Reverting an undo: the edits it undid can be undone again.
-                for entry in self._entries.values():
-                    if entry["undone"] == group:
-                        self._mark(entry, None)
-            return {"restored": restored, "undo_group": undo_group}
+            self._prune_paused += 1  # a prune now could drop the blobs this restore reads
+            try:
+                for entry in targets:
+                    try:
+                        restored.append(self._restore_one(entry, undo_group))
+                    except (OSError, CheckpointError) as e:
+                        done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
+                        code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
+                                     else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
+                        raise CheckpointError(code, f"{why}. Restored before it: {done}; "
+                                              f"restore group {undo_group} puts those back.") from e
+                if group is not None:
+                    # Reverting an undo: the edits it undid can be undone again.
+                    for entry in self._entries.values():
+                        if entry["undone"] == group:
+                            self._mark(entry, None)
+                return {"restored": restored, "undo_group": undo_group}
+            finally:
+                self._prune_paused -= 1
+                if not self._prune_paused and self._prune_due:
+                    self._prune_due = False
+                    self._auto_prune()
+
+    def _check_target(self, path):
+        """Before any write: refuse a target whose current file can't be backed up, or whose
+        nearest existing ancestor is a file rather than a folder."""
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size > self.max_file_bytes:
+            raise CheckpointError("restore_failed", f"the current {path} is {info.st_size / 1e6:.1f} MB, "
+                                  "too large to back up; nothing was restored")
+        parent = os.path.dirname(path)
+        while not os.path.lexists(parent) and os.path.dirname(parent) != parent:
+            parent = os.path.dirname(parent)
+        if not os.path.isdir(parent):
+            raise CheckpointError("restore_failed", f"{parent} is a file, not a folder, so {path} can't be "
+                                  "put back; nothing was restored")
 
     def undo(self, path):
         """Restore the newest edit of path not yet undone; again steps further back."""
@@ -464,8 +499,9 @@ class CheckpointStore:
         if current == entry["sha256"]:  # both None: still no file
             return {**item, "result": "unchanged"}
         backup = self.save(path, group=undo_group, action="restore")
-        if "skipped" in backup:
-            item["backup_skipped"] = backup["skipped"]
+        if "skipped" in backup:  # writing anyway would lose the current content
+            raise CheckpointError("restore_failed", f"{path}: couldn't back up the current file first "
+                                  f"({backup.get('error') or backup['skipped']}), so it was left as it is")
         if entry["existed"]:
             self._write_back(Path(path), self._blob(entry["sha256"]), entry["sha256"], entry.get("mode"))
             result = "written"

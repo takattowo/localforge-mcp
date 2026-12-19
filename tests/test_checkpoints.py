@@ -381,6 +381,68 @@ def test_restore_refuses_a_damaged_backup_and_leaves_the_file(store, work):
     assert f.read_bytes() == b"v1" and [p.name for p in work.iterdir()] == ["a.txt"]
 
 
+def test_restore_refuses_when_the_current_file_is_too_large_to_back_up(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck", max_file_bytes=10)
+    f = work / "a.txt"
+    f.write_bytes(b"small")
+    entry = edit(store, f, b"x" * 50)
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(entry_id=entry["id"])
+    assert caught.value.code == "restore_failed" and "too large to back up" in caught.value.message
+    assert f.read_bytes() == b"x" * 50
+    store.close()
+
+
+def test_a_failed_backup_stops_a_group_restore_at_that_file(store, work, monkeypatch):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b0")
+    group = store.begin()
+    edit(store, a, b"a1", group)
+    edit(store, b, b"b1", group)
+    real_save = store.save
+
+    def save(path, **kwargs):
+        if str(path) == str(b):
+            return {"skipped": "error", "error": "OSError: disk full"}
+        return real_save(path, **kwargs)
+
+    monkeypatch.setattr(store, "save", save)
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(group=group)
+    assert caught.value.code == "restore_failed" and f"Restored before it: {a};" in caught.value.message
+    assert (a.read_bytes(), b.read_bytes()) == (b"a0", b"b1")
+
+
+def test_restore_writes_nothing_when_a_parent_folder_is_now_a_file(store, work):
+    x, y = work / "x.txt", work / "sub" / "y.txt"
+    y.parent.mkdir()
+    x.write_bytes(b"x0")
+    y.write_bytes(b"y0")
+    group = store.begin()
+    edit(store, x, b"x1", group)
+    edit(store, y, b"y1", group)
+    shutil.rmtree(work / "sub")
+    (work / "sub").write_bytes(b"a file now")
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(group=group)
+    assert caught.value.code == "restore_failed" and "nothing was restored" in caught.value.message
+    assert x.read_bytes() == b"x1"
+
+
+def test_a_prune_due_during_a_group_restore_waits_until_it_ends(tmp_path, work, monkeypatch):
+    monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=Clock())  # blobs look old enough to sweep
+    files = [work / f"f{i}" for i in range(3)]
+    group = store.begin()
+    for i, f in enumerate(files):
+        f.write_bytes(b"%d" % i * 4)
+        edit(store, f, b"new%d" % i, group)
+    assert len(store.restore(group=group)["restored"]) == 3
+    assert [f.read_bytes() for f in files] == [b"0000", b"1111", b"2222"]
+    store.close()
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)
