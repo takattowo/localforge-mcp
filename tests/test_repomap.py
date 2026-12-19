@@ -267,6 +267,8 @@ namespace App.Core
             return x;
         }
         private static int Helper(string s) => s.Length;
+        private static readonly (string A, int B) Table = Make();
+        private static (string, int) Pair(string s) => (s, 1);
     }
     public record Point(int X, int Y);
     public enum Color { Red }
@@ -398,8 +400,9 @@ CASES = [
         "    public CoreService(int n) { }",
         "    public async Task<int> RunAsync(string name)",
         "    private static int Helper(string s) => s.Length;",
+        "    private static (string, int) Pair(string s) => (s, 1);",
         "public record Point(int X, int Y);",
-        "public enum Color { Red }"], ["var x", "return x"]),
+        "public enum Color { Red }"], ["var x", "return x", "Table"]),
     ("main.go", GO, [
         "type Server struct {", "type Handler interface {",
         "func NewServer(addr string) *Server {", "func (s *Server) Run() error {"], ["return nil", "Serve()"]),

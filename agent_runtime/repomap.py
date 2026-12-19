@@ -125,7 +125,9 @@ def _parse_py(text):
 
 _SP = r"[ \t]"
 _NOT_CALL = r"(?!(?:if|for|foreach|while|switch|catch|return|else|using|lock|fixed|do|try|new|delete|throw|await|yield|sizeof|case|goto|with|super)\b)"
-_CTYPE = r"[\w.]+(?:<[^>\n]*>)?(?:\[\])*\??"
+_CTYPE = r"(?:\([^()\n]*\)|[\w.]+(?:<[^>\n]*>)?)(?:\[\])*\??"  # a name, generic or tuple type
+# a method name is never a modifier (`private static readonly (int, int) Table`)
+_NOT_NAME = r"(?!(?:public|private|protected|internal|static|readonly|const|override|virtual|async|abstract|unsafe|partial|sealed|extern|required|volatile|ref|out|in|final|synchronized|native|default)\b)"
 _ATTRS = r"(?:\[[^\]\n]*\][ \t]*)*"
 
 
@@ -147,7 +149,7 @@ def _clike_rules(type_mods, type_kws, method_mods, extra=()):
     return [
         (rf"^{_SP}*{_ATTRS}(?:(?:{type_mods}){_SP}+)*(?:{type_kws}){_SP}+{n}", True, None),
         *extra,
-        (rf"^{_SP}*{_ATTRS}(?:(?:{method_mods}){_SP}+)+(?:<[^>\n]*>{_SP}+)?(?:{_CTYPE}{_SP}+)?{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\(", False, "any"),
+        (rf"^{_SP}*{_ATTRS}(?:(?:{method_mods}){_SP}+)+(?:<[^>\n]*>{_SP}+)?(?:{_CTYPE}{_SP}+)?{_NOT_NAME}{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\(", False, "any"),
         (rf"^{_SP}*{_ATTRS}{_NOT_CALL}{_CTYPE}{_SP}+{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\([^\n]*\){_SP}*;", False, "iface"),
     ]
 
