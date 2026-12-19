@@ -356,10 +356,13 @@ def test_ranges_from_a_crashed_search_are_marked_incomplete(tmp_path, monkeypatc
         result.returncode = 3221226505
         return result
 
-    monkeypatch.setattr(Capabilities, "_run_rg", crashed)
-    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True})
-    assert out["ranges"] and out["incomplete"] is True and out["results"][0]["incomplete"] is True, out
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(Capabilities, "_run_rg", crashed)
+        out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True})
+        assert out["ranges"] and out["incomplete"] is True and out["results"][0]["incomplete"] is True, out
+        # A crashed entry with no matches may have lost them all: still incomplete.
+        none = server.call("multi_search", {"searches": [{"query": "zzz"}], "ranges": True})
+        assert none["ranges"] == [] and none["incomplete"] is True, none
     assert "incomplete" not in server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True})
 
 

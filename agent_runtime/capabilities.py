@@ -2416,8 +2416,10 @@ class Capabilities:
                 return
             try:
                 if ranges:
-                    # Read as the entry runs: a set_cwd after it must not move where its paths point.
-                    bases[index] = self._call_cwd(spec.get("cwd"))
+                    # Read once, as the entry runs: a set_cwd after it must not move where its paths point.
+                    base = self._call_cwd(spec.get("cwd"))
+                    bases[index] = base
+                    spec = {**spec, "cwd": str(base)}
                 results[index] = {"index": index, "label": label, **self.search(**spec)}
             except Exception as e:
                 payload = e.as_dict() if isinstance(e, RuntimeFault) else {
@@ -2447,8 +2449,8 @@ class Capabilities:
                 for match in found.get("matches") or []:
                     first, last = max(1, match["line"] - pad), match.get("end_line", match["line"]) + pad
                     spans.setdefault(file, []).append((first, last, entry["index"]))
-            # ripgrep stopped early on an entry these ranges come from: some may be missing.
-            incomplete = incomplete or bool(entry.get("incomplete") and entry.get("results"))
+            # ripgrep stopped early on an entry: ranges may be missing, even when it found none.
+            incomplete = incomplete or bool(entry.get("incomplete"))
         merged = []  # (file, range): the file stays out of what the caller gets
         for file, items in spans.items():
             items.sort()
