@@ -121,6 +121,17 @@ def test_list_filters_by_path_folder_and_group_newest_first(store, work):
     assert store.list()[0]["blob"] is True and store.list()[0]["undone"] is False
 
 
+def test_group_paths_names_each_file_of_a_group_once(store, work):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"a")
+    b.write_bytes(b"b")
+    group = store.begin()
+    for f in (a, b, a):
+        store.save(f, group=group, action="apply_patch")
+    assert store.group_paths(group) == [str(a), str(b)]
+    assert store.group_paths("g-none") == []
+
+
 def test_bad_arguments_are_refused(store, work):
     with pytest.raises(CheckpointError) as caught:
         store.restore()
@@ -688,7 +699,8 @@ def test_a_second_store_on_the_same_root_waits_until_the_first_closes(tmp_path, 
     second = CheckpointStore(tmp_path / "ck")
     assert second.save(f, group=second.begin(), action="write") == {"skipped": "in_use"}
     assert second.settle(kept["id"]) == {"skipped": "in_use"}
-    for call in (second.list, lambda: second.undo(f), lambda: second.restore(entry_id=kept["id"])):
+    for call in (second.list, lambda: second.undo(f), lambda: second.restore(entry_id=kept["id"]),
+                 lambda: second.group_paths(kept["group"])):
         with pytest.raises(CheckpointError) as caught:
             call()
         assert caught.value.code == "in_use" and str(tmp_path / "ck") in caught.value.message

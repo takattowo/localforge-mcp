@@ -406,6 +406,12 @@ class CheckpointStore:
                     break
         return out
 
+    def group_paths(self, group):
+        """Every file of a group, once each, in the order a group restore writes them back."""
+        self._require()
+        with self._lock:
+            return [e["path"] for e in self._firsts(group).values()]
+
     def stats(self):
         with self._lock:
             shas = {e["sha256"]: e["size"] for e in self._entries.values() if e["existed"]}
