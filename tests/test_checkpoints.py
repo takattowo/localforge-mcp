@@ -4,6 +4,8 @@ import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -1027,3 +1029,28 @@ def test_a_restore_whose_mark_cannot_be_written_warns(store, work, monkeypatch):
     monkeypatch.setattr(store, "_append", no_marks)
     result = store.restore(entry_id=entry["id"])
     assert f.read_bytes() == b"v0" and result["warning"].startswith("the restore worked but couldn't be recorded")
+
+
+def test_another_process_holding_the_root_keeps_this_one_out_until_it_exits(tmp_path, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    code = ("import sys\nfrom agent_runtime.checkpoints import CheckpointStore\n"
+            "store = CheckpointStore(sys.argv[1])\nprint('ready', flush=True)\nsys.stdin.readline()\n")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "ck")], cwd=repo,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    store = None
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        store = CheckpointStore(tmp_path / "ck")
+        assert store.save(f, group=store.begin(), action="write") == {"skipped": "in_use"}
+        child.stdin.write("\n")
+        child.stdin.flush()
+        child.wait(timeout=20)
+        assert "id" in store.save(f, group=store.begin(), action="write")
+    finally:
+        child.kill()
+        child.stdin.close()
+        child.stdout.close()
+        if store is not None:
+            store.close()
