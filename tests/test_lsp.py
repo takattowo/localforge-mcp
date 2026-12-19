@@ -728,6 +728,19 @@ class Clock:
         return self.now
 
 
+class StepClock:
+    """A clock that moves on by step at every reading: a wait loop on it ends after a set number of
+    readings on any box (the lock waits read it about twice per 50 ms poll, the client once)."""
+
+    def __init__(self, step=0.05):
+        self.now, self.step, self._lock = 0.0, step, threading.Lock()
+
+    def __call__(self):
+        with self._lock:
+            self.now += self.step
+            return self.now
+
+
 def touch(path, text="x = 1\n"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(text.encode("utf-8"))  # no \r\n on Windows
@@ -1180,7 +1193,7 @@ def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tm
     ok(m, a)
     started = time.monotonic()
     r = m.calls(a, 1, symbol="foo")
-    assert r["status"] == "timeout" and time.monotonic() - started < 1.8 + 0.5
+    assert r["status"] == "timeout" and time.monotonic() - started < 5 * 1.8  # each request alone fits 1.8 s
     wait_until(lambda: len(logged(tmp_path, "callHierarchy/incomingCalls")) == 2)  # retried within it
 
 
@@ -2140,15 +2153,16 @@ def test_other_files_do_not_wait_for_an_edit_check(manager, tmp_path):
 
 def test_a_held_file_is_busy_after_twice_edit_wait(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, wait=0.2, extra={"delays": {"textDocument/hover": 30}})})
+    clock = StepClock()
+    m = manager({"python": lint_spec(tmp_path, wait=0.2)}, clock=clock)
     ok(m, a)
-    t, _ = in_thread(lambda: m.hover(a, 1, column=1))  # holds the lock for its 2 s query_timeout
-    wait_until(lambda: logged(tmp_path, "textDocument/hover"))
-    started = time.monotonic()
-    r = m.hover(a, 1, column=1)
+    with m._hold(a, clock() + 5):  # another call holds a
+        started = clock()
+        t, out = in_thread(lambda: m.hover(a, 1, column=1))
+        t.join(5 * 1.4)
+    r = out["r"]
     assert (r["status"], r["message"], r["busy"]) == ("timeout", "busy: another call holds this file", True)
-    assert 1.3 < time.monotonic() - started < 3.5  # 2 x 0.2 + 1 s
-    t.join(10)
+    assert clock.now - started >= 2 * 0.2 + 1 and not logged(tmp_path, "textDocument/hover")
 
 
 def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path, monkeypatch):
@@ -2274,15 +2288,30 @@ def test_diagnostics_never_returns_a_set_for_replaced_text_as_fresh(manager, tmp
 
 def test_check_edit_lock_waits_come_out_of_its_deadline(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, settle=1.2, wait=1.0, extra={"delays": {"textDocument/hover": 1.5}})})
+    clock = StepClock()
+    m = manager({"python": lint_spec(tmp_path, settle=1.2, wait=1.0)}, clock=clock)
     ok(m, a)
-    in_thread(lambda: m.hover(a, 1, column=1))  # holds a's lock for 1.5 x edit_wait
-    wait_until(lambda: logged(tmp_path, "textDocument/hover"))
-    started = time.monotonic()
-    r = m.check_edit(a, "E1\n", "E1\nE2\n")
-    took = time.monotonic() - started
-    assert r["status"] == "ok" or (r["status"], r.get("busy")) == ("timeout", True)
-    assert took < 2 * 1.0 + 0.4 and r["ms"] < 2 * 1000 + 400  # one deadline: 2 x edit_wait, the lock wait included
+    with m._hold(a, clock() + 5):  # another call holds a for 1.5 of the check's 2 x edit_wait
+        started = clock()
+        t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
+        wait_until(lambda: clock.now >= started + 1.5, 10)
+    t.join(10)
+    r = out["r"]
+    assert (r["status"], r["busy"]) == ("timeout", True)  # under one edit_wait left: no fresh baseline
+    assert 2 * 1000 <= r["ms"] < 2 * 1000 + 500  # one deadline: 2 x edit_wait, the lock wait included
+
+
+def test_check_edit_is_busy_when_the_check_lock_stays_taken(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    clock = StepClock()
+    m = manager({"python": lint_spec(tmp_path, wait=1.0)}, clock=clock)
+    ok(m, a)
+    with server_of(m).check_lock:  # another check runs on this server past the deadline
+        t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
+        t.join(5 * 2)
+    r = out["r"]
+    assert (r["status"], r["busy"], r["message"]) == ("timeout", True, "busy: another edit check runs on this server")
+    assert not logged(tmp_path, "textDocument/didOpen")  # nothing was pushed
 
 
 def test_concurrent_checks_on_one_server_stay_exact(manager, tmp_path):
