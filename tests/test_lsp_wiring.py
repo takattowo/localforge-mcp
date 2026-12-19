@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 import test_lsp as tl
-from agent_runtime import lsp
+from agent_runtime import lsp, lsp_bridge
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
 from agent_runtime.server import Server
@@ -320,3 +320,87 @@ def test_edit_checks_and_the_lsp_block_both_show(lsp_server):
     started(server, a)
     r = edit(server, "write", a, new="x = 2\n")
     assert r["check"]["ok"] and r["lsp"] == "ok"
+
+
+# --- deletes, moves and copies tell the servers (D4) ---
+
+def spy(server, ws, monkeypatch):
+    """files_changed calls on the server's manager, as sorted [(path relative to ws, kind)] per call."""
+    m = server.cap.lsp.manager()
+    seen, real = [], m.files_changed
+
+    def record(changes):
+        seen.append(sorted((Path(p).resolve().relative_to(ws.resolve()).as_posix(), k) for p, k in changes))
+        return real(changes)
+    monkeypatch.setattr(m, "files_changed", record)
+    return seen
+
+
+def fs(server, action, path, **args):
+    return server.call("filesystem", {"action": action, "path": str(path), **args})
+
+
+@pytest.mark.lsp
+def test_file_delete_move_and_copy_send_one_change_batch_each(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    a, n = tl.touch(ws / "a.py"), tl.touch(ws / "n.txt", "x")
+    seen = spy(server, ws, monkeypatch)
+    fs(server, "copy", a, destination=str(ws / "b.py"))
+    fs(server, "move", a, destination=str(ws / "c.py"))
+    fs(server, "copy", ws / "b.py", destination=str(ws / "c.py"), overwrite=True)
+    fs(server, "delete", ws / "b.py")
+    fs(server, "delete", n)
+    assert seen == [[("b.py", 1)], [("a.py", 3), ("c.py", 1)], [("c.py", 2)], [("b.py", 3)]]
+    assert not [k for k in fs(server, "delete", ws / "c.py") if k == "lsp"]
+
+
+@pytest.mark.lsp
+def test_a_move_onto_an_open_file_syncs_it(lsp_server, tmp_path):
+    server, ws = lsp_server()
+    a, c = tl.touch(ws / "a.py", "moved = 1\n"), tl.touch(ws / "c.py")
+    started(server, c)  # c is open
+    fs(server, "move", a, destination=str(c), overwrite=True)
+    tl.wait_until(lambda: [e for e in tl.logged(tmp_path, "textDocument/didChange")
+                           if e["params"]["contentChanges"][0]["text"] == "moved = 1\n"])
+
+
+@pytest.mark.lsp
+def test_folder_delete_move_and_copy_list_the_files_servers_know(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    for name in ("pkg/x.py", "pkg/sub/y.py", "pkg/z.txt", "pkg/node_modules/w.py"):
+        tl.touch(ws / name)
+    seen = spy(server, ws, monkeypatch)
+    fs(server, "copy", ws / "pkg", destination=str(ws / "cp"), recursive=True)
+    fs(server, "move", ws / "pkg", destination=str(ws / "mv"))
+    fs(server, "delete", ws / "mv", recursive=True)
+    assert seen == [[("cp/sub/y.py", 1), ("cp/x.py", 1)],
+                    [("mv/sub/y.py", 1), ("mv/x.py", 1), ("pkg/sub/y.py", 3), ("pkg/x.py", 3)],
+                    [("mv/sub/y.py", 3), ("mv/x.py", 3)]]
+
+
+@pytest.mark.lsp
+def test_a_folder_past_the_cap_gets_a_restart_note(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    for name in ("pkg/a.py", "pkg/b.py", "pkg/c.py"):
+        tl.touch(ws / name)
+    seen = spy(server, ws, monkeypatch)
+    monkeypatch.setattr(lsp_bridge, "MAX_FOLDER_FILES", 2)
+    r = fs(server, "delete", ws / "pkg", recursive=True)
+    assert f"language servers may be stale for {(ws / 'pkg').resolve()}; call lsp restart" in r["note"]
+    assert seen == [[("pkg/a.py", 3), ("pkg/b.py", 3)]]
+
+
+@pytest.mark.lsp
+def test_no_walk_without_a_manager_and_no_failure_from_one(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    tl.touch(ws / "pkg" / "a.py")
+    monkeypatch.setattr(lsp_bridge.repomap, "iter_files", lambda root: 1 / 0)
+    fs(server, "delete", ws / "pkg", recursive=True)  # no manager yet: nothing is walked
+    assert server.cap.lsp.existing() is None and not (ws / "pkg").exists()
+    m = server.cap.lsp.manager()
+    tl.touch(ws / "pkg" / "a.py")
+    r = fs(server, "delete", ws / "pkg", recursive=True)
+    assert r["lsp"]["status"] == "error" and "ZeroDivisionError" in r["lsp"]["message"] and not (ws / "pkg").exists()
+    monkeypatch.setattr(m, "files_changed", lambda changes: 1 / 0)
+    r = fs(server, "move", tl.touch(ws / "a.py"), destination=str(ws / "b.py"))
+    assert r["lsp"]["status"] == "error" and (ws / "b.py").exists()

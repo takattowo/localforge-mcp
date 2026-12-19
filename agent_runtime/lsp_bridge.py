@@ -6,13 +6,15 @@ or hold up the call it serves beyond the manager's own budget.
 import threading
 from pathlib import Path
 
-from . import lsp
+from . import lsp, repomap
 from .errors import RuntimeFault
 
 ACTIONS = ("definition", "references", "implementations", "hover", "symbols", "workspace_symbols", "calls",
            "diagnostics", "status", "restart", "stop")
 LANGUAGES = tuple(lsp.default_specs())
 MAX_WAIT = 120
+MAX_FOLDER_FILES = 1000  # files of a folder delete, move or copy told to the servers; past it they may be stale
+MAX_FOLDER_WALK = 20_000  # entries walked looking for them
 # Modes that run no programs run no language servers either: a server runs repo code (see SECURITY.md).
 NO_PROGRAM_MODES = ("READ_ONLY", "WORKSPACE")
 
@@ -91,6 +93,51 @@ class LspBridge:
                 m.prefetch(path)
         except Exception:  # noqa: BLE001 - a warm-up only: the read stands
             pass
+
+    def snapshot(self, path):
+        """Before a delete, move or copy of path: (paths relative to it a server may know, cut, error), or None
+        when no manager runs, so no server can be stale. A file is [""]; a folder is walked as the repo map
+        walks (links and vendored folders pruned), up to MAX_FOLDER_FILES files (cut past it)."""
+        if self._manager is None:
+            return None
+        try:
+            if not Path(path).is_dir():
+                return [""], False, None
+            found = []
+            for n, rel in enumerate(repomap.iter_files(path)):
+                if n >= MAX_FOLDER_WALK or len(found) >= MAX_FOLDER_FILES:
+                    return found, True, None
+                if Path(rel).suffix.lower() in self._extensions:
+                    found.append(rel)
+            return found, False, None
+        except Exception as e:  # noqa: BLE001 - reported by notify; the call goes on
+            return [], False, e
+
+    def notify(self, out, snap, gone=None, added=None, overwrote=False):
+        """After a delete, move or copy: one files_changed batch (gone kind 3; added kind 1, or 2 when it overwrote a
+        file), then sync each added file open on a server. Returns a note when the folder had too many files to
+        tell; a failure goes in out as a status error block and never fails the call."""
+        if snap is None:
+            return None
+        files, cut, error = snap
+        try:
+            if error is not None:
+                raise error
+            changes = [(Path(gone) / rel, 3) for rel in files] if gone else []
+            news = [Path(added) / rel for rel in files] if added else []
+            changes += [(p, 2 if overwrote else 1) for p in news]
+            changes = [(p, kind) for p, kind in changes if self.wants(p)]
+            m = self._manager
+            if changes and m is not None:
+                m.files_changed(changes)
+                for p, kind in changes:
+                    if kind != 3 and m.document(p) is not None:
+                        m.sync(p)
+        except Exception as e:  # noqa: BLE001 - the delete, move or copy itself stands
+            out["lsp"] = {"status": "error", "message": f"{type(e).__name__}: {e}"}
+        if cut:
+            return f"language servers may be stale for {added or gone}; call lsp restart."
+        return None
 
     def before(self, path):
         """Just before a write of path: what after_edit needs, or None when no server serves path."""

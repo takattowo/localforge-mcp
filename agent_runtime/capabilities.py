@@ -1804,17 +1804,20 @@ class Capabilities:
                     if src.is_file():
                         self._check_destination("copy", src, dest, overwrite)
                         saved = {}
+                        lsp_snap, replaced = self.lsp.snapshot(src), dest.exists()
                         entry_id = self._checkpoint(saved, dest, "copy_destination")
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(src, dest)
                         self._remember(dest)
                         self._settle(entry_id)
-                        return {"source": str(src), "destination": str(dest), "bytes": dest.stat().st_size, **saved}
+                        done = {"source": str(src), "destination": str(dest), "bytes": dest.stat().st_size, **saved}
+                        return self._noted(done, self.lsp.notify(done, lsp_snap, added=dest, overwrote=replaced))
                     if src.is_dir():
                         if not recursive:
                             raise RuntimeFault("invalid_arguments", "copying a directory requires recursive=true")
                         self._check_destination("copy", src, dest, overwrite)
                         saved = {}
+                        lsp_snap = self.lsp.snapshot(src)
                         ids = self._checkpoint_folder(saved, src, "copy", lambda f: [
                             (dest / f.relative_to(src), "copy_destination")], sized=False)
                         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1822,7 +1825,8 @@ class Capabilities:
                         count = sum(1 for _ in dest.rglob("*")) + 1
                         for entry_id in ids:
                             self._settle(entry_id)
-                        return {"source": str(src), "destination": str(dest), "copied_items": count, **saved}
+                        done = {"source": str(src), "destination": str(dest), "copied_items": count, **saved}
+                        return self._noted(done, self.lsp.notify(done, lsp_snap, added=dest))
                 except OSError as e:
                     _fs_error("copy", src, e)
             raise RuntimeFault("not_file", f"Not a file or directory: {src}")
@@ -2170,12 +2174,14 @@ class Capabilities:
                         ids = self._checkpoint_folder(saved, target, "delete", lambda f: [(f, "delete")])
                     else:
                         ids = []  # an empty folder has nothing to back up, and a full one is refused
+                    lsp_snap = self.lsp.snapshot(target)
                     _delete(target, recursive)
                 except OSError as e:
                     _fs_error("delete", target, e)
                 for entry_id in ids:
                     self._settle(entry_id)
-            return {"path": str(target), "deleted_items": count, **saved}
+            done = {"path": str(target), "deleted_items": count, **saved}
+            return self._noted(done, self.lsp.notify(done, lsp_snap, gone=target))
         if action == "move":
             if not destination:
                 raise RuntimeFault("invalid_arguments", "move requires destination")
@@ -2191,6 +2197,7 @@ class Capabilities:
                 if ids and all(ids) and not target.is_dir():
                     saved["checkpoint"] = {"source": ids[0], "destination": ids[1]}
                 skip_note = saved.pop("note", None)
+                lsp_snap, replaced = self.lsp.snapshot(target), dest.is_file()
                 try:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     # The resolved dest has the on-disk case; the name asked for may not.
@@ -2229,13 +2236,17 @@ class Capabilities:
                             self._remember(dest)
                             for entry_id in ids:
                                 self._settle(entry_id)
-                            return self._noted({**done, **saved}, skip_note)
+                            done = {**done, **saved}
+                            self._noted(done, self.lsp.notify(done, lsp_snap, gone=target, added=dest, overwrote=replaced))
+                            return self._noted(done, skip_note)
                 except OSError as e:
                     _fs_error("move", target, e)
                 self._remember(dest)
                 for entry_id in ids:
                     self._settle(entry_id)
-            return self._noted({"source": str(target), "destination": str(dest), **saved}, skip_note)
+            done = {"source": str(target), "destination": str(dest), **saved}
+            self._noted(done, self.lsp.notify(done, lsp_snap, gone=target, added=dest, overwrote=replaced))
+            return self._noted(done, skip_note)
         raise RuntimeFault("invalid_action", f"Unknown filesystem action: {action}")
 
     @staticmethod
