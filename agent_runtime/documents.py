@@ -461,10 +461,13 @@ def _docx(path, stack):
     out = _Pages([next((_attr(t, "val") for t in s if _local(t) == "type"), None) for s in sects])
     _docx_walk(root, out)
     pages = out.finish()
-    bad = []  # side parts that couldn't be read; the body still is
-    head = _header_lines(zf, sects, bad)
+    empty = [not p.strip() for p in pages]  # the body's own text, before header lines and notes
+    first = []  # header parts that couldn't be read: noted on page 1, where their lines go
+    head = _header_lines(zf, sects, first)
+    first = list(dict.fromkeys(first))
     if head:  # once, before page 1
         pages[0] = "\n".join(head + ([pages[0]] if pages[0] else []))
+    bad = []  # footnotes or endnotes that couldn't be read: noted on the last page; the body still is
     for part, tag, heading in (("word/footnotes.xml", "footnote", "footnotes"),
                                ("word/endnotes.xml", "endnote", "endnotes")):
         try:
@@ -473,10 +476,10 @@ def _docx(path, stack):
             raise
         except Exception:
             bad.append(f"{heading} couldn't be read")
-    bad = list(dict.fromkeys(bad))
 
     def get(n):
-        notes = ([] if pages[n - 1].strip() else [f"page {n} has no text"]) + (bad if n == len(pages) else [])
+        notes = ([f"page {n} has no text"] if empty[n - 1] else []) + (first if n == 1 else []) + (
+            bad if n == len(pages) else [])
         return f"--- page {n} ---", pages[n - 1], "; ".join(notes) or None
     return len(pages), get
 

@@ -441,6 +441,20 @@ def test_docx_shared_header_is_parsed_once_and_missing_parts_noted_once(tmp_path
     assert body_of(r).startswith("[header] Shared\ns0\ns1\n")
 
 
+def test_docx_picture_only_body_with_a_header_has_no_text(tmp_path):
+    body = wp(DRAWING) + f"<w:sectPr>{hdr_ref('rId1')}</w:sectPr>"
+    r = extract(hdr_docx(tmp_path, body, {"rId1": ("header", wp("H"))}))
+    assert r["text"] == "--- page 1 ---\n[header] H" and r["notes"] == ["page 1 has no text"]
+
+
+def test_docx_broken_header_is_noted_on_page_1(tmp_path):
+    body = (wp("one") + wp("two", before=True) + wp("three", before=True)
+            + f"<w:sectPr>{hdr_ref('rId1')}</w:sectPr>")
+    path = hdr_docx(tmp_path, body, {"rId1": ("header", None)})
+    assert extract(path, pages="1")["notes"] == ["a header couldn't be read"]
+    assert extract(path, pages="3")["notes"] == []
+
+
 def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
          + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'
