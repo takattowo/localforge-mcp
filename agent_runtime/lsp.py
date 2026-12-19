@@ -627,6 +627,8 @@ class LspClient:
                 return  # partial results, not work-done progress
             with self._lock:
                 token = str(params.get("token"))
+                if kind != "begin" and token not in self.progress:
+                    return  # only begin makes a token
                 if kind == "begin":
                     # Servers make a token per task: forget finished ones but the newest.
                     for old in [t for t, e in self.progress.items() if e["done"] and t != self._last_progress]:
@@ -750,6 +752,7 @@ LANGUAGE_IDS = {".py": "python", ".pyi": "python", ".ts": "typescript", ".mts": 
                 ".tsx": "typescriptreact", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
                 ".jsx": "javascriptreact", ".cs": "csharp"}
 
+
 class LspInputError(ValueError):
     """A request refused before any server is asked: bad position, missing file, nothing to pick a server."""
 
@@ -757,6 +760,7 @@ class LspInputError(ValueError):
 MAX_LOCATIONS = 100
 MAX_NEW_ERRORS = 20
 CRASH_EPISODE = 600  # seconds a client must run before its crash counts as a new episode
+MAX_FILE_BYTES = 5_000_000  # bigger files are refused: servers refuse them too, and the encode holds the lock
 
 
 def _split_lines(text):
@@ -945,7 +949,10 @@ class LspManager:
         if spec is None:
             return None, f"no language server for {ext or path.name}"
         enclosing = max((r for r in self.roots if _inside(path, r)), key=lambda r: len(r.parts), default=None)
-        if enclosing is None:
+        if enclosing is None:  # outside every workspace root: the nearest marker up to the drive root
+            for folder in [path.parent, *path.parent.parents]:
+                if any(_has_marker(folder, m) for m in spec.root_markers):
+                    return spec, folder
             return spec, path.parent
         for folder in [path.parent, *path.parent.parents]:
             if any(_has_marker(folder, m) for m in spec.root_markers):
@@ -1172,7 +1179,7 @@ class LspManager:
             return None
         with self._lock:
             s = self._servers.get((spec.language, _key(root)))
-            return s.client if s is not None and s.state == "running" else None
+            return s.client if s is not None and s.state == "running" and not s.client.dead else None
 
     def files_changed(self, changes):
         """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted."""
@@ -1189,6 +1196,9 @@ class LspManager:
     def _read(self, path):
         """path's text as servers see it (UTF-8, BOM stripped); when unreadable, close it where open and refuse."""
         try:
+            size = Path(path).stat().st_size
+            if size > MAX_FILE_BYTES:
+                raise LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
             return Path(path).read_bytes().decode("utf-8-sig", "replace")
         except OSError as e:
             try:
@@ -1522,7 +1532,12 @@ class LspManager:
             if root is None or language not in self.specs:
                 raise LspInputError("workspace_symbols needs a file path, or a root and a language: "
                                     + ", ".join(self.specs))
-            target = (self.specs[language], Path(root).resolve())
+            want = Path(root).resolve()
+            with self._lock:  # a running server at or below root, the most recently used
+                below = [s for (lang, _), s in self._servers.items()
+                         if lang == language and s.state == "running" and _inside(s.root, want)]
+            pick = max(below, key=lambda s: s.last_used, default=None)
+            target = (self.specs[language], pick.root if pick else want)
         else:
             target = None
             self._read(path)  # a missing file is refused before any server is asked

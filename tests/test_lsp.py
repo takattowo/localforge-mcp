@@ -546,6 +546,13 @@ def test_logs_and_stderr_rings(make):
     assert client.stderr[0] == "warming up"
 
 
+def test_report_or_end_for_an_unknown_token_is_ignored(make):
+    client = make(after_initialized=[progress("x", {"kind": "report", "message": "m"}),
+                                     progress("y", {"kind": "end"}), progress("z", {"kind": "begin"})])
+    wait_until(lambda: "z" in client.progress)
+    assert set(client.progress) == {"z"}
+
+
 def test_finished_tokens_are_pruned_and_reports_after_end_do_not_reopen(make):
     client = make(after_initialized=[
         progress("t1", {"kind": "begin", "title": "A"}), progress("t1", {"kind": "end"}),
@@ -747,7 +754,9 @@ def test_root_by_markers_globs_and_workspace_root(manager, tmp_path):
     assert m.ensure(touch(ws / "proj" / "pkg" / "a.py"))["root"] == real(ws / "proj")
     loose = m.ensure(touch(ws / "other" / "B.PY"))
     assert (loose["language"], loose["root"]) == ("python", real(ws))
-    assert m.ensure(touch(tmp_path / "elsewhere" / "c.py"))["root"] == real(tmp_path / "elsewhere")
+    assert m.ensure(touch(tmp_path / "elsewhere" / "c.py"))["root"] == real(tmp_path)  # markers up first
+    lone = manager({"python": missing_spec(markers=("no-such-marker-xyz",))}, [ws])
+    assert lone.ensure(tmp_path / "elsewhere" / "c.py")["root"] == real(tmp_path / "elsewhere")
     touch(ws / "app" / "App.sln", "")
     cs = manager({"csharp": missing_spec("csharp", ".cs", ["*.sln"])}, [ws], opt_in={"csharp": [str(ws)]})
     assert cs.ensure(touch(ws / "app" / "src" / "Main.cs", "class A {}\n"))["root"] == real(ws / "app")
@@ -1193,6 +1202,33 @@ def test_unencodable_text_is_an_error_and_keeps_the_record(manager, tmp_path):
         assert r["status"] == "error" and "cannot encode" in r["message"]
     after = m.document(f)
     assert (after["version"], after["hash"], after["text"]) == (before["version"], before["hash"], before["text"])
+
+
+def test_workspace_symbols_by_root_reuses_a_server_below_it(manager, tmp_path):
+    touch(tmp_path / "proj" / "marker", "")
+    f = touch(tmp_path / "proj" / "a.py")
+    m = manager({"python": fake_spec(tmp_path, root_markers=["marker"], responses={"workspace/symbol": []})})
+    ok(m, f)
+    r = m.workspace_symbols("x", root=tmp_path, language="python")
+    assert (r["status"], r["root"]) == ("ok", real(tmp_path / "proj"))
+    assert len(logged(tmp_path, "initialize")) == 1
+
+
+def test_client_for_a_dead_client_is_none(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path, crash_after=2)})
+    f = touch(tmp_path / "a.py")
+    ok(m, f)
+    client = m.client_for(f)
+    client.notify("textDocument/didSave", {"textDocument": {"uri": lsp.path_to_uri(f)}})  # the fake dies on it
+    wait_until(lambda: client.dead)
+    assert m.client_for(f) is None
+
+
+def test_files_over_5_mb_are_refused(manager, tmp_path):
+    m = manager({"python": missing_spec()})
+    f = touch(tmp_path / "big.py", "x = 1\n" * 1_000_000)
+    with pytest.raises(lsp.LspInputError, match="too big for the language server: 6.0 MB"):
+        m.sync(f)
 
 
 def test_hover_shapes_as_plain_text(manager, tmp_path):
