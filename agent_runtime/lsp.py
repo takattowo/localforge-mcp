@@ -1575,18 +1575,28 @@ class LspManager:
         """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set, the
         start included; without one, status timeout and stale with the last known set (known false: none)."""
         started = self.clock()
+        key = _key(path)
 
         def work(s, client):
             budget = max(wait, s.spec.edit_wait)
+            deadline = started + budget  # one deadline, start included
             with self._hold(path, self.clock() + 2 * s.spec.edit_wait + 1):  # only the push, as _prefetch does
                 self._push(s, client, path, self._read(path), True)
-            diag, fresh = self._fresh_diag(s, client, path, started + budget)  # one deadline, start included
+            while True:  # unlocked, so a set_text or check_edit may replace the text meanwhile: fetch again
+                diag, fresh = self._fresh_diag(s, client, path, deadline)
+                with self._lock:
+                    doc = s.docs.get(key)
+                    moved = fresh and not (doc and (doc["version"], doc["text"]) == (diag["version"], diag["text"]))
+                if not moved or doc is None or self.clock() >= deadline:
+                    break
             rec = diag or {}
             entries = _shaped(_diag_entries, rec.get("items"), rec.get("text"))[:max_results]  # the text it was for
             total = rec.get("total", 0)  # counts and total are from before the record's cut
             result = {"diagnostics": entries, "total": total, "truncated": len(entries) < total,
                       "counts": dict(rec.get("counts") or dict.fromkeys(SEVERITIES, 0))}
-            if not fresh and diag is None:
+            if moved:
+                result.update(status="timeout", stale=True, message="the file changed while diagnostics waited")
+            elif not fresh and diag is None:
                 result.update(status="timeout", known=False, message=f"no diagnostics within {budget:g} s")
             elif not fresh:
                 result.update(status="timeout", stale=True,

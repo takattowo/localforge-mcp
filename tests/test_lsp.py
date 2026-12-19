@@ -2257,6 +2257,21 @@ def test_diagnostics_waits_for_a_fresh_set_without_the_lock(manager, tmp_path):
     assert m.hover(a, 1, column=1)["status"] == "ok" and time.monotonic() - started < 1.5
 
 
+def test_diagnostics_never_returns_a_set_for_replaced_text_as_fresh(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 0.6}})})
+    ok(m, a)
+    m.sync(a)
+    time.sleep(0.5)  # past diag_settle: the next pull is fresh when sent
+    t, out = in_thread(m.diagnostics, a, 5)
+    wait_until(lambda: pulls(tmp_path))  # its pull, answered for E1 in 0.6 s
+    m.set_text(a, "E1\nE2\n")
+    t.join(10)
+    r = out["r"]
+    codes = [d["code"] for d in r["diagnostics"]]
+    assert (r["status"], codes) == ("ok", ["E1", "E2"]) or (r["status"], r.get("stale")) == ("timeout", True)
+
+
 def test_check_edit_lock_waits_come_out_of_its_deadline(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, settle=1.2, wait=1.0, extra={"delays": {"textDocument/hover": 1.5}})})
