@@ -479,7 +479,7 @@ SCHEMAS = {
                 "max_per_file": {"type": "integer", "description": "At most this many matches per file, as in search."}}}},
         "ranges": {"type": "boolean", "description": "Answer 'what should I read': merge every search's matches into ranked line ranges [{path, start, end, hits, searches}] (most searches, then most hits, first) plus total_ranges; entries then keep only label, match_count and errors."},
         "range_pad": {"type": "integer", "description": "Lines around each match in a range, default 3."},
-        "range_gap": {"type": "integer", "description": "Ranges in one file this many lines apart or closer merge, default 5."},
+        "range_gap": {"type": "integer", "description": "Ranges in one file with this many lines between them or fewer merge, default 5."},
         "max_ranges": {"type": "integer", "description": "Most ranges returned, default 20."},
         "range_text": {"type": "boolean", "description": "Add each range's numbered lines ('N<TAB>line') as text, about 20000 characters in all; later ranges come without, with a note."},
         }, "required": ["searches"]},
