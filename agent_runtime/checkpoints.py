@@ -247,6 +247,8 @@ class CheckpointStore:
 
     def _require(self):
         if not self._ready():
+            if self._closed:
+                raise CheckpointError("in_use", "this checkpoint store is closed")
             raise CheckpointError("in_use", f"another LocalForge process uses the checkpoint folder {self.root}; "
                                   "set checkpoint_dir to use another one")
 

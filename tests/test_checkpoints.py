@@ -976,3 +976,17 @@ def test_a_read_only_file_stays_writable_while_a_restore_retries_the_replace(sto
         assert f.read_bytes() == b"v0"
     finally:
         os.chmod(f, 0o666)
+
+
+def test_a_closed_store_says_it_is_closed(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    kept = store.save(f, group=store.begin(), action="write")
+    store.close()
+    assert store.save(f, group=store.begin(), action="write") == {"skipped": "in_use"}
+    for call in (store.list, store.prune, lambda: store.undo(f), lambda: store.restore(entry_id=kept["id"]),
+                 lambda: store.group_paths(kept["group"])):
+        with pytest.raises(CheckpointError) as caught:
+            call()
+        assert caught.value.code == "in_use" and "store is closed" in caught.value.message
