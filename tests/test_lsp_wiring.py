@@ -11,7 +11,7 @@ import test_lsp as tl
 from agent_runtime import lsp, lsp_bridge
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
-from agent_runtime.server import Server
+from agent_runtime.server import SCHEMAS, Server
 from test_runtime import make
 
 
@@ -113,6 +113,17 @@ def test_one_manager_made_on_first_use_with_the_read_roots_and_closed_by_cleanup
     server.cleanup()
     r = server.call("lsp", {"action": "hover", "path": str(f), "line": 1, "symbol": "x"})
     assert (r["status"], r["reason"]) == ("unavailable", "the language servers are shut down")
+
+
+@pytest.mark.lsp
+def test_the_language_enum_lists_the_configured_languages(tmp_path):
+    def languages(server):
+        [tool] = [t for t in server.tools() if t["name"] == "lsp"]
+        return tool["inputSchema"]["properties"]["language"]["enum"]
+    assert languages(make(tmp_path, lsp=True)) == ["python", "typescript"]
+    server = make(tmp_path, lsp=True, lsp_languages=["python", "csharp"], lsp_opt_in={"csharp": [str(tmp_path)]})
+    assert languages(server) == ["python", "csharp"]
+    assert SCHEMAS["lsp"]["properties"]["language"]["enum"] == ["python", "typescript", "csharp"]
 
 
 @pytest.mark.lsp

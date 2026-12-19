@@ -649,6 +649,9 @@ class Server:
         if not self.cap.lsp.on:
             self.schemas = {name: schema for name, schema in self.schemas.items() if name != "lsp"}
             self.descriptions = {name: text for name, text in self.descriptions.items() if name != "lsp"}
+        else:  # language lists the configured languages only; SCHEMAS itself stays whole
+            self.schemas = {**self.schemas, "lsp": copy.deepcopy(self.schemas["lsp"])}
+            self.schemas["lsp"]["properties"]["language"]["enum"] = list(self.cap.lsp.specs)
         self.todos = TodoStore(self.state)
         self.hub = Hub(cfg, self.policy, self.processes, self.cap.images, _coerce_fields) if cfg.mcp_hub else None
         # The program tool's keep() values, shared by every session's programs.
