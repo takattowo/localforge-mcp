@@ -568,14 +568,17 @@ DESCRIPTIONS = {
         "object) and remove (name) change the servers file; both need a mode that writes. Configured at startup "
         "(`servers` shows the current ones): {mcp_servers}"),
     "lsp": (
-        "Ask the project's language servers about code: definition, references, implementations, hover, calls "
-        "(callers or callees), a file's symbols, workspace_symbols, diagnostics; status, restart and stop. Python "
-        "uses basedpyright, TypeScript/JavaScript typescript-language-server (with a TypeScript 5 tsserver), C# "
-        "csharp-ls where opted in. Lines and columns are 1-based; give symbol (the name on the line) rather than "
-        "counting columns. A server starts on first use and stops when idle: status starting means call again "
-        "shortly or pass wait (seconds); unavailable gives the reason, e.g. what to install. Servers see only "
-        "LocalForge's own edits: after a git checkout, an execute that rewrites files or another editor, call "
-        "restart (optional language, root), or results may be stale. Edits of these files report new errors in "
+        "Ask the project's language servers what code means: definition, references, implementations, hover (type, "
+        "docs), calls (callers or callees), symbols (a file's outline), workspace_symbols, diagnostics (a file's "
+        "errors); status, restart, stop. Prefer it to search for meaning (where a name is defined, its real uses, a "
+        "type, who calls it, errors); search is for text, comments, strings and other languages. Python: "
+        "basedpyright; TypeScript/JavaScript: typescript-language-server (needs a TypeScript 5 tsserver); C#: "
+        "csharp-ls in opted-in repos (also list csharp in lsp_languages). path is absolute; lines and columns are "
+        "1-based; pass symbol (the name on the line), not a column. starting: the server is booting, call again "
+        "shortly or pass wait (seconds, max 120). unavailable: reason says what to install. timeout with busy: "
+        "another call holds the file, retry. status, restart and stop return {status, servers}. Servers see only "
+        "LocalForge's own edits: after git checkout/pull, an execute that rewrites files or another editor, call "
+        "restart (optional language, root) before relying on results. Edits of served files report new errors in "
         "their lsp block."),
 }
 
