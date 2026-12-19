@@ -17,15 +17,43 @@ Scenario keys (all optional):
   delays: {method: seconds} before answering (other messages go on meanwhile).
   crash_after: exit with code 3, unanswered, on receiving message number crash_after + 1.
   ignore_exit: true keeps running after exit and after stdin closes.
+  pull_delay: seconds after initialized before the pull registration goes out.
+  lint: diagnostics computed from the open text: each word E1, W1, I1, H1 (letter, digits) is an
+        error, warning, information or hint with code that word and message "problem <word>".
+        {"mode": "pull"|"push",
+         "stale_pulls": N  the first N pulls after a change answer for the previous text,
+         "refresh": true   send workspace/diagnostic/refresh after the last stale pull's answer,
+         "stale_push": true  push the previous text's set (and version) after the current one,
+         "empty_first": true  push [] for the new version first,
+         "push_delay": s   the current set goes out s seconds after the change}
 Unknown requests are answered with null.
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
 
 _lock = threading.Lock()
+_LINT = re.compile(r"\b([EWIH])\d+\b")
+
+
+def lint(text):
+    items = []
+    for n, line in enumerate((text or "").split("\n")):
+        for m in _LINT.finditer(line):
+            col = len(line[:m.start()].encode("utf-16-le")) // 2
+            items.append({"range": {"start": {"line": n, "character": col},
+                                    "end": {"line": n, "character": col + len(m.group(0))}},
+                          "severity": "EWIH".index(m.group(1)) + 1, "code": m.group(0), "source": "fake",
+                          "message": f"problem {m.group(0)}"})
+    return items
+
+
+def publish(uri, version, items):
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+          "params": {"uri": uri, "version": version, "diagnostics": items}})
 
 
 def read_message(f):
@@ -86,8 +114,31 @@ def main():
     sys.stderr.flush()
     time.sleep(sc.get("start_delay", 0))
     sequences = {k: list(v) for k, v in sc.get("sequences", {}).items()}
+    linting = sc.get("lint") or {}
+    docs = {}  # uri -> {text, version, prev_text, prev_version, stale}
     count = 0
     stdin = sys.stdin.buffer
+
+    def changed(params):
+        td = params["textDocument"]
+        d = docs.get(td["uri"])
+        if d is None or "text" in td:  # didOpen
+            d = docs[td["uri"]] = {"text": td.get("text"), "version": td.get("version"),
+                                   "prev_text": td.get("text"), "prev_version": td.get("version"), "stale": 0}
+        else:
+            d.update(prev_text=d["text"], prev_version=d["version"], text=params["contentChanges"][-1]["text"],
+                     version=td.get("version"), stale=linting.get("stale_pulls", 0))
+        if linting.get("mode") != "push":
+            return
+        if linting.get("empty_first"):
+            publish(td["uri"], d["version"], [])
+        args = (td["uri"], d["version"], lint(d["text"]))
+        if linting.get("push_delay"):
+            threading.Timer(linting["push_delay"], publish, args).start()
+        else:
+            publish(*args)
+        if linting.get("stale_push"):  # a late push for the old version
+            publish(td["uri"], d["prev_version"], lint(d["prev_text"]))
     while True:
         message = read_message(stdin)
         if message is None:
@@ -105,15 +156,21 @@ def main():
         doc = (params.get("textDocument") or {}) if isinstance(params, dict) else {}
         for out in sc.get("send_on", {}).get(method, []):
             send(with_jsonrpc(fill(out, doc)))
+        if linting and method in ("textDocument/didOpen", "textDocument/didChange"):
+            changed(params)
         if method == "exit":
             if sc.get("ignore_exit"):
                 continue
             os._exit(0)
         if method == "initialized":
             if sc.get("pull"):
-                send(with_jsonrpc({"id": "reg-pull", "method": "client/registerCapability", "params": {
+                reg = with_jsonrpc({"id": "reg-pull", "method": "client/registerCapability", "params": {
                     "registrations": [{"id": "pull-1", "method": "textDocument/diagnostic", "registerOptions": {
-                        "identifier": "fake", "interFileDependencies": True, "workspaceDiagnostics": False}}]}}))
+                        "identifier": "fake", "interFileDependencies": True, "workspaceDiagnostics": False}}]}})
+                if sc.get("pull_delay"):
+                    threading.Timer(sc["pull_delay"], send, [reg]).start()
+                else:
+                    send(reg)
             for out in sc.get("after_initialized", []):
                 send(with_jsonrpc(out))
             for raw in sc.get("raw", []):
@@ -123,11 +180,23 @@ def main():
         if "id" not in message:
             continue
         reply = {"jsonrpc": "2.0", "id": message["id"]}
+        follow = []  # sent right after the reply
         if method in sc.get("errors", {}):
             reply["error"] = sc["errors"][method]
         elif method == "initialize":
             reply["result"] = {"capabilities": sc.get("capabilities", {"textDocumentSync": 1}),
                                "serverInfo": {"name": "fake-lsp"}}
+        elif linting and method == "textDocument/diagnostic" and params["textDocument"]["uri"] in docs:
+            d = docs[params["textDocument"]["uri"]]
+            text, version = d["text"], d["version"]
+            if d["stale"] > 0:
+                d["stale"] -= 1
+                text, version = d["prev_text"], d["prev_version"]
+                if d["stale"] == 0 and linting.get("refresh"):
+                    follow.append({"jsonrpc": "2.0", "id": f"refresh-{count}", "method": "workspace/diagnostic/refresh"})
+            rid = str(version)
+            reply["result"] = ({"kind": "unchanged", "resultId": rid} if params.get("previousResultId") == rid
+                               else {"kind": "full", "resultId": rid, "items": lint(text)})
         elif method in sequences:
             seq = sequences[method]
             item = seq.pop(0) if len(seq) > 1 else seq[0]
@@ -138,12 +207,17 @@ def main():
         else:
             reply["result"] = sc.get("responses", {}).get(method)
         delay = sc.get("delays", {}).get(method, 0)
+
+        def answer(reply=reply, follow=follow):
+            send(reply)
+            for out in follow:
+                send(out)
         if delay:
-            timer = threading.Timer(delay, send, [reply])
+            timer = threading.Timer(delay, answer)
             timer.daemon = True
             timer.start()
         else:
-            send(reply)
+            answer()
     if sc.get("ignore_exit"):
         threading.Event().wait()
 

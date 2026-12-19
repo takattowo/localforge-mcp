@@ -1195,3 +1195,111 @@ def test_status_fields(manager, tmp_path):
     assert (st["language"], st["root"], st["state"], st["open_docs"], st["progress"], st["reason"]) == (
         "python", real(tmp_path), "ready", 1, "Indexing", None)
     assert isinstance(st["pid"], int) and st["uptime_s"] == 100 and st["stderr"] == ["warming"]
+
+
+# --- diagnostics ---
+
+def lint_spec(tmp_path, settle=0.3, wait=2, pull=True, extra=None, **lint):
+    """A fake that diagnoses E1/W1/I1/H1 words in the open text, by pull or by push."""
+    spec = fake_spec(tmp_path, pull=pull, lint={"mode": "pull" if pull else "push", **lint}, **(extra or {}))
+    spec.diag_settle, spec.edit_wait = settle, wait
+    return spec
+
+
+def pulls(tmp_path):
+    return [e["params"] for e in logged(tmp_path, "textDocument/diagnostic")]
+
+
+def test_diagnostics_fields_order_columns_and_cap(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "x = W1 + H2\n\U0001F600 E3 I4\nE5\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    r = m.diagnostics(a, max_results=3)
+    assert (r["status"], r["language"], r["root"], "stale" in r) == ("ok", "python", real(tmp_path), False)
+    assert r["counts"] == {"error": 2, "warning": 1, "information": 1, "hint": 1}
+    assert (r["total"], r["truncated"]) == (5, True)
+    entry = {"source": "fake"}
+    assert r["diagnostics"] == [  # errors first, then by line and column; columns in characters
+        {**entry, "severity": "error", "line": 2, "column": 3, "end_line": 2, "message": "problem E3", "code": "E3"},
+        {**entry, "severity": "error", "line": 3, "column": 1, "end_line": 3, "message": "problem E5", "code": "E5"},
+        {**entry, "severity": "warning", "line": 1, "column": 5, "end_line": 1, "message": "problem W1", "code": "W1"}]
+    assert [d["severity"] for d in m.diagnostics(a)["diagnostics"]][3:] == ["hint", "information"]
+
+
+def test_pull_before_settle_is_stale_so_it_pulls_again(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, stale_pulls=1)})  # the first pull after a change is old
+    ok(m, a)
+    assert m.diagnostics(a)["total"] == 1
+    touch(a, "E1\nE2\n")
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 2)
+
+
+def test_pull_after_a_refresh_is_fresh_before_settle(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, settle=1.0, wait=3, stale_pulls=1, refresh=True)})
+    ok(m, a)
+    m.diagnostics(a)
+    touch(a, "E1\nE2\n")
+    before, started = len(pulls(tmp_path)), time.monotonic()
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 2) and time.monotonic() - started < 0.8
+    assert len(pulls(tmp_path)) - before == 2  # the stale one, then one more on the refresh
+
+
+def test_unchanged_pull_reuses_the_stored_items(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1 W2\n")
+    m = manager({"python": lint_spec(tmp_path, settle=0)})
+    ok(m, a)
+    first, second = m.diagnostics(a), m.diagnostics(a)
+    assert second["total"] == 2 and second["diagnostics"] == first["diagnostics"]
+    sent = pulls(tmp_path)
+    assert "previousResultId" not in sent[0] and sent[-1]["previousResultId"] == "1"
+
+
+def test_no_fresh_set_in_time_is_a_timeout_with_the_last_one(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.6)})  # no refresh, settle never comes
+    ok(m, a)
+    r = m.diagnostics(a)
+    assert (r["status"], r["stale"], r["total"]) == ("timeout", True, 1)
+
+
+def test_push_keeps_the_set_for_the_current_version(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, pull=False, stale_push=True)})  # a late push for the old text
+    ok(m, a)
+    assert m.diagnostics(a)["total"] == 1
+    touch(a, "E1\nE2\nW3\n")
+    r = m.diagnostics(a)
+    assert (r["status"], r["counts"]["error"], r["counts"]["warning"]) == ("ok", 2, 1)
+
+
+def test_push_collects_for_half_a_second_and_keeps_the_last(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1 W2\n")
+    m = manager({"python": lint_spec(tmp_path, pull=False, empty_first=True, push_delay=0.2)})
+    ok(m, a)
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 2)
+
+
+def test_empty_first_push_while_busy_is_not_final(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    busy = {"textDocument/didChange": [progress("t", {"kind": "begin", "title": "Checking"})]}
+    m = manager({"python": lint_spec(tmp_path, pull=False, wait=3, empty_first=True, push_delay=0.8,
+                                     extra={"send_on": busy})})
+    ok(m, a)
+    m.diagnostics(a)
+    touch(a, "E1\nE2\n")
+    r = m.diagnostics(a)  # [] at once, the real set 0.8 s later: past the 0.5 s collection
+    assert (r["status"], r["total"]) == ("ok", 2)
+
+
+def test_a_late_pull_registration_still_pulls(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"pull_delay": 0.4})})
+    ok(m, a)
+    assert not m.client_for(a).pull_diagnostics  # ready before the registration came
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 1) and pulls(tmp_path)

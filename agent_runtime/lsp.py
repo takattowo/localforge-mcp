@@ -34,6 +34,7 @@ class ServerSpec:
     startup_timeout: float = 15  # initialize
     ready_timeout: float = 30  # first diagnostics for a file
     edit_wait: float = 3  # diagnostics after an edit
+    diag_settle: float = 0.5  # a pull sent this long after a change is fresh, refresh or not
     query_timeout: float = 5
     idle_timeout: float = 600
     install_hint: str = ""
@@ -45,7 +46,7 @@ def default_specs():
         "python": ServerSpec(
             language="python", argv=["basedpyright-langserver", "--stdio"], extensions=[".py", ".pyi"],
             root_markers=["pyproject.toml", "setup.cfg", "setup.py", "requirements.txt", ".git"],
-            install_hint="pip install basedpyright"),
+            diag_settle=1.0, install_hint="pip install basedpyright"),
         "typescript": ServerSpec(
             language="typescript", argv=["typescript-language-server", "--stdio"],
             extensions=[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"],
@@ -825,6 +826,27 @@ def _flatten(symbols, depth=0, out=None):
     return out
 
 
+SEVERITIES = ("error", "warning", "information", "hint")
+
+
+def _diag_entries(items, text):
+    """LSP diagnostics as entries, 1-based, columns in characters of text (what the server saw); errors first."""
+    lines = _split_lines(text or "")
+    out = []
+    for d in items or []:
+        where = d.get("range") or {}
+        start, end = where.get("start") or {}, where.get("end") or {}
+        n = start.get("line", 0)
+        line_text = lines[n] if 0 <= n < len(lines) else ""
+        severity = d.get("severity")  # LSP leaves a missing one to the client: an error, as editors do
+        out.append({"severity": SEVERITIES[severity - 1] if severity in (1, 2, 3, 4) else "error",
+                    "line": n + 1, "column": char_index(line_text, start.get("character", 0)) + 1,
+                    "end_line": end.get("line", n) + 1, "message": str(d.get("message", ""))[:500],
+                    "code": d.get("code"), "source": d.get("source")})
+    out.sort(key=lambda e: (e["severity"] != "error", e["line"], e["column"]))
+    return out
+
+
 def _key(path):
     return uri_key(path_to_uri(path))
 
@@ -874,6 +896,7 @@ class LspManager:
         self._servers = {}  # (language, root key) -> _Server
         self._lock = threading.RLock()
         self._closers = []  # threads running client.close()
+        self._doc_locks = {}  # uri_key -> Lock: diagnostics waits on one file run one at a time
         self._closed = threading.Event()
         idle = min((s.idle_timeout for s in self.specs.values()), default=600)
         threading.Thread(target=self._reaper, args=(min(30, max(0.5, idle / 2)),), daemon=True).start()
@@ -1132,16 +1155,19 @@ class LspManager:
             client, doc = s.client, s.docs.get(key)
             if client is None:
                 raise LspError("dead", "the server stopped")
+            # read before notifying: diagnostics for the new version may come back at once
+            mark = {"changed_at": self.clock(), "refreshed0": client.diagnostics_refreshed,
+                    "seq0": client.diagnostics_seq}
             if doc is None:
                 language_id = LANGUAGE_IDS.get(Path(path).suffix.lower(), s.language)
                 client.notify("textDocument/didOpen", {"textDocument": {
                     "uri": uri, "languageId": language_id, "version": 1, "text": text}})
-                doc = s.docs[key] = {"uri": uri, "version": 1, "hash": digest, "text": text}
+                doc = s.docs[key] = {"uri": uri, "version": 1, "hash": digest, "text": text, **mark}
                 while len(s.docs) > self.max_open:
                     _, old = s.docs.popitem(last=False)
                     _close_doc(client, old["uri"])
             elif doc["hash"] != digest:
-                doc.update(version=doc["version"] + 1, hash=digest, text=text)
+                doc.update(version=doc["version"] + 1, hash=digest, text=text, **mark)
                 client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": doc["version"]},
                                                          "contentChanges": [{"text": text}]})
                 if save:
@@ -1191,6 +1217,108 @@ class LspManager:
         params = {"position": _position(text, line, symbol, column, occurrence), **extra}
         shape = shape or (lambda reply: _locations(reply, _line_reader()))
         return self._query(path, wait, text, method, params, shape)
+
+    # --- diagnostics ---
+
+    def _doc_lock(self, key):
+        with self._lock:
+            return self._doc_locks.setdefault(key, threading.Lock())
+
+    def _fresh_diag(self, s, path, deadline):
+        """Diagnostics of path's open version by deadline: (diag record or None, fresh); kept as doc["diag"]."""
+        client, key = s.client, _key(path)
+        if client is None:
+            raise LspError("dead", "the server stopped")
+        # The pull registration can come after the start: wait a little for it, or for a first push.
+        client.wait_for(lambda: client.pull_diagnostics or key in client.diagnostics,
+                        min(1.0, max(0, deadline - self.clock())))
+        if client.dead:
+            raise LspError("dead", client.dead)
+        with self._lock:
+            doc = s.docs.get(key)
+        if doc is None:
+            raise LspError("dead", "the document was closed")
+        get = self._pull_fresh if client.pull_diagnostics else self._push_fresh
+        diag, fresh = get(s, client, doc, deadline)
+        if client.dead:
+            raise LspError("dead", client.dead)
+        with self._lock:
+            doc["diag"] = diag
+        return diag, fresh
+
+    def _pull_fresh(self, s, client, doc, deadline):
+        """Pull until fresh: sent after a refresh that followed the change, or diag_settle after it."""
+        version, diag = doc["version"], doc.get("diag")
+        while True:
+            seen = client.diagnostics_refreshed
+            fresh = seen > doc["refreshed0"] or self.clock() >= doc["changed_at"] + s.spec.diag_settle
+            prev = (diag or {}).get("result_id")
+            params = {"textDocument": {"uri": doc["uri"]}, **({"previousResultId": prev} if prev else {})}
+            try:
+                reply = client.request("textDocument/diagnostic", params, max(0.1, deadline - self.clock())) or {}
+            except LspError as e:
+                if e.kind != "timeout":
+                    raise
+                return diag, False
+            items = (diag or {}).get("items", []) if reply.get("kind") == "unchanged" else reply.get("items") or []
+            diag = {"version": version, "items": items, "fresh": fresh, "at": self.clock(),
+                    "result_id": reply.get("resultId") or prev}
+            if fresh:
+                return diag, True
+            until = min(deadline, doc["changed_at"] + s.spec.diag_settle, self.clock() + 1.0)
+            client.wait_for(lambda: client.diagnostics_refreshed > seen, max(0, until - self.clock()))
+            if client.dead or self.clock() >= deadline:
+                return diag, False
+
+    def _push_fresh(self, s, client, doc, deadline):
+        """The last push for doc's version after its change; pushes are collected for 0.5 s after the first."""
+        key, version, diag = uri_key(doc["uri"]), doc["version"], doc.get("diag")
+
+        def final():  # pure: runs under the client lock
+            e = client.diagnostics.get(key)
+            if not e or e["seq"] <= doc["seq0"] or e["version"] not in (None, version):
+                return None
+            return e if e["diagnostics"] or not client.progress_active() else None  # [] while busy: not yet
+        best = client.wait_for(final, max(0, deadline - self.clock()))
+        if not best:
+            e = client.diagnostics.get(key)
+            return {"version": version, "items": e["diagnostics"] if e else (diag or {}).get("items", []),
+                    "fresh": False, "at": self.clock()}, False
+        if not (diag and diag["fresh"] and diag["version"] == version):  # first look at this version
+            end, seen = min(deadline, self.clock() + 0.5), best["seq"]
+            while self.clock() < end:
+                e = client.wait_for(lambda: (client.diagnostics.get(key) or {}).get("seq", 0) > seen
+                                    and client.diagnostics[key], end - self.clock())
+                if not e:
+                    break
+                seen = e["seq"]
+                if e["version"] in (None, version):
+                    best = e
+        return {"version": version, "items": best["diagnostics"], "fresh": True, "at": self.clock()}, True
+
+    def diagnostics(self, path, wait=0, max_results=50):
+        """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set;
+        without one, status timeout and stale with the last known set."""
+        key = _key(path)
+
+        def work(s, text):
+            budget = max(wait, s.spec.edit_wait)
+            with self._doc_lock(key):
+                self._push(s, path, text, True)
+                diag, fresh = self._fresh_diag(s, path, self.clock() + budget)
+                with self._lock:
+                    seen = (s.docs.get(key) or {}).get("text", text)
+            entries = _diag_entries((diag or {}).get("items"), seen)
+            counts = dict.fromkeys(SEVERITIES, 0)
+            for e in entries:
+                counts[e["severity"]] += 1
+            result = {"diagnostics": entries[:max_results], "total": len(entries),
+                      "truncated": len(entries) > max_results, "counts": counts}
+            if not fresh:
+                result.update(status="timeout", stale=True,
+                              message=f"no fresh diagnostics within {budget:g} s: these are the last known")
+            return result
+        return self._run(path, wait, self._read(path), work)
 
     def definition(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
         return self._at("textDocument/definition", path, line, symbol, column, occurrence, wait)
