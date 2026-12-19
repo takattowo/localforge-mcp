@@ -6080,6 +6080,106 @@ def test_process_interrupt_sends_ctrl_c(tmp_path, call):
         server.processes.stop(pid, True)
 
 
+def test_process_interrupt_says_when_the_process_kept_running(tmp_path):
+    server = make(tmp_path)
+    ignores = ("import signal, time; signal.signal(getattr(signal, 'SIGBREAK', signal.SIGINT), signal.SIG_IGN); "
+               "print('ready', flush=True); time.sleep(30)")
+    pid = server.processes.start([sys.executable, "-c", ignores])["process_id"]
+    try:
+        assert server.processes.wait(pid, pattern="ready", wait_ms=20000)["reason"] == "matched"
+        out = server.call("process", {"action": "interrupt", "process_id": pid})
+        assert out["interrupted"] is True and out["exited"] is False and out["state"] == "running", out
+    finally:
+        server.processes.stop(pid, True)
+
+
+def test_process_interrupt_is_unsupported_when_the_signal_fails(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    pid = server.processes.start([sys.executable, "-c", READY_THEN_SLEEP])["process_id"]
+
+    def refuse(*args):
+        raise OSError("no console")
+
+    try:
+        monkeypatch.setattr(os, "kill" if os.name == "nt" else "killpg", refuse)
+        out = server.call("process", {"action": "interrupt", "process_id": pid})
+        monkeypatch.undo()
+        assert out["interrupted"] is False and out["interrupt"] == "unsupported" and "no console" in out["note"], out
+        assert out["state"] == "running", out
+    finally:
+        monkeypatch.undo()
+        server.processes.stop(pid, True)
+
+
+def test_process_idle_timeout_from_config_and_through_restart(tmp_path):
+    # Without the argument, start takes idle_timeout_seconds.
+    server = make(tmp_path, idle_timeout_seconds=1)
+    pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", SILENT]})["process_id"]
+    assert server.processes.wait(pid, wait_ms=20000)["ended"] == "idle_timeout"
+    # restart keeps the one start was given.
+    server = make(tmp_path)
+    pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", SILENT],
+                                  "idle_timeout": 1})["process_id"]
+    try:
+        server.call("process", {"action": "restart", "process_id": pid})
+        done = server.processes.wait(pid, wait_ms=20000)
+        assert done["state"] == "exited" and done["ended"] == "idle_timeout", done
+    finally:
+        server.processes.stop(pid, True)
+
+
+# Exits after about 1 s; what it starts holds stderr open, silent, for about 6 s.
+_SILENT_GRANDCHILD = ("ping -n 2 127.0.0.1 >nul & echo parent & start /b ping -n 7 127.0.0.1 >nul" if os.name == "nt"
+                      else "echo parent; (sleep 6) &")
+
+
+def test_idle_timeout_leaves_a_command_that_exited_alone(tmp_path):
+    server = make(tmp_path)
+    pid = server.call("process", {"action": "start", "command": _SILENT_GRANDCHILD, "idle_timeout": 3})["process_id"]
+    try:
+        out = server.processes.wait(pid, wait_ms=20000)
+        assert out["state"] == "exited" and out.get("output_held"), out
+        # Past the idle limit counted from its last output, still held: not stopped, not labelled.
+        time.sleep(3)
+        status = server.processes.status(pid)
+        assert "ended" not in status, status
+        assert server.processes.wait(pid, wait_ms=500).get("output_held"), status
+    finally:
+        server.processes.stop(pid, True)
+
+
+def test_idle_stop_is_retried_once_and_a_failure_recorded(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    stop, calls = server.processes._stop, []
+
+    def flaky(item, force):
+        calls.append(force)
+        if len(calls) == 1:
+            raise OSError("taskkill missing")
+        stop(item, force)
+
+    monkeypatch.setattr(server.processes, "_stop", flaky)
+    pid = server.processes.start([sys.executable, "-c", SILENT], idle_timeout=1)["process_id"]
+    done = server.processes.wait(pid, wait_ms=20000)
+    assert done["state"] == "exited" and done["ended"] == "idle_timeout" and len(calls) == 2, (done, calls)
+    assert "stop_error" not in done, done
+
+    def broken(item, force):
+        raise OSError("taskkill missing")
+
+    monkeypatch.setattr(server.processes, "_stop", broken)
+    pid = server.processes.start([sys.executable, "-c", SILENT], idle_timeout=1)["process_id"]
+    try:
+        deadline = time.monotonic() + 20
+        while "stop_error" not in server.processes.status(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        status = server.processes.status(pid)
+        assert status["state"] == "running" and "taskkill missing" in status["stop_error"], status
+    finally:
+        monkeypatch.undo()
+        server.processes.stop(pid, True)
+
+
 GREP = "findstr" if os.name == "nt" else "grep"
 
 
@@ -6271,6 +6371,19 @@ def test_process_read_lines_puts_an_unfinished_last_line_where_it_arrived(tmp_pa
     assert [line["text"] for line in first["lines"]] == ["abc"] and first["more"] is True, first
     rest = server.call("process", {"action": "read", "process_id": pid, "after": first["next_after"], "max_lines": 10})
     assert [line["text"] for line in rest["lines"]] == ["x"] and rest["more"] is False, rest
+
+
+def test_process_read_lines_pages_by_limit_bytes(tmp_path):
+    server = make(tmp_path)
+    pid = server.processes.start([sys.executable, "-c", "for n in range(6): print(f'line {n:04}')"])["process_id"]
+    assert server.processes.wait(pid, wait_ms=20000)["state"] == "exited"
+    # 9 bytes a line: 20 hold two lines, not three.
+    pages = _read_all_lines(server, pid, max_lines=100, limit_bytes=20)
+    assert [[line["text"] for line in page["lines"]] for page in pages] == [
+        ["line 0000", "line 0001"], ["line 0002", "line 0003"], ["line 0004", "line 0005"]], pages
+    # A line over the limit still comes back, alone.
+    one = server.call("process", {"action": "read", "process_id": pid, "max_lines": 100, "limit_bytes": 1})
+    assert [line["text"] for line in one["lines"]] == ["line 0000"] and one["more"] is True, one
 
 
 def test_process_plain_read_goes_on_from_a_lines_or_wait_cursor(tmp_path):

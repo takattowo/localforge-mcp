@@ -66,6 +66,8 @@ class Managed:
     ended: str | None = None
     # Any non-blank stderr came, even if the buffer dropped it since.
     stderr_seen: bool = False
+    # Why stopping it at its idle timeout failed, if it did.
+    stop_error: str | None = None
 
     def __post_init__(self):
         self.chunk_cond = threading.Condition(self.lock)
@@ -274,20 +276,29 @@ class ProcessManager:
         return item
 
     def _watch_idle(self, item):
-        """Stop item's tree once it has printed nothing for item.idle_timeout seconds."""
+        """Stop item's tree once it has printed nothing for item.idle_timeout seconds
+        while it still runs: once it exits, what it started is left alone."""
         with item.lock:
-            while item.proc.poll() is None or held(item):
+            while item.proc.poll() is None:
                 left = item.last_output + item.idle_timeout - time.monotonic()
                 if left <= 0:
                     item.ended = "idle_timeout"
                     break
                 # Pumps notify on output; the slice catches the exit, which nothing notifies.
                 item.chunk_cond.wait(min(left, 0.25))
-        if item.ended:
+        if not item.ended:
+            return
+        error = None
+        for _ in range(2):
             try:
                 self._stop(item, True)
+                return
             except subprocess.TimeoutExpired:
-                pass
+                return
+            except Exception as e:
+                # Tried once more: a watcher that died here would leave the tree running unseen.
+                error = e
+        item.stop_error = f"{type(error).__name__}: {error}"
 
     def active(self):
         """Running processes plus exited ones whose output is still held,
@@ -742,6 +753,8 @@ class ProcessManager:
         }
         if item.ended:
             result["ended"] = item.ended
+            if item.stop_error:
+                result["stop_error"] = item.stop_error
         if code and not held(item):
             # Once the pumps are done: before, stderr may still be unread.
             note = harmless_exit(item.command, code, not item.stderr_seen and "stderr" not in item.dropped)
