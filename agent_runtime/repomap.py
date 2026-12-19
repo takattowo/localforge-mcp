@@ -4,6 +4,9 @@ Like Aider's repo map. Files are ranked by how much other code refers to them
 (PageRank over a file graph), then the best definitions are printed until the
 token budget is used. Python is read with `ast`; other languages use cheap
 line patterns. No language servers, stdlib only.
+
+Known pattern gaps: C# properties, events and delegates; Java package-private and
+C# no-modifier members (a statement can look the same); Rust and TS `const`.
 """
 from __future__ import annotations
 
@@ -139,35 +142,39 @@ def _parse_py(text):
 # are missed; upgrade to tree-sitter if that hurts on real repos.
 
 _SP = r"[ \t]"
+# generics nested up to 3 deep: Task<IEnumerable<User>>, <T extends Comparable<T>>
+_GEN = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>"
 _NOT_CALL = r"(?!(?:if|for|foreach|while|switch|catch|return|else|using|lock|fixed|do|try|new|delete|throw|await|yield|sizeof|case|goto|with|super)\b)"
-_CTYPE = r"(?:\([^()\n]*\)|[\w.]+(?:<[^>\n]*>)?)(?:\[\])*\??"  # a name, generic or tuple type
+_CTYPE = rf"(?:\([^()\n]*\)|[\w.]+(?:{_GEN})?)(?:\[\])*\??"  # a name, generic or tuple type
 # a method name is never a modifier (`private static readonly (int, int) Table`)
 _NOT_NAME = r"(?!(?:public|private|protected|internal|static|readonly|const|override|virtual|async|abstract|unsafe|partial|sealed|extern|required|volatile|ref|out|in|final|synchronized|native|default)\b)"
 _ATTRS = r"(?:\[[^\]\n]*\][ \t]*)*"
+_ANNOTATIONS = r"(?:@\w+(?:\([^)\n]*\))?[ \t]+)*"  # Java/Kotlin: @Override public ..., @GetMapping("/x") ...
+_TS_PARAMS = r"\((?:[^()\n]|\([^()\n]*\))*\)"  # one level of nested parens: (cb: () => void)
 
 
 def _ts_rules():
     n = r"(?P<name>[A-Za-z_$][\w$]*)"
     return [
-        (rf"^{_SP}*(?:export{_SP}+)?(?:default{_SP}+)?(?:declare{_SP}+)?(?:abstract{_SP}+)?(?:class|interface|enum){_SP}+{n}", True, None),
+        (rf"^{_SP}*(?:export{_SP}+)?(?:default{_SP}+)?(?:declare{_SP}+)?(?:abstract{_SP}+)?(?:class|interface|(?:const{_SP}+)?enum|namespace){_SP}+{n}", True, None),
         (rf"^{_SP}*(?:export{_SP}+)?(?:default{_SP}+)?(?:declare{_SP}+)?(?:async{_SP}+)?function\b{_SP}*\*?{_SP}*{n}", False, None),
         (rf"^(?:export{_SP}+)?(?:default{_SP}+)?(?:const|let|var){_SP}+{n}{_SP}*(?::[^=\n]+)?={_SP}*(?:async{_SP}*)?"
          rf"(?:\([^)\n]*\)|[A-Za-z_$][\w$]*){_SP}*(?::[^=\n]+)?=>", False, None),
         # a PascalCase const built by a call: React.memo(...), forwardRef(...), a store slice
         (rf"^(?:export{_SP}+)?(?:default{_SP}+)?const{_SP}+(?P<name>[A-Z][\w$]*){_SP}*(?::[^=\n]+)?={_SP}*(?!require\b|import\b)[\w.]+\(", False, None),
-        (rf"^{_SP}*(?:export{_SP}+)?(?:declare{_SP}+)?type{_SP}+{n}{_SP}*(?:<[^>\n]*>)?{_SP}*=", False, None),
+        (rf"^{_SP}*(?:export{_SP}+)?(?:declare{_SP}+)?type{_SP}+{n}{_SP}*(?:{_GEN}{_SP}*)?=", False, None),
         (rf"^{_SP}*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set){_SP}+)*(?:\*{_SP}*)?{_NOT_CALL}{n}"
-         rf"{_SP}*(?:<[^>\n]*>)?{_SP}*\([^)\n]*\){_SP}*(?::{_SP}*[^={{;\n]+)?{_SP}*\{{{_SP}*$", False, "any"),
+         rf"{_SP}*(?:{_GEN}{_SP}*)?{_TS_PARAMS}{_SP}*(?::{_SP}*[^={{;\n]+)?{_SP}*\{{{_SP}*$", False, "any"),
     ]
 
 
-def _clike_rules(type_mods, type_kws, method_mods, extra=()):
+def _clike_rules(type_mods, type_kws, method_mods, extra=(), attrs=_ATTRS):
     n = r"(?P<name>[A-Za-z_]\w*)"
     return [
-        (rf"^{_SP}*{_ATTRS}(?:(?:{type_mods}){_SP}+)*(?:{type_kws}){_SP}+{n}", True, None),
+        (rf"^{_SP}*{attrs}(?:(?:{type_mods}){_SP}+)*(?:{type_kws}){_SP}+{n}", True, None),
         *extra,
-        (rf"^{_SP}*{_ATTRS}(?:(?:{method_mods}){_SP}+)+(?:<[^>\n]*>{_SP}+)?(?:{_CTYPE}{_SP}+)?{_NOT_NAME}{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\(", False, "any"),
-        (rf"^{_SP}*{_ATTRS}{_NOT_CALL}{_CTYPE}{_SP}+{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\([^\n]*\){_SP}*;", False, "iface"),
+        (rf"^{_SP}*{attrs}(?:(?:{method_mods}){_SP}+)+(?:{_GEN}{_SP}+)?(?:{_CTYPE}{_SP}+)?{_NOT_NAME}{n}{_SP}*(?:{_GEN}{_SP}*)?\(", False, "any"),
+        (rf"^{_SP}*{attrs}{_NOT_CALL}{_CTYPE}{_SP}+{n}{_SP}*(?:{_GEN}{_SP}*)?\([^\n]*\){_SP}*;", False, "iface"),
     ]
 
 
@@ -179,13 +186,13 @@ def _cs_rules():
 
 
 def _java_rules():
-    kotlin_fun = (rf"^{_SP}*(?:(?:public|private|protected|internal|open|override|abstract|final|suspend|inline|operator|infix|tailrec|external|actual|expect){_SP}+)*"
-                  rf"fun{_SP}+(?:<[^>\n]*>{_SP}+)?(?:[\w.<>?]+\.)?(?P<name>[A-Za-z_]\w*){_SP}*\(", False, None)
+    kotlin_fun = (rf"^{_SP}*{_ANNOTATIONS}(?:(?:public|private|protected|internal|open|override|abstract|final|suspend|inline|operator|infix|tailrec|external|actual|expect){_SP}+)*"
+                  rf"fun{_SP}+(?:{_GEN}{_SP}+)?(?:[\w.<>?]+\.)?(?P<name>[A-Za-z_]\w*){_SP}*\(", False, None)
     return _clike_rules(
         "public|private|protected|internal|static|final|abstract|sealed|non-sealed|strictfp|open|data|enum|annotation|inner|value|fun|companion",
         r"class|interface|enum|record|object|@interface",
         "public|private|protected|static|final|abstract|synchronized|native|default|strictfp",
-        extra=(kotlin_fun,))
+        extra=(kotlin_fun,), attrs=_ANNOTATIONS)
 
 
 def _go_rules():
@@ -195,12 +202,19 @@ def _go_rules():
     ]
 
 
+# Go type specs grouped in `type ( ... )`: members sit one level in and show as `type Name ...`
+_GO_GROUP = re.compile(r"^type[ \t]*\(\n(.*?)^\)", re.M | re.S)
+_GO_MEMBER = re.compile(r"^(?:\t| {1,4})(?P<name>[A-Za-z_]\w*)[ \t]+\S", re.M)
+
+
 def _rust_rules():
     pub = rf"(?:pub(?:\([^)\n]*\))?{_SP}+)?"
     return [
         (rf"^{_SP}*{pub}(?:struct|enum|trait|union|mod){_SP}+(?P<name>[A-Za-z_]\w*)", True, None),
-        (rf"^{_SP}*(?:unsafe{_SP}+)?impl\b(?:<[^>\n]*>)?{_SP}+(?:[^\n{{]*?{_SP}+for{_SP}+)?(?P<name>[A-Za-z_]\w*)", True, None),
+        (rf"^{_SP}*(?:unsafe{_SP}+)?impl\b(?:{_GEN})?{_SP}+(?:[^\n{{]*?{_SP}+for{_SP}+)?(?P<name>[A-Za-z_]\w*)", True, None),
         (rf"^{_SP}*{pub}(?:(?:const|async|unsafe|extern(?:{_SP}+\"[^\"\n]*\")?){_SP}+)*fn{_SP}+(?P<name>[A-Za-z_]\w*)", False, None),
+        (rf"^{_SP}*{pub}type{_SP}+(?P<name>[A-Za-z_]\w*)", False, None),
+        (rf"^{_SP}*macro_rules!{_SP}*(?P<name>[A-Za-z_]\w*)", False, None),
     ]
 
 
@@ -297,10 +311,14 @@ def _parse_pattern(kind, text):
     for r, (rx, _, _) in enumerate(rules):
         for m in rx.finditer(text):
             hits.setdefault(m.start(), (r, m.group("name")))
+    if kind == "go":
+        for g in _GO_GROUP.finditer(text):
+            for m in _GO_MEMBER.finditer(text, g.start(1), g.end(1)):
+                hits.setdefault(m.start(), (-1, m.group("name")))
     defs, stack = [], []  # stack of (indent, index, is_interface) for open containers
     for start in sorted(hits):
         r, name = hits[start]
-        _, container, needs = rules[r]
+        _, container, needs = rules[r] if r >= 0 else (None, False, None)
         end = text.find("\n", start)
         line = text[start:end if end >= 0 else len(text)]
         indent = _indent(line)
@@ -311,7 +329,7 @@ def _parse_pattern(kind, text):
             continue
         if parent and indent - parent[0] > NESTING_LIMIT:
             continue
-        sig = line.strip()
+        sig = line.strip() if r >= 0 else "type " + line.strip()
         if len(sig) > MAX_SIG:
             sig = sig[:MAX_SIG - 1] + "…"
         idx = len(defs)

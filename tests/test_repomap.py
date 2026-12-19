@@ -7,7 +7,7 @@ import time
 import warnings
 
 import pytest
-from agent_runtime.repomap import build_map
+from agent_runtime.repomap import _parse, build_map
 
 
 def write(root, files):
@@ -556,6 +556,64 @@ CASES = [
 ]
 
 
+NESTED_CS = """
+public class Repo
+{
+    public Task<IEnumerable<User>> GetUsers() { }
+    private Dictionary<string, List<int>> Map(int x) { }
+}
+"""
+NESTED_JAVA = """
+public class Svc {
+    public Map<String, List<Integer>> grouped() {
+    }
+    public <T extends Comparable<T>> void sort(List<T> xs) {
+    }
+    @Override public String toString() {
+    }
+    @GetMapping("/x") public Foo bar(int id) {
+    }
+}
+"""
+NESTED_TS = """
+type P2<T extends Record<string, unknown>> = T;
+export class Bus {
+  on(cb: () => void): void {
+  }
+}
+export const enum Dir { Up }
+namespace Shapes {
+}
+"""
+GO_GROUP = "package x\ntype (\n\tServer struct {\n\t\taddr string\n\t}\n\tID string\n\t// a comment\n)\n"
+NESTED_RS = """
+impl<T: Foo<Bar>> Handler<T> for Server<T> {
+    fn handle(&self) {}
+}
+pub type Result<T> = std::result::Result<T, Error>;
+macro_rules! square {
+}
+"""
+CASES += [
+    ("Nested.cs", NESTED_CS, [
+        "    public Task<IEnumerable<User>> GetUsers() { }",
+        "    private Dictionary<string, List<int>> Map(int x) { }"], []),
+    ("Svc.java", NESTED_JAVA, [
+        "    public Map<String, List<Integer>> grouped() {",
+        "    public <T extends Comparable<T>> void sort(List<T> xs) {",
+        "    @Override public String toString() {",
+        '    @GetMapping("/x") public Foo bar(int id) {'], []),
+    ("Screen.kt", "@Composable fun Screen(state: State) {\n}\n", ["@Composable fun Screen(state: State) {"], []),
+    ("bus.ts", NESTED_TS, [
+        "type P2<T extends Record<string, unknown>> = T;", "export class Bus {",
+        "    on(cb: () => void): void {", "export const enum Dir { Up }", "namespace Shapes {"], []),
+    ("group.go", GO_GROUP, ["type Server struct {", "type ID string"], ["addr", "comment"]),
+    ("nested.rs", NESTED_RS, [
+        "impl<T: Foo<Bar>> Handler<T> for Server<T> {", "    fn handle(&self) {}",
+        "pub type Result<T> = std::result::Result<T, Error>;", "macro_rules! square {"], []),
+]
+
+
 @pytest.mark.parametrize("name,source,expected,absent", CASES, ids=[c[0] for c in CASES])
 def test_pattern_extraction_per_language(tmp_path, name, source, expected, absent):
     (tmp_path / name).write_text(source, encoding="utf-8")
@@ -564,6 +622,24 @@ def test_pattern_extraction_per_language(tmp_path, name, source, expected, absen
         assert "│" + line in out, f"missing {line!r} in {out}"
     for text in absent:
         assert not any(text in line for line in out), f"{text!r} should not be shown"
+
+
+HOSTILE = {
+    "nested": "public Task" + "<a, b" * 40_000,
+    "open": "type P<" + "<T " * 66_000,
+    "spaces": "    public" + " " * 200_000 + "x(",
+    "minified": "function a(){" + "var b=c<d>e,f=(g)=>h;" * 9_500,
+    "impl": "impl<" + "T: F<" * 40_000,
+}
+
+
+@pytest.mark.parametrize("ext", [".cs", ".java", ".kt", ".ts", ".rs", ".go", ".c", ".swift", ".py"])
+def test_patterns_stay_fast_on_hostile_lines(ext):
+    for name, line in HOSTILE.items():
+        start = time.perf_counter()
+        _parse(ext, line + "\n" + line + "\n")
+        took = time.perf_counter() - start
+        assert took < 1, f"{ext} {name}: {took:.2f}s"
 
 
 # --- limits and speed ----------------------------------------------------
