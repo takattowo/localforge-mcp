@@ -24,12 +24,12 @@ import threading
 import time
 import uuid
 from . import documents
+from . import repomap
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography
 from .processes import harmless_exit, held
-from . import repomap
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
 # pypdf reads pages on demand, but a PDF this big is still too slow to page through.

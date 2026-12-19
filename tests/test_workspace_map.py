@@ -144,6 +144,13 @@ def test_map_refuses_a_focus_or_budget_of_the_wrong_type(tmp_path, arguments, me
     assert caught.value.code == "invalid_arguments"
 
 
+def test_an_absolute_focus_path_ranks_first(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / "lonely.py").write_text("def lonely_helper():\n    pass\n")
+    result = _map(make(tmp_path), repo, focus=[str(repo / "lonely.py")])
+    assert result["files"][0]["path"] == "lonely.py"
+
+
 def test_map_limits_come_from_the_config(tmp_path, monkeypatch):
     repo = _repo(tmp_path / "repo")
     assert "file cap: mapped 1 of 2 files" in _map(make(tmp_path, repo_map_max_files=1), repo)["notes"]

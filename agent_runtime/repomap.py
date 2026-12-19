@@ -30,7 +30,7 @@ SOURCE_EXTS = frozenset((
 # Never mapped, whatever lists them (compared lowercased).
 ALWAYS_SKIP = frozenset((
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache",
-    "site-packages"))  # any virtualenv, whatever its folder is called
+    "site-packages"))  # venvs keep their packages under site-packages, whatever the venv is called
 # Also pruned by the walk (lowercased); a git list or a caller's list may still name them.
 SKIP_DIRS = ALWAYS_SKIP | frozenset((
     "dist", "build", "target", "bin", "obj", ".next", ".idea", ".vs", ".godot"))
