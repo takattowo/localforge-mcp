@@ -142,10 +142,22 @@ def test_ole_office_file_is_unsupported_with_advice(tmp_path):
     assert detect(str(p)) == "ole"
     with pytest.raises(DocumentError) as e:
         extract(str(p))
-    assert e.value.code == "unsupported" and "(OLE)" in e.value.message and ".xlsx" in e.value.message
+    assert e.value.code == "unsupported" and "(OLE)" in e.value.message and ".xlsx" not in e.value.message
+    assert "save it without a password as .docx, .pptx or PDF" in e.value.message
     m = tmp_path / "setup.msi"
     m.write_bytes(OLE)
     assert detect(str(m)) is None
+
+
+@pytest.mark.parametrize("name", ["a.xls", "a.xlsx", "a.xlsm", "a.xlsb"])
+def test_spreadsheets_get_the_spreadsheet_message(tmp_path, name):
+    ole = tmp_path / name
+    ole.write_bytes(OLE)
+    sheet = zipped(tmp_path / ("zip" + name), {"[Content_Types].xml": CONTENT_TYPES, "xl/workbook.xml": "<workbook/>"})
+    for path in (str(ole), sheet):
+        with pytest.raises(DocumentError) as e:
+            extract(path)
+        assert e.value.code == "unsupported" and e.value.message == "spreadsheets aren't supported; export it as PDF"
 
 
 def test_extract_with_kind_skips_detect(tmp_path, monkeypatch):

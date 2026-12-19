@@ -48,10 +48,12 @@ def _bad(message):
 # ---- detection ----
 
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-_OLE_EXT = {".doc", ".docx", ".docm", ".ppt", ".pptx", ".pptm", ".xls", ".xlsx", ".xlsm"}
+_SHEET_EXT = {".xls", ".xlsx", ".xlsm", ".xlsb"}
+_OLE_EXT = {".doc", ".docx", ".docm", ".ppt", ".pptx", ".pptm"} | _SHEET_EXT
 _ZIP_EXT = {".docx", ".docm", ".pptx", ".pptm"}
 _OLE_MESSAGE = ("a password-protected or legacy Office file (OLE); "
-                "save it without a password as .docx, .xlsx, .pptx or PDF")
+                "save it without a password as .docx, .pptx or PDF")
+_SHEET_MESSAGE = "spreadsheets aren't supported; export it as PDF"
 
 
 def detect(path):
@@ -750,6 +752,8 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     start = _clock()
     if kind is None:
         kind = detect(path)
+    if kind in ("ole", None) and os.path.splitext(str(path))[1].lower() in _SHEET_EXT:
+        raise DocumentError("unsupported", _SHEET_MESSAGE)
     if kind == "ole":
         raise DocumentError("unsupported", _OLE_MESSAGE)
     if kind is None:
