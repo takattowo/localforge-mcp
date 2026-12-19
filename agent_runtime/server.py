@@ -23,6 +23,7 @@ from .security import PathPolicy, Policy, READ_ACTIONS
 from .processes import ProcessManager
 from .capabilities import Capabilities, IMAGE_KEY, _clip
 from .hub import ACTIONS as MCP_ACTIONS, Hub
+from .lsp_bridge import ACTIONS as LSP_ACTIONS, LANGUAGES as LSP_LANGUAGES
 from . import program
 from .state import StateStore
 from .todos import TodoStore
@@ -82,6 +83,8 @@ def _location_fault(name, args, mode, where=None):
             ("path", "destination") if name == "filesystem" and action in ("copy", "move") else ("path",))
     elif name == "workspace" and action == "map":
         keys = ("path",)  # no cwd argument here
+    elif name == "lsp":
+        keys = tuple(key for key in ("path", "root") if args.get(key) is not None)  # no cwd argument here
     elif mode not in ("READ_ONLY", "WORKSPACE") and (name in ("git", "execute") or (name == "process" and action == "start")):
         keys = ("cwd",)
     else:
@@ -95,7 +98,7 @@ def _location_fault(name, args, mode, where=None):
             where = where or (f"{name} {action}" if action else name)
             got = "none given" if value is None else f"got {value!r}"
             need = "an absolute cwd" if key == "cwd" else f"an absolute {key}" + (
-                "" if name == "workspace" else ", or an absolute cwd")
+                "" if name in ("workspace", "lsp") else ", or an absolute cwd")
             return RuntimeFault("relative_path",
                                 f"{where} needs {need} ({got}): the runtime cwd is shared by every chat and "
                                 "task, so a relative one could reach another repo")
@@ -499,7 +502,7 @@ SCHEMAS = {
         "calls": {"type": "array", "minItems": 1, "maxItems": 16,
             "description": "Tool calls to run in parallel (or in order, with sequential), e.g. [{\"tool\": \"search\", \"arguments\": {\"query\": \"todo\"}}, {\"tool\": \"git\", \"arguments\": {\"action\": \"status\"}}].",
             "items": {"type": "object", "properties": {
-                "tool": {"type": "string", "description": "Tool to run: workspace, filesystem, search, multi_search, git, execute, process, or mcp. bash/shell/powershell/cmd run as execute (string commands in the configured default_shell, not that shell) and grep/rg as search, with a note."},
+                "tool": {"type": "string", "description": "Tool to run: workspace, filesystem, search, multi_search, git, execute, process, mcp, or lsp. bash/shell/powershell/cmd run as execute (string commands in the configured default_shell, not that shell) and grep/rg as search, with a note."},
                 "arguments": {"type": "object", "description": "Arguments for the tool; same shape as a tools/call request."},
                 "label": {"type": "string", "description": "Optional label echoed back with this call's result."}},
                 "required": ["tool"]}},
@@ -520,6 +523,21 @@ SCHEMAS = {
         "timeout_seconds": {"type": "number", "description": "call: seconds to wait, default the server's timeout_seconds (120), max 280."},
         "session": {"type": "string", "description": "Instance of a per_session server to use (default \"default\"); background tasks pass a unique one, the same on every call."},
         "name": {"type": "string", "description": "add and remove: the server's name in the servers file."}},
+        "required": ["action"]},
+    "lsp": {"type": "object", "properties": {
+        "action": {"enum": list(LSP_ACTIONS), "description": "definition, references, implementations, hover (type and docs) and calls take path, line and symbol (or column). symbols: a file's outline. workspace_symbols: symbols by query in path's project, or in root's for language. diagnostics: a file's errors and warnings. status: the servers with their state and any reason. restart and stop (optional language, root): restart after changes made outside LocalForge; the next call starts the server again."},
+        "path": {"type": "string", "description": "The file, absolute; required except for status, restart, stop, and workspace_symbols with root and language."},
+        "line": {"type": "integer", "description": "1-based line of the symbol."},
+        "symbol": {"type": "string", "description": "The name on that line to ask about, e.g. a function name; occurrence picks a later match on the line."},
+        "occurrence": {"type": "integer", "description": "Which match of symbol on the line, default 1."},
+        "column": {"type": "integer", "description": "1-based character column, instead of symbol."},
+        "query": {"type": "string", "description": "workspace_symbols: a name or part of one."},
+        "root": {"type": "string", "description": "A project folder, absolute: workspace_symbols without a path, or which servers restart and stop reach."},
+        "language": {"enum": list(LSP_LANGUAGES), "description": "workspace_symbols with root, or which servers restart and stop reach."},
+        "direction": {"enum": ["incoming", "outgoing"], "description": "calls: incoming (callers, default) or outgoing (callees)."},
+        "include_declaration": {"type": "boolean", "description": "references: list the declaration too, default false."},
+        "max_results": {"type": "integer", "description": "symbols: default 200; diagnostics: default 50."},
+        "wait": {"type": "number", "description": "Seconds to wait for a server still starting (diagnostics: also for a fresh set), max 120; default 0 answers starting at once."}},
         "required": ["action"]},
 }
 DESCRIPTIONS = {
@@ -549,6 +567,16 @@ DESCRIPTIONS = {
         "resources; images come back on direct calls only, not in batch or program. add (name, server: the entry "
         "object) and remove (name) change the servers file; both need a mode that writes. Configured at startup "
         "(`servers` shows the current ones): {mcp_servers}"),
+    "lsp": (
+        "Ask the project's language servers about code: definition, references, implementations, hover, calls "
+        "(callers or callees), a file's symbols, workspace_symbols, diagnostics; status, restart and stop. Python "
+        "uses basedpyright, TypeScript/JavaScript typescript-language-server (with a TypeScript 5 tsserver), C# "
+        "csharp-ls where opted in. Lines and columns are 1-based; give symbol (the name on the line) rather than "
+        "counting columns. A server starts on first use and stops when idle: status starting means call again "
+        "shortly or pass wait (seconds); unavailable gives the reason, e.g. what to install. Servers see only "
+        "LocalForge's own edits: after a git checkout, an execute that rewrites files or another editor, call "
+        "restart (optional language, root), or results may be stale. Edits of these files report new errors in "
+        "their lsp block."),
 }
 
 # Filled into the execute description from default_shell.
@@ -618,6 +646,9 @@ class Server:
         self.processes = ProcessManager(cfg, self.paths, self.policy)
         self.state = StateStore(cfg.state_file) if cfg.state_file else None
         self.cap = Capabilities(cfg, self.paths, self.policy, self.processes, self.state)
+        if not self.cap.lsp.on:
+            self.schemas = {name: schema for name, schema in self.schemas.items() if name != "lsp"}
+            self.descriptions = {name: text for name, text in self.descriptions.items() if name != "lsp"}
         self.todos = TodoStore(self.state)
         self.hub = Hub(cfg, self.policy, self.processes, self.cap.images, _coerce_fields) if cfg.mcp_hub else None
         # The program tool's keep() values, shared by every session's programs.
@@ -645,6 +676,7 @@ class Server:
     def cleanup(self):
         if self.hub is not None:
             self.hub.close_all()
+        self.cap.lsp.close()
         self.processes.cleanup()
         self.pool.shutdown(wait=False)
         if self.cap.checkpoints is not None:
@@ -693,6 +725,8 @@ class Server:
         "todo": ("action", "id", "title", "status"),
         "program": ("code", "timeout_seconds", "session"),
         "mcp": ("action", "server", "tool", "arguments", "query", "limit", "timeout_seconds", "session", "name"),
+        "lsp": ("action", "path", "line", "symbol", "occurrence", "column", "query", "root", "language", "direction",
+                "include_declaration", "max_results", "wait"),
     }
 
     # Model-facing aliases: Quick's model is not trained on these
@@ -921,6 +955,7 @@ class Server:
         if name == "todo": return self._todo(args)
         if name == "program": return program.run(self, **args, cancel=getattr(self._request, "cancel", None))
         if name == "mcp": return self.hub.run(**args, cancel=getattr(self._request, "cancel", None))
+        if name == "lsp": return self.cap.lsp.tool(**args)
         action = args.pop("action")
         required_by_action = {
             "start": ["command"], "read": ["process_id"], "wait": ["process_id"], "write": ["process_id", "text"],

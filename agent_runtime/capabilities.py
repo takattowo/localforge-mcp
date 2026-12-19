@@ -25,6 +25,7 @@ import time
 import uuid
 from . import checkpoints, documents, repomap
 from .checkpoints import CheckpointError, CheckpointStore, clear_read_only
+from .lsp_bridge import LspBridge
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
@@ -1120,6 +1121,8 @@ class Capabilities:
             except (OSError, CheckpointError) as e:
                 # An unusable folder must not stop the server.
                 print(f"localforge: checkpoints off, the checkpoint folder is unusable: {e}", file=sys.stderr)
+        # Language servers: one manager, made on first use (the lsp tool, an edit check).
+        self.lsp = LspBridge(cfg, paths)
         # Oversized outputs are saved here so the reply can stay
         # small. The folder is added to the read roots so the agent
         # can read a saved output back with filesystem read or search.

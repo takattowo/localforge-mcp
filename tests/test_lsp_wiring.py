@@ -3,7 +3,10 @@ import json
 from pathlib import Path
 
 import pytest
+import test_lsp as tl
+from agent_runtime import lsp
 from agent_runtime.config import Config
+from agent_runtime.errors import RuntimeFault
 from agent_runtime.server import Server
 from test_runtime import make
 
@@ -56,3 +59,111 @@ def test_tests_build_servers_with_lsp_off(tmp_path):
 def test_a_test_marked_lsp_may_turn_it_on(tmp_path):
     assert make(tmp_path).cfg.lsp is False
     assert make(tmp_path, lsp=True).cfg.lsp is True
+
+
+# --- a Server whose python server is the fake ---
+
+@pytest.fixture
+def lsp_server(tmp_path, monkeypatch):
+    """build(spec=None, **cfg) -> (Server with lsp on, its workspace tmp_path/ws); the fake's files stay in tmp_path."""
+    made = []
+
+    def build(spec=None, **cfg):
+        ws = tmp_path / "ws"
+        ws.mkdir(exist_ok=True)
+        spec = spec or tl.lint_spec(tmp_path)
+        monkeypatch.setattr(lsp, "default_specs", lambda: {"python": spec})
+        server = make(ws, lsp=True, **cfg)
+        made.append(server)
+        return server, ws
+    yield build
+    for server in made:
+        server.cleanup()
+
+
+def names(server):
+    return {t["name"] for t in server.tools()}
+
+
+@pytest.mark.lsp
+def test_the_lsp_tool_is_listed_only_when_lsp_can_run(lsp_server, tmp_path):
+    server, ws = lsp_server()
+    assert "lsp" in names(server) and len(names(server)) == 12
+    assert "lsp" not in names(make(ws))
+    assert "lsp" not in names(make(ws, lsp=True, mode="WORKSPACE"))  # a mode that runs no programs runs no servers
+    with pytest.raises(RuntimeFault, match="Unknown tool: lsp"):
+        make(ws).call("lsp", {"action": "status"})
+
+
+@pytest.mark.lsp
+def test_one_manager_made_on_first_use_with_the_read_roots_and_closed_by_cleanup(lsp_server):
+    server, ws = lsp_server()
+    assert server.cap.lsp.existing() is None  # building the server starts nothing
+    f = tl.touch(ws / "a.py")
+    r = server.call("lsp", {"action": "hover", "path": str(f), "line": 1, "symbol": "x", "wait": 15})
+    m = server.cap.lsp.existing()
+    assert r["status"] == "ok" and m is not None
+    assert server.call("lsp", {"action": "status"})["servers"][0]["root"] == str(ws.resolve())
+    assert server.cap.lsp.existing() is m
+    server.cleanup()
+    r = server.call("lsp", {"action": "hover", "path": str(f), "line": 1, "symbol": "x"})
+    assert (r["status"], r["reason"]) == ("unavailable", "the language servers are shut down")
+
+
+@pytest.mark.lsp
+def test_the_lsp_tool_passes_positions_and_returns_the_manager_results(lsp_server, tmp_path):
+    ws = tmp_path / "ws"
+    f = tl.touch(ws / "a.py", "def foo():\n    return foo\n")
+    where = {"uri": lsp.path_to_uri(f), "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}}}
+    server, _ = lsp_server(tl.fake_spec(tmp_path, responses={"textDocument/definition": where}))
+    r = server.call("lsp", {"action": "definition", "path": str(f), "line": "2", "symbol": "foo", "wait": 15})
+    assert r["status"] == "ok" and r["locations"][0]["line"] == 1 and r["locations"][0]["column"] == 5
+    [request] = tl.logged(tmp_path, "textDocument/definition")
+    assert request["params"]["position"] == {"line": 1, "character": 11}
+    for action in ("references", "implementations", "hover", "calls", "symbols", "diagnostics"):
+        assert server.call("lsp", {"action": action, "path": str(f), "line": 2, "symbol": "foo"})["status"] in (
+            "ok", "timeout"), action
+    r = server.call("lsp", {"action": "workspace_symbols", "query": "foo", "root": str(ws), "language": "python"})
+    assert r["status"] == "ok"
+    assert server.call("lsp", {"action": "restart", "language": "python"})["status"] == "ok"
+    assert server.call("lsp", {"action": "stop"})["servers"][0]["state"] == "stopped"
+
+
+@pytest.mark.lsp
+def test_lsp_input_errors_are_invalid_arguments(lsp_server):
+    server, ws = lsp_server()
+    f = tl.touch(ws / "a.py")
+    for args, message in [({"action": "hover", "path": str(f), "line": 9, "symbol": "x"}, "line 9 is out of range"),
+                          ({"action": "hover", "path": str(f), "line": 1}, "give a symbol on the line or a column"),
+                          ({"action": "hover", "path": str(f)}, "lsp hover needs line"),
+                          ({"action": "symbols"}, "lsp symbols needs path"),
+                          ({"action": "workspace_symbols"}, "lsp workspace_symbols needs query"),
+                          ({"action": "calls", "path": str(f), "line": 1, "symbol": "x", "direction": "up"},
+                           "direction"),
+                          ({"action": "nope"}, "Unknown lsp action")]:
+        with pytest.raises(RuntimeFault, match=message) as e:
+            server.call("lsp", args)
+        assert e.value.code in ("invalid_arguments", "invalid_action"), args
+    with pytest.raises(RuntimeFault) as e:
+        server.call("lsp", {"action": "hover", "path": str(ws / "missing.py"), "line": 1, "symbol": "x"})
+    assert e.value.code == "path_not_found"
+
+
+@pytest.mark.lsp
+def test_the_lsp_tool_runs_in_batch_and_program(lsp_server):
+    server, ws = lsp_server()
+    r = server.call("batch", {"calls": [{"tool": "lsp", "arguments": {"action": "status"}}]})
+    assert r["results"][0]["result"]["status"] == "ok"
+    r = server.call("program", {"code": "return lf.lsp(action='status')['status']", "session": "wirelsp"})
+    assert r["ok"] and r["value"] == "ok"
+
+
+@pytest.mark.lsp
+def test_lsp_needs_absolute_paths(lsp_server):
+    server, ws = lsp_server(require_absolute_paths=True)
+    with pytest.raises(RuntimeFault) as e:
+        server.call("lsp", {"action": "symbols", "path": "a.py"})
+    assert e.value.code == "relative_path"
+    with pytest.raises(RuntimeFault) as e:
+        server.call("lsp", {"action": "stop", "root": "ws"})
+    assert e.value.code == "relative_path"
