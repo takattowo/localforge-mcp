@@ -2413,6 +2413,16 @@ def test_prefetch_skips_ignored_folders_below_the_root_in_any_case(manager, tmp_
     assert not m.prefetch(touch(root / "Node_Modules" / "x.py", "E1\n"))
 
 
+def test_prefetch_measures_ignored_folders_from_the_workspace_root_not_a_package_root(manager, tmp_path):
+    root = tmp_path / "proj"
+    touch(root / "node_modules" / "lodash" / "setup.py", "")
+    lib = touch(root / "node_modules" / "lodash" / "index.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"root_markers": ["setup.py"]})}, [root])
+    ok(m, lib)  # its server runs for the package root
+    assert m.route(lib)[1] == (root / "node_modules" / "lodash").resolve()
+    assert not m.prefetch(lib)
+
+
 def test_a_disk_change_under_an_open_doc_moves_the_epoch_on_close(manager, tmp_path):
     a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
     m = manager({"python": fake_spec(tmp_path)}, max_open=1)

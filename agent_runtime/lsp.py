@@ -1734,9 +1734,13 @@ class LspManager:
     def prefetch(self, path):
         """Warm path's diagnostics in the background when a ready server already serves it, so the next
         check_edit has a cached baseline. Never starts a server and never blocks; True when it started.
-        One worker per file and PREFETCH_WORKERS per manager at most; ignored folders under the root are skipped."""
+        One worker per file and PREFETCH_WORKERS per manager at most; ignored folders under the enclosing workspace
+        root (else the server's root) are skipped, so a package root inside node_modules doesn't hide them."""
         spec, root = self.route(path)
-        if spec is None or IGNORED_PARTS.intersection(p.lower() for p in Path(path).resolve().relative_to(root).parts):
+        if spec is None:
+            return False
+        base = max((r for r in self.roots if _inside(path, r)), key=lambda r: len(r.parts), default=root)
+        if IGNORED_PARTS.intersection(p.lower() for p in Path(path).resolve().relative_to(base).parts):
             return False
         key = _key(path)
         with self._lock:
