@@ -267,8 +267,8 @@ def _paragraph_prefix(p):
         t = _local(c)
         if t == "pStyle":
             style = _attr(c, "val") or ""
-        elif t == "numPr":
-            num = next((_attr(i, "val") for i in c if _local(i) == "ilvl"), "0")
+        elif t == "numPr" and next((_attr(i, "val") for i in c if _local(i) == "numId"), None) != "0":
+            num = next((_attr(i, "val") for i in c if _local(i) == "ilvl"), "0")  # numId 0: numbering off
         elif t == "pageBreakBefore":
             # shortcut: a pageBreakBefore set by the style in styles.xml isn't read.
             before = _attr(c, "val") not in ("0", "false", "off")

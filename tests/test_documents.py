@@ -24,14 +24,14 @@ def wr(text):
     return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
 
 
-def wp(*runs, style=None, num=None, before=False, extra=""):
+def wp(*runs, style=None, num=None, before=False, extra="", num_id=1):
     ppr = extra
     if style:
         ppr += f'<w:pStyle w:val="{style}"/>'
     if before:
         ppr += "<w:pageBreakBefore/>"
     if num is not None:
-        ppr += f'<w:numPr><w:ilvl w:val="{num}"/><w:numId w:val="1"/></w:numPr>'
+        ppr += f'<w:numPr><w:ilvl w:val="{num}"/><w:numId w:val="{num_id}"/></w:numPr>'
     runs = [wr(r) if not r.startswith("<") else r for r in runs]
     return f"<w:p><w:pPr>{ppr}</w:pPr>{''.join(runs)}</w:p>"
 
@@ -281,6 +281,10 @@ def test_docx_headings_lists_tabs_and_breaks(tmp_path):
     assert r["text"] == ("--- page 1 ---\n# Doc title\n# Intro\n## Sub\nplain text\n- first item\n  - nested item\n"
                          "a\tb\nline1\nline2")
     assert "truncated" in r and r["truncated"] is False and "next_page" not in r
+
+
+def test_docx_num_id_0_is_not_a_list(tmp_path):
+    assert body_of(extract(make_docx(tmp_path, wp("plain", num=0, num_id=0) + wp("item", num=0)))) == "plain\n- item"
 
 
 def test_docx_table_as_pipe_rows_and_skips_header_footer(tmp_path):
