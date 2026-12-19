@@ -922,3 +922,34 @@ def test_a_save_replaces_a_truncated_blob_of_the_same_content(store, work):
     f.write_bytes(b"newer")
     store.restore(entry_id=second["id"])
     assert f.read_bytes() == b"old content"
+
+
+def test_a_save_retries_when_windows_briefly_holds_the_blob_it_places(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    real, calls = os.replace, []
+
+    def flaky(src, dst):
+        if f"{os.sep}blobs{os.sep}" in str(dst) and not calls:  # a virus scanner reading the copy just staged
+            calls.append(dst)
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    assert "id" in store.save(f, group=store.begin(), action="write") and calls
+
+
+def test_a_save_retries_when_windows_briefly_holds_the_copy_it_drops(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    store.save(f, group=store.begin(), action="write")
+    real, calls = os.unlink, []
+
+    def flaky(path):
+        if os.path.basename(str(path)).startswith(".tmp-") and not calls:
+            calls.append(path)
+            raise PermissionError(13, "Access is denied")
+        return real(path)
+
+    monkeypatch.setattr(os, "unlink", flaky)
+    assert "id" in store.save(f, group=store.begin(), action="write") and calls

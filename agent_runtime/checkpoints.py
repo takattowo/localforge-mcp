@@ -89,15 +89,19 @@ def _hash_file(path):
         raise
 
 
-def _replace(src, dst):
-    """os.replace, retried for about a second: on Windows a virus scanner can briefly hold
-    a file that was just written, and replacing it then fails with PermissionError."""
+def _retry(operation):
+    """operation(), retried for about a second: on Windows a virus scanner can briefly hold
+    a file that was just written, and replacing or deleting it then fails with PermissionError."""
     for delay in (0.05, 0.1, 0.2, 0.3, 0.4):
         try:
-            return os.replace(src, dst)
+            return operation()
         except PermissionError:
             time.sleep(delay)
-    return os.replace(src, dst)
+    return operation()
+
+
+def _replace(src, dst):
+    return _retry(lambda: os.replace(src, dst))
 
 
 def _lock_byte(handle, unlock=False):
@@ -317,10 +321,10 @@ class CheckpointStore:
         except FileNotFoundError:
             stored = False
         if stored:
-            os.unlink(temp)
+            _retry(lambda: os.unlink(temp))
         else:
             blob.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temp, blob)
+            _replace(temp, blob)
 
     def _auto_prune(self):
         """The prune every PRUNE_EVERY saves. While a restore runs, prune waits and runs after it."""
