@@ -307,6 +307,11 @@ def test_docx_num_id_0_is_not_a_list(tmp_path):
     assert body_of(extract(make_docx(tmp_path, wp("plain", num=0, num_id=0) + wp("item", num=0)))) == "plain\n- item"
 
 
+def test_docx_odd_list_levels(tmp_path):
+    body = wp("odd", num="\u00b2") + wp("deep", num="50")
+    assert body_of(extract(make_docx(tmp_path, body))) == "- odd\n" + "  " * 8 + "- deep"
+
+
 def test_docx_table_as_pipe_rows_and_skips_header_footer(tmp_path):
     body = wp("before") + wtable(["a", "b"], ["c", "d|e"]) + wp("after")
     r = extract(make_docx(tmp_path, body))

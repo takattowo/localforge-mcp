@@ -304,7 +304,7 @@ def _paragraph_prefix(p):
     if style == "Title" or m:
         return "#" * (int(m[1]) if m else 1) + " ", bool(before)
     if num is not None:
-        return "  " * (int(num) if str(num).isdigit() else 0) + "- ", bool(before)
+        return "  " * (min(int(num), 8) if re.fullmatch(r"[0-9]{1,2}", num or "") else 0) + "- ", bool(before)
     return "", bool(before)
 
 
