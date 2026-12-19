@@ -1,4 +1,5 @@
 import pytest
+from pathlib import Path
 from agent_runtime.errors import RuntimeFault
 from agent_runtime.security import find_rg
 from test_runtime import make, no_rg  # noqa: F401 (no_rg is a fixture)
@@ -65,3 +66,42 @@ def test_multiline_matches_span_lines(tmp_path, request, engine):
     long = server.call("search", {"query": "start.*end", "fixed_string": False, "multiline": True})
     assert len(long["results"][0]["matches"][0]["text"]) < 2100
     assert "\r" not in long["results"][0]["matches"][0]["text"]
+
+
+def flat(out):
+    return [(Path(entry["path"]).as_posix(), m["line"]) for entry in out["results"] for m in entry["matches"]]
+
+
+@ENGINES
+def test_offset_pages_through_matches_in_path_order(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "sub").mkdir()
+    for name, hits in (("b.txt", 3), ("a.txt", 2), ("sub/c.txt", 1), ("z.txt", 1)):
+        (tmp_path / name).write_text("hit\n" * hits)
+    page = server.call("search", {"query": "hit", "offset": 0, "max_results": 3})
+    assert flat(page) == [("a.txt", 1), ("a.txt", 2), ("b.txt", 1)]
+    assert page["next_offset"] == 3 and page["truncated"] is True and "spread" not in page
+    page = server.call("search", {"query": "hit", "offset": 3, "max_results": 3})
+    assert flat(page) == [("b.txt", 2), ("b.txt", 3), ("sub/c.txt", 1)] and page["next_offset"] == 6
+    last = server.call("search", {"query": "hit", "offset": 6, "max_results": 3})
+    assert flat(last) == [("z.txt", 1)] and "next_offset" not in last and last["truncated"] is False
+    # files_only and count skip files, not matches.
+    names = server.call("search", {"files_only": True, "offset": 1, "max_results": 2})
+    assert [Path(e["path"]).as_posix() for e in names["results"]] == ["b.txt", "sub/c.txt"] and names["next_offset"] == 3
+    hit_files = server.call("search", {"query": "hit", "files_only": True, "offset": 2, "max_results": 5})
+    assert [Path(e["path"]).as_posix() for e in hit_files["results"]] == ["sub/c.txt", "z.txt"]
+    assert "next_offset" not in hit_files
+    counts = server.call("search", {"query": "hit", "count": True, "offset": 1, "max_results": 2})
+    assert [(Path(c["path"]).as_posix(), c["count"]) for c in counts["counts"]] == [("a.txt", 2), ("sub/c.txt", 1)]
+    assert counts["next_offset"] == 3 and counts["total"] == 7
+    # Without offset a cut page says how to get every match.
+    cut = server.call("search", {"query": "hit", "max_results": 3})
+    assert "spread" in cut and "pass offset 0" in cut["note"]
+
+
+def test_offset_must_not_be_negative(tmp_path):
+    server = make(tmp_path)
+    with pytest.raises(RuntimeFault) as negative:
+        server.call("search", {"query": "hit", "offset": -1})
+    assert negative.value.code == "invalid_arguments"

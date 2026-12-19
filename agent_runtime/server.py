@@ -413,7 +413,8 @@ SCHEMAS = {
         "include_hidden": {"type": "boolean", "description": "Search hidden files, default false."},
         "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."},
         "count": {"type": "boolean", "description": "Per-file match counts instead of lines: counts [{path, count}] (most first), total, files; max_results caps the files listed. Not with files_only."},
-        "multiline": {"type": "boolean", "description": "Let a regex span lines (. matches a line break too; a break in the query matches LF, so CRLF files need \\r?\\n). Each match has line (its first), end_line and text (the matched lines); context_lines go around the whole match."}}},
+        "multiline": {"type": "boolean", "description": "Let a regex span lines (. matches a line break too; a break in the query matches LF, so CRLF files need \\r?\\n). Each match has line (its first), end_line and text (the matched lines); context_lines go around the whole match."},
+        "offset": {"type": "integer", "description": "Page through every match in path order, then line order (no round-robin spread): skip this many (files with files_only or count), return up to max_results, and next_offset when more remain. 0 or more."}}},
     "git": {"type": "object", "properties": {
         "action": {"enum": ["status", "diff", "log", "show", "branch", "root", "run"], "description": "Preset operation, or run for an arbitrary git argument array."},
         "args": {"type": "array", "items": {"type": "string"}, "description": "Extra args appended to presets, or the full git args for run."},
@@ -470,7 +471,8 @@ SCHEMAS = {
                 "include_hidden": {"type": "boolean", "description": "Search hidden files, default false."},
                 "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."},
                 "count": {"type": "boolean", "description": "Per-file match counts instead of lines, as in search."},
-                "multiline": {"type": "boolean", "description": "Let a regex span lines, as in search."}}}},
+                "multiline": {"type": "boolean", "description": "Let a regex span lines, as in search."},
+                "offset": {"type": "integer", "description": "Page in path order from this match, as in search."}}}},
         }, "required": ["searches"]},
     "batch": {"type": "object", "properties": {
         "calls": {"type": "array", "minItems": 1, "maxItems": 16,
@@ -655,7 +657,7 @@ class Server:
                         "max_bytes", "old_text", "old", "find", "new_text", "new", "replacement", "expected_occurrences", "edits",
                         "line_start", "start", "line_end", "end", "limit", "glob", "include_hidden", "patch", "overwrite", "replace_all", "cwd"),
         "search": ("query", "pattern", "path", "glob", "exclude", "case_sensitive", "max_results", "files_only",
-                   "fixed_string", "context_lines", "include_hidden", "max_file_size_bytes", "cwd", "count", "multiline"),
+                   "fixed_string", "context_lines", "include_hidden", "max_file_size_bytes", "cwd", "count", "multiline", "offset"),
         "git": ("action", "args", "cwd", "include_untracked"),
         "execute": ("command", "cmd", "cwd", "timeout", "shell", "env", "input", "kill_on_timeout", "idle_timeout",
                     "inactivity_timeout"),

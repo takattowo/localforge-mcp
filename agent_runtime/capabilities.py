@@ -347,6 +347,11 @@ def _edit_diff(before: str, after: str, cap: int):
 SEARCH_SPREAD_FACTOR = 5
 
 
+def _path_order(path):
+    """Sort key of offset paging: path by path, part by part, the same for both engines."""
+    return Path(path).parts
+
+
 def _spread_page(matches, maximum, total, exact=True):
     """A search page of at most maximum of matches (grouped by file, in
     order). With more, they are taken round-robin by file, so every file
@@ -2170,15 +2175,19 @@ class Capabilities:
 
     def search(self, query=None, path=".", glob=None, exclude=None, case_sensitive=False,
                max_results=200, files_only=False, fixed_string=True, context_lines=0,
-               include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False, multiline=False):
+               include_hidden=False, max_file_size_bytes=1_000_000, cwd=None, count=False, multiline=False,
+               offset=None):
         if int(max_file_size_bytes) <= 0:
             raise RuntimeFault("invalid_arguments", "max_file_size_bytes must be positive")
         if count and files_only:
             raise RuntimeFault("invalid_arguments", "count and files_only do not go together: count lists files with "
                                                     "their match counts, files_only lists files only.")
+        if offset is not None and int(offset) < 0:
+            raise RuntimeFault("invalid_arguments", "offset must be 0 or more")
         count = bool(count)
+        start = int(offset or 0)
         # Engine options beyond the shared positional ones.
-        opts = {"count": count, "multiline": bool(multiline)}
+        opts = {"count": count, "multiline": bool(multiline), "ordered": offset is not None}
         context = 0 if count else max(0, min(int(context_lines or 0), 5))
         # files_only with a query lists the files whose content matches, like rg -l: one match per
         # file, so max_results counts files. An empty query counts as none.
@@ -2194,30 +2203,38 @@ class Capabilities:
         base = self._call_cwd(cwd)
         root, note = self._resolve_existing(path, "read", retry=True, cwd=base)
         maximum = max(1, min(int(max_results), MAX_SEARCH_RESULTS))
+        # Paging: the engine finds the skipped ones too, in path order, then they are cut off.
+        want = maximum if offset is None or count else start + maximum
         rg = find_rg()
         if root.is_file():
             if rg:
-                out = self._search_rg_file(rg, root, query, case_sensitive, maximum, names_only, fixed_string, context, applied,
+                out = self._search_rg_file(rg, root, query, case_sensitive, want, names_only, fixed_string, context, applied,
                                            first_only=by_content, **opts)
             else:
-                out = self._search_python_file(root, query, case_sensitive, maximum, names_only, fixed_string, context,
+                out = self._search_python_file(root, query, case_sensitive, want, names_only, fixed_string, context,
                                                int(max_file_size_bytes), applied, first_only=by_content, **opts)
         elif not root.is_dir():
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         elif rg:
-            out = self._search_rg(rg, root, query, glob or [], applied, case_sensitive, maximum, names_only, fixed_string,
+            out = self._search_rg(rg, root, query, glob or [], applied, case_sensitive, want, names_only, fixed_string,
                                   context, bool(include_hidden), first_only=by_content, **opts)
         else:
-            out = self._search_python(root, query, glob or [], applied, case_sensitive, maximum, names_only, fixed_string,
+            out = self._search_python(root, query, glob or [], applied, case_sensitive, want, names_only, fixed_string,
                                       context, int(max_file_size_bytes), bool(include_hidden), first_only=by_content,
                                       **opts)
         if count:
             counts = sorted(({"path": p, "count": n} for p, n in out.pop("counts", {}).items()),
                             key=lambda c: (-c["count"], c["path"]))
             out.pop("results", None)
-            out.update(counts=counts[:maximum], total=sum(c["count"] for c in counts), files=len(counts),
-                       truncated=len(counts) > maximum)
-        elif not names_only:
+            out.update(counts=counts[start:start + maximum], total=sum(c["count"] for c in counts), files=len(counts),
+                       truncated=len(counts) > start + maximum)
+        elif offset is not None:
+            out["results"] = out["results"][start:]
+        if offset is not None and out.get("truncated"):
+            out["next_offset"] = start + maximum
+        elif out.get("truncated"):
+            out = self._noted(out, "More remain: pass offset 0, then each next_offset, to page through all of them in order.")
+        if not count and not names_only:
             self._group_by_file(out)
         if int(max_results) > MAX_SEARCH_RESULTS and out.get("truncated"):
             out = self._noted(out, f"max_results {int(max_results)} is over the cap of {MAX_SEARCH_RESULTS}, so this page "
@@ -2349,7 +2366,7 @@ class Capabilities:
         return result
 
     def _search_rg(self, rg, root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, include_hidden,
-                   first_only=False, count=False, multiline=False):
+                   first_only=False, count=False, multiline=False, ordered=False):
         command = [rg]
         if include_hidden:
             command.append("--hidden")
@@ -2363,6 +2380,8 @@ class Capabilities:
             # path relative to its working directory, not the search root.
             result = self._run_rg(command, cwd=str(root))
             paths = result.stdout.splitlines()
+            if ordered:
+                paths.sort(key=_path_order)
             out = {"engine": "ripgrep", "results": [{"path": p} for p in paths[:maximum]],
                     "exit_code": result.returncode, "truncated": len(paths) > maximum,
                     "applied_excludes": excludes}
@@ -2400,6 +2419,10 @@ class Capabilities:
         # all, so a cut page can be spread across files; ripgrep's output
         # is read whole, so the total is exact.
         matches = self._rg_matches(events, maximum * SEARCH_SPREAD_FACTOR, context, per_file=maximum, multiline=multiline)
+        if ordered:
+            # ripgrep searches files in parallel: sort them, every match, then take the first ones.
+            matches = sorted(self._rg_matches(events, len(events), context, multiline=multiline),
+                             key=lambda m: _path_order(m["path"]))[:maximum]
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "exit_code": result.returncode,
                "applied_excludes": excludes}
@@ -2464,7 +2487,7 @@ class Capabilities:
         return lines[::-1] if step < 0 else lines
 
     def _search_rg_file(self, rg, target, query, case_sensitive, maximum, files_only, fixed_string, context, applied,
-                        first_only=False, count=False, multiline=False):
+                        first_only=False, count=False, multiline=False, ordered=False):
         if files_only:
             return {"engine": "ripgrep", "results": [{"path": str(target)}], "exit_code": 0, "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2505,7 +2528,7 @@ class Capabilities:
         return out
 
     def _search_python_file(self, target, query, case_sensitive, maximum, files_only, fixed_string, context, max_size, applied,
-                            first_only=False, count=False, multiline=False):
+                            first_only=False, count=False, multiline=False, ordered=False):
         if files_only:
             return {"engine": "python", "results": [{"path": str(target)}], "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2516,7 +2539,7 @@ class Capabilities:
         except OSError:
             return {"engine": "python", "results": [], "truncated": False, "applied_excludes": applied}
         return self._search_python(target, query, [], applied, case_sensitive, maximum, False, fixed_string, context, max_size, True,
-                                   first_only=first_only, count=count, multiline=multiline)
+                                   first_only=first_only, count=count, multiline=multiline, ordered=ordered)
 
     @staticmethod
     def _compile_fallback(query, fixed_string, case_sensitive, multiline=False):
@@ -2560,7 +2583,7 @@ class Capabilities:
 
     @staticmethod
     def _search_python(root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, max_size, include_hidden,
-                       first_only=False, count=False, multiline=False):
+                       first_only=False, count=False, multiline=False, ordered=False):
         results, counts = [], {}
         pattern = Capabilities._compile_fallback(query, fixed_string, case_sensitive, multiline) if query is not None else None
         include_res = [r for r in (_glob_regex(p, folders=False) for p in includes) if r is not None]
@@ -2571,7 +2594,7 @@ class Capabilities:
         # in all (see _spread_page), every match counted until one would
         # go past that bound (stopped: the total is then a lower bound).
         # Files: one extra marks a cut page.
-        limit = maximum + 1 if files_only else maximum * SEARCH_SPREAD_FACTOR
+        limit = maximum + 1 if files_only else maximum if ordered else maximum * SEARCH_SPREAD_FACTOR
         counted, stopped = 0, False
         # Same limit as ripgrep: an unbounded walk outlives Quick's 300 s cutoff.
         deadline = time.monotonic() + RG_TIMEOUT_SECONDS
@@ -2591,7 +2614,8 @@ class Capabilities:
                 for name in files:
                     yield base / name
 
-        for item in walk():
+        # Paging walks in path order, so it can stop once the page is full.
+        for item in sorted(walk(), key=_path_order) if ordered else walk():
             if time.monotonic() > deadline:
                 raise _search_timed_out()
             if not item.is_file():
