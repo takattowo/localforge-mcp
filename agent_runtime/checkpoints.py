@@ -704,7 +704,8 @@ class CheckpointStore:
     # pruning ---------------------------------------------------------
 
     def prune(self):
-        """Drop whole groups, never part of one, and always keep the newest group: those whose
+        """Drop whole groups, never part of one, and keep the newest group unless it alone is over
+        max_bytes or MAX_ENTRIES: those whose
         newest entry is past max_age_seconds, then the oldest while the blobs they reference
         total over max_bytes or the entries number over MAX_ENTRIES. Then delete blobs nothing
         references."""
@@ -727,7 +728,7 @@ class CheckpointStore:
                         refs[e["sha256"]] = refs.get(e["sha256"], 0) + 1
                         sizes[e["sha256"]] = e["size"] or 0
             total, count, drop = sum(sizes.values()), sum(len(members[g]) for g in kept), 0
-            while drop < len(kept) - 1 and (total > self.max_bytes or count > MAX_ENTRIES):
+            while drop < len(kept) and (total > self.max_bytes or count > MAX_ENTRIES):
                 for e in members[kept[drop]]:
                     count -= 1
                     if e["existed"]:
