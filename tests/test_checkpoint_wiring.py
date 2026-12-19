@@ -467,6 +467,54 @@ def test_a_delete_refused_for_a_folder_that_is_not_empty_stores_nothing(tmp_path
     assert files_under(tmp_path / "d") == ["a.txt", "sub/b.txt"] and server.cap.checkpoints.list() == []
 
 
+# The partial-note wording, exactly as the code gives it now, so a later change is caught.
+DISK_FULL = "the backup failed (OSError: [Errno 28] No space left on device)"
+
+
+def test_partial_note_of_a_folder_delete_with_one_file_not_backed_up(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    (tmp_path / "d" / "c.txt").write_bytes(b"c")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "d" / "a.txt")
+    done = fs(server, action="delete", path="d", recursive=True)
+    assert done["note"] == (f"1 file not backed up (a.txt: {DISK_FULL}); it can't be undone. The other 2 were "
+                            f"saved: filesystem restore group={done['checkpoint_group']} puts them back.")
+
+
+def test_partial_note_of_a_patch_with_one_file_skipped(tmp_path):
+    server = make(tmp_path, checkpoint_max_file_bytes=5)
+    (tmp_path / "a.txt").write_bytes(b"old\n")
+    (tmp_path / "b.txt").write_bytes(b"longer\n")
+    patch = ("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+             "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-longer\n+new\n")
+    done = fs(server, action="apply_patch", path=".", patch=patch)
+    assert "note" not in done["files"][1]
+    assert done["note"] == ("1 file not backed up (b.txt: the file is over checkpoint_max_file_bytes); it can't be "
+                            f"undone. The other 1 was saved: filesystem restore group={done['checkpoint_group']} "
+                            "puts it back.")
+
+
+def test_no_partial_note_when_every_backup_was_skipped(tmp_path):
+    server = make(tmp_path, checkpoint_max_file_bytes=1)
+    for name in "ab":
+        (tmp_path / f"{name}.txt").write_bytes(b"old\n")
+    patch = "".join(f"--- a/{n}.txt\n+++ b/{n}.txt\n@@ -1 +1 @@\n-old\n+new\n" for n in "ab")
+    done = fs(server, action="apply_patch", path=".", patch=patch)
+    assert "note" not in done and "checkpoint_group" not in done
+    assert [f["note"] for f in done["files"]] == ["No checkpoint: the file is over checkpoint_max_file_bytes; "
+                                                  "this edit can't be undone with filesystem undo."] * 2
+
+
+def test_partial_note_of_a_folder_move_whose_source_file_could_not_be_backed_up(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "d" / "a.txt")
+    done = fs(server, action="move", path="d", destination="m")
+    # No group (a folder move's source rule), so the skip note of the first file comes first.
+    assert done["note"] == (f"No checkpoint: {DISK_FULL}; this edit can't be undone with filesystem undo. "
+                            "1 file not backed up (a.txt); an undo of the rest leaves it behind.")
+
+
 def fs(server, **arguments):
     return server.call("filesystem", arguments)
 
