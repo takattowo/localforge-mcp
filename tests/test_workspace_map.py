@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 from agent_runtime import repomap
@@ -155,7 +156,26 @@ def test_map_limits_come_from_the_config(tmp_path, monkeypatch):
 
     monkeypatch.setattr(repomap, "build_map", spy)
     _map(make(tmp_path, repo_map_time_budget_seconds=3), repo)
-    assert seen["time_budget_seconds"] == 3
+    assert 2 < seen["time_budget_seconds"] <= 3
+
+
+def test_listing_the_files_counts_against_the_time_budget(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    server = make(tmp_path, repo_map_time_budget_seconds=3)
+    seen, real_build, real_files = {}, repomap.build_map, server.cap._repo_map_files
+
+    def slow_listing(root):
+        time.sleep(1.5)
+        return real_files(root)
+
+    def spy(root, **kwargs):
+        seen.update(kwargs)
+        return real_build(root, **kwargs)
+
+    monkeypatch.setattr(server.cap, "_repo_map_files", slow_listing)
+    monkeypatch.setattr(repomap, "build_map", spy)
+    _map(server, repo)
+    assert 1 <= seen["time_budget_seconds"] <= 1.6
 
 
 def test_workspace_schema_and_description_name_map(tmp_path):

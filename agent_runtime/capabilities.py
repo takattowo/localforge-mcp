@@ -1186,6 +1186,7 @@ class Capabilities:
         raise RuntimeFault("invalid_action", "workspace action must be get, set_cwd or map")
 
     def _repo_map(self, path, budget_tokens, focus):
+        t0 = time.monotonic()
         if not (focus is None or isinstance(focus, str) or
                 (isinstance(focus, list) and all(isinstance(item, str) for item in focus))):
             raise RuntimeFault("invalid_arguments", "focus must be a string or a list of strings")
@@ -1202,10 +1203,12 @@ class Capabilities:
             # Stale versions of changed files stay in the cache, so it is emptied once past the cap.
             if len(self._repomap_cache) > limit:
                 self._repomap_cache.clear()
+            # The budget is for the whole call: listing the files and waiting for the lock count too.
+            seconds = round(max(1, self.cfg.repo_map_time_budget_seconds - (time.monotonic() - t0)), 1)
             result = repomap.build_map(root, files=files, budget_tokens=budget, focus=focus,
                                        max_files=int(self.cfg.repo_map_max_files),
                                        max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
-                                       time_budget_seconds=int(self.cfg.repo_map_time_budget_seconds),
+                                       time_budget_seconds=seconds,
                                        cache=self._repomap_cache if limit else None)
         result["root"] = str(root)
         result["notes"].extend(listing_notes)
