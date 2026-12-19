@@ -428,6 +428,19 @@ def test_docx_deep_header_gives_a_note_and_the_body(tmp_path):
     assert r["text"] == "--- page 1 ---\nbody text" and r["notes"] == ["a header couldn't be read"]
 
 
+def test_docx_shared_header_is_parsed_once_and_missing_parts_noted_once(tmp_path, monkeypatch):
+    sect = f'<w:sectPr><w:type w:val="continuous"/>{hdr_ref("rId1")}</w:sectPr>'
+    body = "".join(wp(f"s{i}", extra=sect) for i in range(200))
+    body += '<w:sectPr><w:type w:val="continuous"/>' + "".join(hdr_ref(f"m{i}", "footer") for i in range(40))
+    parts = {"rId1": ("header", wp("Shared")), **{f"m{i}": ("footer", None) for i in range(40)}}
+    read, real = [], documents._xml
+    monkeypatch.setattr(documents, "_xml", lambda zf, name: read.append(name) or real(zf, name))
+    r = extract(hdr_docx(tmp_path, body + "</w:sectPr>", parts))
+    assert read.count("word/rId1.xml") == 1
+    assert r["notes"] == ["a footer couldn't be read"]
+    assert body_of(r).startswith("[header] Shared\ns0\ns1\n")
+
+
 def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
          + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'

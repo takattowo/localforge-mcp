@@ -433,13 +433,15 @@ def _header_lines(zf, sects, bad):
     except Exception:  # side parts: damage (RecursionError too) costs a note, not the body
         bad.append("headers couldn't be read")
         return lines
+    parts = {}  # (kind, part) once each, in order: sections often share one header
     for ref in (r for s in sects for r in s):
         kind = {"headerReference": "header", "footerReference": "footer"}.get(_local(ref))
         rel = rels.get(_attr(ref, "id")) if kind else None
-        if rel is None:
-            continue
+        if rel is not None:
+            parts[(kind, rel[1])] = None
+    for kind, part in parts:
         try:
-            text = _part_text(zf, rel[1])
+            text = _part_text(zf, part)
         except OSError:
             raise
         except Exception:
@@ -471,6 +473,7 @@ def _docx(path, stack):
             raise
         except Exception:
             bad.append(f"{heading} couldn't be read")
+    bad = list(dict.fromkeys(bad))
 
     def get(n):
         notes = ([] if pages[n - 1].strip() else [f"page {n} has no text"]) + (bad if n == len(pages) else [])
