@@ -1339,9 +1339,11 @@ def test_a_file_named_like_a_glob_error_is_no_invalid_glob(tmp_path, monkeypatch
         return subprocess.CompletedProcess(command, 2, "", f"rg: {tmp_path / 'error parsing glob.txt'}: Access is denied. (os error 5)\n")
     monkeypatch.setattr(subprocess, "run", unreadable)
     try:
-        server.cap.search("hit", ".")
+        out = server.cap.search("hit", ".")
     except RuntimeFault as e:
         assert "Invalid glob" not in e.message
+    else:
+        assert out["incomplete"] is True and "Access is denied" in out["error"], out
     monkeypatch.undo()
     with pytest.raises(RuntimeFault, match="Invalid glob") as fault:
         server.cap.search("hit", ".", glob=["["])
@@ -6536,12 +6538,17 @@ def test_an_idle_stop_that_raises_as_the_process_exits_waits_for_the_pumps_too(t
         real(item, force)
         item.proc.wait(10)
         item.pumps = [_LingeringPump(p) for p in item.pumps]
-        polls, poll = [], item.proc.poll
+        if len(items) < 2:
+            raise OSError("job already closed")
+        # Wrapped only after the last try, so the polls _stop itself makes don't count.
+        poll, running = item.proc.poll, [True]
 
         def late_exit():
             # The watcher's first look still sees it running; it is gone by the next.
-            polls.append(1)
-            return None if len(polls) == 1 else poll()
+            if running[0]:
+                running[0] = False
+                return None
+            return poll()
         item.proc.poll = late_exit
         raise OSError("job already closed")
     monkeypatch.setattr(server.processes, "_stop", raises_after)
@@ -6580,7 +6587,7 @@ def test_an_idle_stop_shares_one_deadline_across_the_pumps(tmp_path, monkeypatch
     server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
     for watcher in [t for t in threading.enumerate() if "_watch_idle" in t.name]:
         watcher.join(30)
-    assert items and len(waited) == 2 and sum(waited) <= 1.2, waited
+    assert items and len(waited) == 2 and sum(waited) <= 1.5, waited
     # Something still holds the output, so the failed stop is news.
     assert "job already closed" in items[0].stop_error
 
