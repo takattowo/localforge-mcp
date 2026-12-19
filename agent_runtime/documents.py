@@ -469,18 +469,22 @@ def _pdf(path, stack):
 _FORMATS = {"docx": _docx, "pptx": _pptx, "pdf": _pdf}
 
 
-def extract(path, *, pages=None, max_chars=100_000, offset=0):
+def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     """Text of a PDF, .docx or .pptx file. See the module docstring for the result.
 
     pages selects pages (slides) by number, at most MAX_PAGES. Without it the
     result runs from page 1 until max_chars or MAX_PAGES. offset skips that many
-    characters of the first returned page (to continue a cut page).
+    characters of the first returned page (to continue a cut page). kind is what
+    detect returned, so the file isn't sniffed twice; None runs detect.
     """
-    kind = detect(path)
+    if kind is None:
+        kind = detect(path)
     if kind == "ole":
         raise DocumentError("unsupported", _OLE_MESSAGE)
     if kind is None:
         raise DocumentError("unsupported", "Not a PDF, .docx or .pptx file")
+    if kind not in _FORMATS:
+        raise _bad(f"kind must be pdf, docx, pptx or None, not {kind!r}")
     if not isinstance(max_chars, int) or max_chars < MIN_CHARS:
         raise _bad(f"max_chars must be an integer of at least {MIN_CHARS}")
     if not isinstance(offset, int) or offset < 0:

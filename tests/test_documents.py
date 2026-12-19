@@ -134,6 +134,15 @@ def test_ole_office_file_is_unsupported_with_advice(tmp_path):
     assert detect(str(m)) is None
 
 
+def test_extract_with_kind_skips_detect(tmp_path, monkeypatch):
+    path = make_docx(tmp_path, wp("hi"))
+    monkeypatch.setattr(documents, "detect", lambda p: pytest.fail("detect ran"))
+    assert body_of(extract(path, "docx")) == "hi"
+    with pytest.raises(DocumentError) as e:
+        extract(path, "xlsx")
+    assert e.value.code == "invalid_arguments"
+
+
 def test_extract_unsupported_file(tmp_path):
     t = tmp_path / "c.txt"
     t.write_text("just text")
