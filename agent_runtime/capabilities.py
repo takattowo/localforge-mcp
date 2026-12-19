@@ -2239,8 +2239,9 @@ class Capabilities:
         count = bool(count)
         start = int(offset or 0)
         # Engine options beyond the shared positional ones.
-        opts = {"count": count, "multiline": bool(multiline), "ordered": offset is not None and not newest,
-                "per_file": None if max_per_file is None else int(max_per_file)}
+        opts = {"count": count, "multiline": bool(multiline), "per_file": None if max_per_file is None else int(max_per_file)}
+        # Path order for offset paging; a single file's matches are in it already.
+        ordered = offset is not None and not newest
         context = 0 if count else max(0, min(int(context_lines or 0), 5))
         # files_only with a query lists the files whose content matches, like rg -l: one match per
         # file, so max_results counts files. An empty query counts as none.
@@ -2271,11 +2272,11 @@ class Capabilities:
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         elif rg:
             out = self._search_rg(rg, root, query, glob or [], applied, case_sensitive, want, names_only, fixed_string,
-                                  context, bool(include_hidden), first_only=by_content, **opts)
+                                  context, bool(include_hidden), first_only=by_content, ordered=ordered, **opts)
         else:
             out = self._search_python(root, query, glob or [], applied, case_sensitive, want, names_only, fixed_string,
                                       context, int(max_file_size_bytes), bool(include_hidden), first_only=by_content,
-                                      **opts)
+                                      ordered=ordered, **opts)
         if count:
             counts = sorted(({"path": p, "count": n} for p, n in out.pop("counts", {}).items()),
                             key=lambda c: (-c["count"], c["path"]))
@@ -2634,7 +2635,7 @@ class Capabilities:
         return lines[::-1] if step < 0 else lines
 
     def _search_rg_file(self, rg, target, query, case_sensitive, maximum, files_only, fixed_string, context, applied,
-                        first_only=False, count=False, multiline=False, ordered=False, per_file=None):
+                        first_only=False, count=False, multiline=False, per_file=None):
         if files_only:
             return {"engine": "ripgrep", "results": [{"path": str(target)}], "exit_code": 0, "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2684,7 +2685,7 @@ class Capabilities:
         return out
 
     def _search_python_file(self, target, query, case_sensitive, maximum, files_only, fixed_string, context, max_size, applied,
-                            first_only=False, count=False, multiline=False, ordered=False, per_file=None):
+                            first_only=False, count=False, multiline=False, per_file=None):
         if files_only:
             return {"engine": "python", "results": [{"path": str(target)}], "truncated": False, "applied_excludes": applied}
         if query is None:
@@ -2695,7 +2696,7 @@ class Capabilities:
         except OSError:
             return {"engine": "python", "results": [], "truncated": False, "applied_excludes": applied}
         return self._search_python(target, query, [], applied, case_sensitive, maximum, False, fixed_string, context, max_size, True,
-                                   first_only=first_only, count=count, multiline=multiline, ordered=ordered, per_file=per_file)
+                                   first_only=first_only, count=count, multiline=multiline, per_file=per_file)
 
     @staticmethod
     def _compile_fallback(query, fixed_string, case_sensitive, multiline=False):
