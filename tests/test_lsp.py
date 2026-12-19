@@ -1303,3 +1303,115 @@ def test_a_late_pull_registration_still_pulls(manager, tmp_path):
     assert not m.client_for(a).pull_diagnostics  # ready before the registration came
     r = m.diagnostics(a)
     assert (r["status"], r["total"]) == ("ok", 1) and pulls(tmp_path)
+
+
+# --- check_edit ---
+
+def changes(tmp_path):
+    return [e["params"]["contentChanges"][0]["text"] for e in logged(tmp_path, "textDocument/didChange")]
+
+
+def test_check_edit_uses_a_cached_baseline(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    assert m.diagnostics(a)["status"] == "ok"
+    touch(a, "E1\nE2\n")  # the edit tool wrote it
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["language"], r["new_count"], r["fixed_count"], r["error_count"]) == ("ok", "python", 1, 0, 2)
+    assert r["new_errors"] == [{"line": 2, "column": 1, "end_line": 2, "message": "problem E2", "code": "E2",
+                                "source": "fake"}]
+    assert isinstance(r["ms"], int) and changes(tmp_path) == ["E1\nE2\n"]  # never back to the old text
+    assert m.document(a)["text"] == "E1\nE2\n"
+    touch(a, "E2\n")
+    r = m.check_edit(a, "E1\nE2\n", "E2\n")  # cached by the last check
+    assert (r["new_count"], r["fixed_count"], r["error_count"]) == (0, 1, 1)
+    assert changes(tmp_path) == ["E1\nE2\n", "E2\n"]
+
+
+def test_check_edit_without_a_cached_baseline(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\nE2\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["new_count"]) == ("ok", 1)
+    assert logged(tmp_path, "textDocument/didOpen")[0]["params"]["textDocument"]["text"] == "E1\n"
+    assert changes(tmp_path) == ["E1\nE2\n"]
+
+
+def test_check_edit_new_errors_are_a_multiset_and_line_shifts_do_not_count(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    r = m.check_edit(a, "E1\n", "x\n\nE1\nW5\n")  # moved down, plus a warning
+    assert (r["new_count"], r["fixed_count"], r["error_count"]) == (0, 0, 1)
+    r = m.check_edit(a, "x\n\nE1\nW5\n", "E1\nE1\n")
+    assert (r["new_count"], r["fixed_count"], r["new_errors"][0]["line"]) == (1, 0, 2)
+
+
+def test_check_edit_caps_new_errors_at_20(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\nE2\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    r = m.check_edit(a, "E1\nE2\n", "".join(f"E{n}\n" for n in range(10, 35)))
+    assert (r["new_count"], len(r["new_errors"]), r["fixed_count"], r["error_count"]) == (25, 20, 2, 25)
+    assert [e["code"] for e in r["new_errors"]][:2] == ["E10", "E11"]
+
+
+def test_check_edit_never_waits_for_a_start(manager, tmp_path):
+    m = manager({"python": lint_spec(tmp_path, extra={"start_delay": 0.3})})
+    a = touch(tmp_path / "a.py", "E1\n")
+    started = time.monotonic()
+    r = m.check_edit(a, "", "E1\n")
+    assert r["status"] == "starting" and time.monotonic() - started < 0.2
+    ok(m, a)  # the check began the start
+    assert len(logged(tmp_path, "initialize")) == 1
+
+
+def test_check_edit_unavailable(manager, tmp_path):
+    m = manager({"python": missing_spec()})
+    r = m.check_edit(touch(tmp_path / "notes.xyz", ""), "", "x")
+    assert r["status"] == "unavailable" and "no language server" in r["reason"]
+    r = m.check_edit(touch(tmp_path / "a.py"), "", "x")
+    assert r["status"] == "unavailable" and "no-such-langserver-xyz" in r["reason"]
+
+
+def test_check_edit_timeout_and_pending_while_busy(manager, tmp_path):
+    a, b = touch(tmp_path / "one" / "a.py", "E1\n"), touch(tmp_path / "two" / "b.py", "E1\n")
+    busy = {"textDocument/didOpen": [progress("t", {"kind": "begin", "title": "Checking"})]}
+    quiet = lint_spec(tmp_path / "one", pull=False, wait=0.4, push_delay=30)
+    loading = lint_spec(tmp_path / "two", pull=False, wait=0.4, push_delay=30, extra={"send_on": busy})
+    loading.ready_timeout = 0  # ready though a token stays open
+    for path, spec, want in ((a, quiet, "timeout"), (b, loading, "pending")):
+        m = manager({"python": spec}, [path.parent])
+        ok(m, path)
+        m.sync(path)
+        started = time.monotonic()
+        r = m.check_edit(path, "E1\n", "E1\nE2\n")
+        assert r["status"] == want and "new_errors" not in r and r["message"]
+        assert time.monotonic() - started < 2 * 0.4 + 0.5
+
+
+def test_check_edit_server_error(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"errors": {
+        "textDocument/diagnostic": {"code": -32603, "message": "boom"}}})})
+    ok(m, a)
+    r = m.check_edit(a, "E1\n", "E2\n")
+    assert r["status"] == "error" and "boom" in r["message"]
+
+
+def test_check_edit_two_files_at_once(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "W1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    out = {}
+
+    def check(path, new):
+        out[path.name] = m.check_edit(path, path.read_text(), new)
+    threads = [threading.Thread(target=check, args=args) for args in ((a, "E1\nE2\nE3\n"), (b, "E4\n"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert [(out[n]["status"], out[n]["new_count"]) for n in ("a.py", "b.py")] == [("ok", 2), ("ok", 1)]

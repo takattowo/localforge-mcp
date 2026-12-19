@@ -14,7 +14,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -729,6 +729,7 @@ class LspInputError(ValueError):
 
 
 MAX_LOCATIONS = 100
+MAX_NEW_ERRORS = 20
 
 
 def _split_lines(text):
@@ -849,6 +850,10 @@ def _diag_entries(items, text):
 
 def _key(path):
     return uri_key(path_to_uri(path))
+
+
+def _digest(text):
+    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _inside(path, root):
@@ -1150,7 +1155,7 @@ class LspManager:
         """Open or update path on s's server with text (didSave too when save); returns the version."""
         uri = path_to_uri(path)
         key = uri_key(uri)
-        digest = hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+        digest = _digest(text)
         with self._lock:
             client, doc = s.client, s.docs.get(key)
             if client is None:
@@ -1319,6 +1324,46 @@ class LspManager:
                               message=f"no fresh diagnostics within {budget:g} s: these are the last known")
             return result
         return self._run(path, wait, self._read(path), work)
+
+    def check_edit(self, path, old_text, new_text):
+        """The errors new_text brings over old_text in path, which already holds new_text on disk.
+        Never waits for a start: starting or unavailable at once. Else ok, pending (no fresh set while the
+        server shows progress), timeout or error, within 2 x edit_wait. path stays open with new_text."""
+        started, key = time.monotonic(), _key(path)
+
+        def work(s, _):
+            wait = s.spec.edit_wait
+            with self._doc_lock(key):
+                with self._lock:
+                    doc = s.docs.get(key) or {}
+                    before = doc.get("diag")
+                    fresh = bool(doc.get("hash") == _digest(old_text) and before and before["fresh"]
+                                 and before["version"] == doc["version"])
+                if not fresh:
+                    self._push(s, path, old_text, False)
+                    before, fresh = self._fresh_diag(s, path, self.clock() + wait)
+                self._push(s, path, new_text, True)  # equals the disk now, so a save
+                if fresh:
+                    after, fresh = self._fresh_diag(s, path, self.clock() + wait)
+            ms = round((time.monotonic() - started) * 1000)
+            if not fresh:
+                busy = s.client is not None and s.client.progress_active()
+                return {"status": "pending" if busy else "timeout", "ms": ms,
+                        "message": ("the server is still working" if busy else "no fresh diagnostics")
+                        + f" after {wait:g} s; new errors unknown"}
+            # shortcut: only path's own errors count, not the ones the edit causes in other files.
+            base = Counter((e["code"], e["message"]) for e in _diag_entries(before["items"], old_text)
+                           if e["severity"] == "error")
+            errors = [e for e in _diag_entries(after["items"], new_text) if e["severity"] == "error"]
+            new = []
+            for e in errors:  # by code and message: a line shift never makes an error new
+                if base[e["code"], e["message"]]:
+                    base[e["code"], e["message"]] -= 1
+                else:
+                    new.append({k: e[k] for k in ("line", "column", "end_line", "message", "code", "source")})
+            return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(base.values()),
+                    "error_count": len(errors), "ms": ms}
+        return self._run(path, 0, None, work)
 
     def definition(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
         return self._at("textDocument/definition", path, line, symbol, column, occurrence, wait)
