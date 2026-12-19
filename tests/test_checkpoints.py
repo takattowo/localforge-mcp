@@ -1054,3 +1054,44 @@ def test_another_process_holding_the_root_keeps_this_one_out_until_it_exits(tmp_
         child.stdout.close()
         if store is not None:
             store.close()
+
+
+def test_get_returns_one_entry_as_list_shows_it(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"a")
+    entry = store.save(f, group=store.begin(), action="write")
+    assert store.get(entry["id"]) == entry == store.list(path=f)[0]
+    with pytest.raises(CheckpointError) as caught:
+        store.get("nope")
+    assert caught.value.code == "not_found"
+
+
+def test_undo_paths_names_both_ends_of_every_move_of_a_file(store, work):
+    a, b, c, d = (work / n for n in ("a.txt", "b.txt", "c.txt", "d.txt"))
+    a.write_bytes(b"a")
+    c.write_bytes(b"c")
+    edit(store, c, b"c2")
+    move(store, a, b)
+    move(store, b, d)
+    assert store.undo_paths(b) == [str(b), str(a), str(d)]
+    assert store.undo_paths(c) == [str(c)]
+    assert store.undo_paths(work / "never.txt") == [str(work / "never.txt")]
+    # Every file the undo writes is among them.
+    touched = {r["path"] for r in store.undo(d)["restored"]}
+    assert touched <= set(store.undo_paths(d))
+
+
+def test_a_restore_retries_a_delete_windows_briefly_refuses(store, work, monkeypatch):
+    f = work / "new.txt"
+    entry = edit(store, f, b"made")
+    real, calls = os.unlink, []
+
+    def flaky(path, *args, **kwargs):
+        if str(path) == str(f) and not calls:  # a virus scanner still reading the file just written
+            calls.append(path)
+            raise PermissionError(13, "Access is denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", flaky)
+    assert store.restore(entry_id=entry["id"])["restored"][0]["result"] == "deleted"
+    assert not f.exists() and calls

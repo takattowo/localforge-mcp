@@ -435,6 +435,25 @@ class CheckpointStore:
         with self._lock:
             return [e["path"] for e in self._firsts(group).values()]
 
+    def get(self, entry_id):
+        """One entry, as list shows it."""
+        self._require()
+        with self._lock:
+            return self._entry_view(self._get(entry_id))
+
+    def undo_paths(self, path):
+        """The files an undo of path may write: path first, then every file of each move that
+        touched it (undo puts a move back whole). Lock them all before calling undo."""
+        self._require()
+        key = _path_key(path)
+        out = {key: os.path.abspath(str(path))}
+        with self._lock:
+            moves = {e["group"] for e in self._entries.values() if e["key"] == key and e["action"] in MOVES}
+            for e in self._entries.values():
+                if e["group"] in moves:
+                    out.setdefault(e["key"], e["path"])
+        return list(out.values())
+
     def stats(self):
         with self._lock:
             shas = {e["sha256"]: e["size"] for e in self._entries.values() if e["existed"]}
@@ -629,7 +648,7 @@ class CheckpointStore:
                 self._write_back(Path(path), self._blob(entry["sha256"]), entry["sha256"], entry.get("mode"))
                 result = "written"
             else:
-                _writable(lambda: os.unlink(path), path)
+                _writable(lambda: os.unlink(path), path, again=lambda: _retry(lambda: os.unlink(path)))
                 result = "deleted"
             if "id" in backup:
                 self.settle(backup["id"])
