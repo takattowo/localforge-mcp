@@ -7,9 +7,9 @@ path). detect() sorts files by content; extract() returns one result dict:
     pages_total   pages (slides for pptx); a docx is split at page breaks
     pages         the page numbers whose text is in `text` (a cut page counts)
     text          the pages, each after a "--- page N ---" / "--- slide N ---" line
-    truncated     True when max_chars left something out
+    truncated     True when more remains, that is when next_page is set
     notes         one-line strings (e.g. a page with no text layer)
-    next_page     where to continue (only when pages remain)
+    next_page     where to continue: pass pages=f"{next_page}-"
     next_offset   only when a page itself was cut: pass it as offset= together
                   with pages=str(next_page) to continue inside that page
 
@@ -82,27 +82,43 @@ def detect(path):
 
 # ---- page selector ----
 
+_TOO_MANY = f"Pages {{!r}} is more than {MAX_PAGES} pages; ask for at most {MAX_PAGES} per call"
+
+
 def _parse_pages(spec):
-    """"3", "1-5" or "2,4,7-9" as a sorted list of 1-based numbers, at most MAX_PAGES."""
+    """"3", "1-5", "2,4,7-9" or an open "5-" as [(first, last or None)], 1-based. The
+    closed parts may cover MAX_PAGES pages at most; an open one is capped by _select."""
     spec = str(spec)
     if len(spec) > 200:
         raise _bad(f"Bad pages: {len(spec)} characters is too long; ask for at most {MAX_PAGES} pages per call")
-    out = set()
+    ranges, closed = [], set()
     for part in spec.split(","):
-        m = re.fullmatch(r"\s*(\d{1,7})\s*(?:-\s*(\d{1,7})\s*)?", part)
+        m = re.fullmatch(r"\s*(\d{1,7})\s*(?:(-)\s*(\d{1,7})?\s*)?", part)
         if not m:
             raise _bad(f"Bad pages {spec!r}: use a number (at most 7 digits), a range or a list, "
                        "such as 3, 1-5 or 2,4,7-9")
         first = int(m[1])
-        last = int(m[2]) if m[2] else first
-        if first < 1 or last < first:
+        last = int(m[3]) if m[3] else None if m[2] else first
+        if first < 1 or (last is not None and last < first):
             raise _bad(f"Bad pages {spec!r}: numbers start at 1 and a range must go up")
-        if last - first + 1 > MAX_PAGES:
-            raise _bad(f"Pages {spec!r} is more than {MAX_PAGES} pages; ask for at most {MAX_PAGES} per call")
-        out.update(range(first, last + 1))
-        if len(out) > MAX_PAGES:
-            raise _bad(f"Pages {spec!r} is more than {MAX_PAGES} pages; ask for at most {MAX_PAGES} per call")
-    return sorted(out)
+        if last is not None:
+            if last - first + 1 > MAX_PAGES:
+                raise _bad(_TOO_MANY.format(spec))
+            closed.update(range(first, last + 1))
+            if len(closed) > MAX_PAGES:
+                raise _bad(_TOO_MANY.format(spec))
+        ranges.append((first, last))
+    return ranges
+
+
+def _select(ranges, total):
+    """(page numbers, next page left out or None) for a file of total pages. Ranges past
+    the end are clamped; with an open range the result stops after MAX_PAGES pages."""
+    nums = sorted({n for a, b in ranges  # an open range needs one page past the cap at most
+                   for n in range(a, min(total, a + MAX_PAGES if b is None else b) + 1)})
+    if any(b is None for _, b in ranges) and len(nums) > MAX_PAGES:
+        return nums[:MAX_PAGES], nums[MAX_PAGES]
+    return nums, None
 
 
 # ---- zip and XML helpers ----
@@ -597,7 +613,8 @@ _FORMATS = {"docx": _docx, "pptx": _pptx, "pdf": _pdf}
 def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     """Text of a PDF, .docx or .pptx file. See the module docstring for the result.
 
-    pages selects pages (slides) by number, at most MAX_PAGES. Without it the
+    pages selects pages (slides) by number, at most MAX_PAGES: "3", "1-5", "2,4,7-9",
+    or "5-" for page 5 on; ranges past the end are clamped. Without it, "1-": the
     result runs from page 1 until max_chars or MAX_PAGES. offset skips that many
     characters of the first returned page (to continue a cut page). kind is what
     detect returned, so the file isn't sniffed twice; None runs detect.
@@ -614,31 +631,32 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
         raise _bad(f"max_chars must be an integer of at least {MIN_CHARS}")
     if not isinstance(offset, int) or offset < 0:
         raise _bad("offset must be an integer of 0 or more")
-    wanted = _parse_pages(pages) if pages is not None else None
+    ranges = _parse_pages("1-" if pages is None else pages)
     with ExitStack() as stack:
         try:
             total, get = _FORMATS[kind](path, stack)
             unit = "slides" if kind == "pptx" else "pages"
-            if total == 0 and wanted is None:
+            if total == 0 and pages is None:
                 return {"format": kind, "pages_total": 0, "pages": [], "text": "", "truncated": False,
                         "notes": [f"the file has no {unit}"]}
-            if wanted is not None and wanted[-1] > total:
-                raise _bad(f"Page {wanted[-1]} is past the end: the file has {total} {unit}")
-            nums = wanted if wanted is not None else list(range(1, min(total, MAX_PAGES) + 1))
+            nums, more = _select(ranges, total)
+            if not nums:
+                raise _bad(f"Pages {pages!r} are past the end: the file has {total} {unit}")
             result = _assemble(nums, get, max_chars, offset)
         except DocumentError:
             raise
         except Exception as e:  # RecursionError, ValueError, zlib.error, ET.ParseError...: a damaged file
             raise DocumentError("corrupt", f"can't read this {kind}: {type(e).__name__}: {e}") from None
-    if wanted is None and nums[-1] < total and "next_page" not in result:
-        result["next_page"] = nums[-1] + 1
+    if more and "next_page" not in result:
+        result["next_page"] = more
+    result["truncated"] = "next_page" in result
     return {"format": kind, "pages_total": total, **result}
 
 
 def _assemble(nums, get, max_chars, offset):
     """Join pages, whole while they fit; the first one is cut if it alone is too long."""
     parts, returned, notes, used = [], [], [], 0
-    result = {"truncated": False}
+    result = {}
     for i, n in enumerate(nums):
         marker, body, note = get(n)
         if i == 0 and offset:
@@ -654,7 +672,6 @@ def _assemble(nums, get, max_chars, offset):
             if note:
                 notes.append(note)
             continue
-        result["truncated"] = True
         result["next_page"] = n
         if not parts:
             room = max_chars - len(marker) - 1

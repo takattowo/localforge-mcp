@@ -240,12 +240,14 @@ def three_pages(tmp_path):
     return make_docx(tmp_path, wp("one") + wp("two", before=True) + wp("three", before=True))
 
 
-@pytest.mark.parametrize("spec,expected", [("1", [1]), ("2-3", [2, 3]), ("1,3", [1, 3]), ("3,1-2", [1, 2, 3]), (" 2 , 3 ", [2, 3]), (2, [2])])
+@pytest.mark.parametrize("spec,expected", [("1", [1]), ("2-3", [2, 3]), ("1,3", [1, 3]), ("3,1-2", [1, 2, 3]),
+                                           (" 2 , 3 ", [2, 3]), (2, [2]), ("1-", [1, 2, 3]), ("3-", [3]),
+                                           (" 2 - ", [2, 3]), ("2-9", [2, 3]), ("1,4", [1])])
 def test_valid_selectors(three_pages, spec, expected):
     assert extract(three_pages, pages=spec)["pages"] == expected
 
 
-@pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "1-", "1.5", "4", "2-9",
+@pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "-", "1--2", "1.5", "4", "4-", "5-9",
                                   "9" * 5000, "12345678", "1," * 150])
 def test_invalid_selectors(three_pages, spec):
     with pytest.raises(DocumentError) as e:
@@ -650,13 +652,26 @@ def test_pdf_page_range_and_next_page(tmp_path, pypdf_mod):
     path = pdf_of(tmp_path, 25)
     r = extract(path)
     assert r["format"] == "pdf" and r["pages_total"] == 25
-    assert r["pages"] == list(range(1, 21)) and r["next_page"] == 21 and r["truncated"] is False
+    assert r["pages"] == list(range(1, 21)) and r["next_page"] == 21 and r["truncated"] is True
     assert r["text"].startswith("--- page 1 ---\nText of page 1\n\n--- page 2 ---")
     r = extract(path, pages="3")
     assert r["text"] == "--- page 3 ---\nText of page 3" and "next_page" not in r
     assert extract(path, pages="2,4-5")["pages"] == [2, 4, 5]
     r = extract(path, pages="21-25")
-    assert r["pages"] == [21, 22, 23, 24, 25] and "next_page" not in r
+    assert r["pages"] == [21, 22, 23, 24, 25] and "next_page" not in r and r["truncated"] is False
+
+
+def test_pdf_open_ended_and_clamped_selectors(tmp_path, pypdf_mod):
+    path = pdf_of(tmp_path, 25)
+    r = extract(path, pages="3-")
+    assert r["pages"] == list(range(3, 23)) and r["next_page"] == 23 and r["truncated"] is True
+    r = extract(path, pages=f"{r['next_page']}-")
+    assert r["pages"] == [23, 24, 25] and "next_page" not in r and r["truncated"] is False
+    assert extract(path, pages="1,5-")["pages"] == [1] + list(range(5, 24))
+    with pytest.raises(DocumentError) as e:
+        extract(path, pages="26-")
+    assert e.value.code == "invalid_arguments" and "25 pages" in e.value.message
+    assert extract(pdf_of(tmp_path, 5), pages="1-20")["pages"] == [1, 2, 3, 4, 5]
 
 
 def test_pdf_reads_only_the_requested_pages(tmp_path, pypdf_mod, monkeypatch):
