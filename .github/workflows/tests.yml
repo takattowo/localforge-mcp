@@ -25,9 +25,13 @@ jobs:
         env:
           COLUMNS: "200"
         run: |
-          python -m pytest -q -rfE | Tee-Object -FilePath pytest.log
-          if ($LASTEXITCODE -ne 0) {
-            Select-String -Path pytest.log -Pattern '^(FAILED|ERROR) ' | ForEach-Object { '::error title=pytest::' + ($_.Line -replace '%', '%25') }
-            exit 1
+          $log = Join-Path $env:RUNNER_TEMP pytest.log
+          python -m pytest -q -rfE | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $found = @(Select-String -Path $log -Pattern '^(FAILED|ERROR) \S+\.py')
+            $found | ForEach-Object { '::error title=pytest::' + ($_.Line -replace '%', '%25') }
+            if ($found.Count -eq 0) { "::error title=pytest::pytest exited with code $code" }
+            exit $code
           }
       - run: python -m compileall -q agent_runtime
