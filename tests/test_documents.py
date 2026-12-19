@@ -274,6 +274,14 @@ def test_pages_past_the_end_in_a_list_get_a_note(three_pages):
     assert extract(three_pages, pages="2-9")["notes"] == []  # a range whose end runs past is clamped quietly
 
 
+def test_time_budget_stops_between_pages(three_pages, monkeypatch):
+    ticks = iter(range(0, 100, 6))
+    monkeypatch.setattr(documents, "_clock", lambda: next(ticks))
+    r = extract(three_pages)
+    assert r["pages"] == [1, 2] and r["next_page"] == 3 and r["truncated"] is True
+    assert r["notes"] == ["stopped after 10 s; continue with pages '3-'"]
+
+
 @pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "-", "1--2", "1.5", "4", "4-", "5-9",
                                   "9" * 5000, "12345678", "1," * 150])
 def test_invalid_selectors(three_pages, spec):

@@ -20,6 +20,7 @@ import os
 import posixpath
 import re
 import threading
+import time
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
@@ -30,6 +31,8 @@ from .errors import RuntimeFault
 MAX_PAGES = 20                       # most pages (slides) one call returns
 MAX_MEMBER_BYTES = 50 * 1024 * 1024  # largest uncompressed zip member we read
 MIN_CHARS = 100                      # smallest max_chars; room for a marker plus text
+TIME_BUDGET_SECONDS = 10             # a call stops between pages once it has run this long
+_clock = time.monotonic              # tests swap in a fake clock
 
 
 class DocumentError(RuntimeFault):
@@ -677,6 +680,7 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     characters of the first returned page (to continue a cut page). kind is what
     detect returned, so the file isn't sniffed twice; None runs detect.
     """
+    start = _clock()
     if kind is None:
         kind = detect(path)
     if kind == "ole":
@@ -700,7 +704,7 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
             nums, more = _select(ranges, total)
             if not nums:
                 raise _bad(f"Pages {pages!r} are past the end: the file has {total} {unit}")
-            result = _assemble(nums, get, max_chars, offset)
+            result = _assemble(nums, get, max_chars, offset, start)
             past = [str(a) if a == b else f"{a}-{b or ''}" for a, b in ranges if a > total]
             if past:  # a range only ending past the end is clamped quietly: "1-20" means "up to 20"
                 result["notes"].append(f"left out {unit} past the end: {', '.join(past)} (the file has {total} {unit})")
@@ -714,11 +718,16 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     return {"format": kind, "pages_total": total, **result}
 
 
-def _assemble(nums, get, max_chars, offset):
-    """Join pages, whole while they fit; the first one is cut if it alone is too long."""
+def _assemble(nums, get, max_chars, offset, start):
+    """Join pages, whole while they fit; the first one is cut if it alone is too long.
+    Stops before a page once TIME_BUDGET_SECONDS have passed since start."""
     parts, returned, notes, used = [], [], [], 0
     result = {}
     for i, n in enumerate(nums):
+        if parts and _clock() - start >= TIME_BUDGET_SECONDS:
+            result["next_page"] = n
+            notes.append(f"stopped after {TIME_BUDGET_SECONDS} s; continue with pages '{n}-'")
+            break
         marker, body, note = get(n)
         if i == 0 and offset:
             if offset > len(body):
