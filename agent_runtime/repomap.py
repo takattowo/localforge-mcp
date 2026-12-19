@@ -1,0 +1,563 @@
+"""Repo map: a ranked, token-budgeted outline of a repo's files and their definitions.
+
+Like Aider's repo map. Files are ranked by how much other code refers to them
+(PageRank over a file graph), then the best definitions are printed until the
+token budget is used. Python is read with `ast`; other languages use cheap
+line patterns. No language servers, stdlib only.
+"""
+from __future__ import annotations
+
+import ast
+import heapq
+import math
+import os
+import re
+import subprocess
+import time
+from collections import Counter, defaultdict
+from functools import lru_cache
+
+SOURCE_EXTS = frozenset((
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", ".rs", ".java", ".kt",
+    ".ps1", ".psm1", ".gd", ".c", ".h", ".cpp", ".hpp", ".rb", ".php", ".swift"))
+SKIP_DIRS = frozenset((
+    ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", "bin",
+    "obj", ".next", ".idea", ".vs", "packages", ".godot"))
+MAX_DEFINERS = 5      # a name defined in more files than this is too generic to link on
+MAX_SIG = 120         # longest signature line shown
+NESTING_LIMIT = 8     # a member may sit at most this far (in columns) inside its container
+FOCUS_WEIGHT = 10     # a focused file weighs this many times the whole repo in the teleport vector
+
+
+# --- Python (ast) --------------------------------------------------------
+
+def _py_stmts(body):
+    """Statements of a body, looking inside if/try so guarded definitions count."""
+    for node in body:
+        if isinstance(node, ast.If):
+            yield from _py_stmts(node.body)
+            yield from _py_stmts(node.orelse)
+        elif isinstance(node, ast.Try):
+            for part in (node.body, node.orelse, node.finalbody, *(h.body for h in node.handlers)):
+                yield from _py_stmts(part)
+        else:
+            yield node
+
+
+def _py_signature(node, word):
+    a = node.args
+    positional = a.posonlyargs + a.args
+    defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
+    parts = []
+    for i, (arg, default) in enumerate(zip(positional, defaults)):
+        parts.append(arg.arg + ("=…" if default is not None else ""))
+        if a.posonlyargs and i == len(a.posonlyargs) - 1:
+            parts.append("/")
+    if a.vararg:
+        parts.append("*" + a.vararg.arg)
+    elif a.kwonlyargs:
+        parts.append("*")
+    for arg, default in zip(a.kwonlyargs, a.kw_defaults):
+        parts.append(arg.arg + ("=…" if default is not None else ""))
+    if a.kwarg:
+        parts.append("**" + a.kwarg.arg)
+    ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+    return f"{word} {node.name}({', '.join(parts)}){ret}:"
+
+
+def _py_class_signature(node):
+    bases = [ast.unparse(b) for b in node.bases] + [f"{k.arg}={ast.unparse(k.value)}" if k.arg else "**" + ast.unparse(k.value)
+                                                    for k in node.keywords]
+    return f"class {node.name}({', '.join(bases)}):" if bases else f"class {node.name}:"
+
+
+def _parse_py(text):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        return (), Counter(), f"syntax error (line {e.lineno})"
+    except (ValueError, RecursionError, MemoryError) as e:
+        return (), Counter(), f"could not parse ({type(e).__name__})"
+    defs = []
+
+    def add(node, depth, parent):
+        if isinstance(node, ast.ClassDef):
+            idx = len(defs)
+            defs.append((node.name, _py_class_signature(node), depth, parent))
+            for sub in _py_stmts(node.body):
+                add(sub, depth + 1, idx)
+        elif isinstance(node, ast.FunctionDef):
+            defs.append((node.name, _py_signature(node, "def"), depth, parent))
+        elif isinstance(node, ast.AsyncFunctionDef):
+            defs.append((node.name, _py_signature(node, "async def"), depth, parent))
+
+    for node in _py_stmts(tree.body):
+        add(node, 0, -1)
+    refs = Counter()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            refs[n.id] += 1
+        elif isinstance(n, ast.Attribute):
+            refs[n.attr] += 1
+        elif isinstance(n, ast.Import):
+            for alias in n.names:
+                for part in alias.name.split("."):
+                    refs["module:" + part] += 1
+        elif isinstance(n, ast.ImportFrom):
+            for part in (n.module or "").split("."):
+                if part:
+                    refs["module:" + part] += 1
+            for alias in n.names:
+                if alias.name != "*":
+                    refs[alias.name] += 1
+                    refs["module:" + alias.name] += 1  # may be a submodule
+    return tuple(defs), refs, None
+
+
+# --- other languages (line patterns) -------------------------------------
+# A rule is (pattern, container, needs): container=True means members nest under it;
+# needs is None, "any" (must sit inside a container) or "iface" (inside an interface/trait).
+# shortcut: patterns see one line at a time, so multi-line signatures and odd layouts
+# are missed; upgrade to tree-sitter if that hurts on real repos.
+
+_SP = r"[ \t]"
+_NOT_CALL = r"(?!(?:if|for|foreach|while|switch|catch|return|else|using|lock|fixed|do|try|new|delete|throw|await|yield|sizeof|case|goto|with|super)\b)"
+_CTYPE = r"[\w.]+(?:<[^>\n]*>)?(?:\[\])*\??"
+_ATTRS = r"(?:\[[^\]\n]*\][ \t]*)*"
+
+
+def _ts_rules():
+    n = r"(?P<name>[A-Za-z_$][\w$]*)"
+    return [
+        (rf"^{_SP}*(?:export{_SP}+)?(?:default{_SP}+)?(?:declare{_SP}+)?(?:abstract{_SP}+)?(?:class|interface|enum){_SP}+{n}", True, None),
+        (rf"^{_SP}*(?:export{_SP}+)?(?:default{_SP}+)?(?:declare{_SP}+)?(?:async{_SP}+)?function\b{_SP}*\*?{_SP}*{n}", False, None),
+        (rf"^(?:export{_SP}+)?(?:default{_SP}+)?(?:const|let|var){_SP}+{n}{_SP}*(?::[^=\n]+)?={_SP}*(?:async{_SP}*)?"
+         rf"(?:\([^)\n]*\)|[A-Za-z_$][\w$]*){_SP}*(?::[^=\n]+)?=>", False, None),
+        (rf"^{_SP}*(?:export{_SP}+)?(?:declare{_SP}+)?type{_SP}+{n}{_SP}*(?:<[^>\n]*>)?{_SP}*=", False, None),
+        (rf"^{_SP}*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set){_SP}+)*(?:\*{_SP}*)?{_NOT_CALL}{n}"
+         rf"{_SP}*(?:<[^>\n]*>)?{_SP}*\([^)\n]*\){_SP}*(?::{_SP}*[^={{;\n]+)?{_SP}*\{{{_SP}*$", False, "any"),
+    ]
+
+
+def _clike_rules(type_mods, type_kws, method_mods, extra=()):
+    n = r"(?P<name>[A-Za-z_]\w*)"
+    return [
+        (rf"^{_SP}*{_ATTRS}(?:(?:{type_mods}){_SP}+)*(?:{type_kws}){_SP}+{n}", True, None),
+        *extra,
+        (rf"^{_SP}*{_ATTRS}(?:(?:{method_mods}){_SP}+)+(?:<[^>\n]*>{_SP}+)?(?:{_CTYPE}{_SP}+)?{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\(", False, "any"),
+        (rf"^{_SP}*{_ATTRS}{_NOT_CALL}{_CTYPE}{_SP}+{n}{_SP}*(?:<[^>\n]*>)?{_SP}*\([^\n]*\){_SP}*;", False, "iface"),
+    ]
+
+
+def _cs_rules():
+    return _clike_rules(
+        "public|private|protected|internal|static|sealed|abstract|partial|readonly|unsafe|file|ref",
+        r"class|interface|struct|enum|record(?:[ \t]+(?:class|struct))?",
+        "public|private|protected|internal|static|virtual|override|abstract|async|sealed|extern|unsafe|partial|readonly|required")
+
+
+def _java_rules():
+    kotlin_fun = (rf"^{_SP}*(?:(?:public|private|protected|internal|open|override|abstract|final|suspend|inline|operator|infix|tailrec|external|actual|expect){_SP}+)*"
+                  rf"fun{_SP}+(?:<[^>\n]*>{_SP}+)?(?:[\w.<>?]+\.)?(?P<name>[A-Za-z_]\w*){_SP}*\(", False, None)
+    return _clike_rules(
+        "public|private|protected|internal|static|final|abstract|sealed|non-sealed|strictfp|open|data|enum|annotation|inner|value|fun|companion",
+        r"class|interface|enum|record|object|@interface",
+        "public|private|protected|static|final|abstract|synchronized|native|default|strictfp",
+        extra=(kotlin_fun,))
+
+
+def _go_rules():
+    return [
+        (rf"^func{_SP}+(?:\([^)\n]*\){_SP}*)?(?P<name>[A-Za-z_]\w*)", False, None),
+        (rf"^type{_SP}+(?P<name>[A-Za-z_]\w*)", False, None),
+    ]
+
+
+def _rust_rules():
+    pub = rf"(?:pub(?:\([^)\n]*\))?{_SP}+)?"
+    return [
+        (rf"^{_SP}*{pub}(?:struct|enum|trait|union|mod){_SP}+(?P<name>[A-Za-z_]\w*)", True, None),
+        (rf"^{_SP}*(?:unsafe{_SP}+)?impl\b(?:<[^>\n]*>)?{_SP}+(?:[^\n{{]*?{_SP}+for{_SP}+)?(?P<name>[A-Za-z_]\w*)", True, None),
+        (rf"^{_SP}*{pub}(?:(?:const|async|unsafe|extern(?:{_SP}+\"[^\"\n]*\")?){_SP}+)*fn{_SP}+(?P<name>[A-Za-z_]\w*)", False, None),
+    ]
+
+
+def _ps_rules():
+    return [(rf"^{_SP}*(?:function|filter|workflow){_SP}+(?:(?:global|script|local|private):)?(?P<name>[\w\-.]+)", False, None)]
+
+
+def _gd_rules():
+    return [
+        (rf"^class_name{_SP}+(?P<name>\w+)", False, None),
+        (rf"^{_SP}*class{_SP}+(?P<name>\w+)", True, None),
+        (rf"^{_SP}*(?:static{_SP}+)?func{_SP}+(?P<name>\w+)", False, None),
+    ]
+
+
+def _c_rules():
+    typec = r"[\w:<>~,]+"
+    sep = r"(?:[ \t]*[*&]+[ \t]*|[ \t]+)"
+    func = rf"{_NOT_CALL}(?!(?:typedef|define|public|private|protected)\b){typec}(?:{sep}{typec})*?{sep}(?P<name>[A-Za-z_~][\w:~]*){_SP}*\("
+    return [
+        (rf"^{_SP}*(?:typedef{_SP}+)?(?:template{_SP}*<[^>\n]*>{_SP}*)?(?:class|struct|union|namespace|enum(?:{_SP}+(?:class|struct))?){_SP}+(?P<name>[A-Za-z_]\w*){_SP}*(?:[:{{]|final\b|$)", True, None),
+        (rf"^{func}", False, None),
+        (rf"^{_SP}+{func}", False, "any"),
+    ]
+
+
+def _rb_rules():
+    return [
+        (rf"^{_SP}*(?:class|module){_SP}+(?:[A-Z]\w*::)*(?P<name>[A-Z]\w*)", True, None),
+        (rf"^{_SP}*def{_SP}+(?:self\.)?(?P<name>[A-Za-z_]\w*[?!=]?)", False, None),
+    ]
+
+
+def _php_rules():
+    return [
+        (rf"^{_SP}*(?:(?:abstract|final|readonly){_SP}+)*(?:class|interface|trait|enum){_SP}+(?P<name>\w+)", True, None),
+        (rf"^{_SP}*(?:(?:public|private|protected|static|final|abstract){_SP}+)*function{_SP}+&?(?P<name>\w+)", False, None),
+    ]
+
+
+def _swift_rules():
+    mods = r"public|private|fileprivate|internal|open|final|static|class|override|mutating|nonmutating|required|convenience|indirect|package"
+    return [
+        (rf"^{_SP}*(?:@\w+{_SP}+)*(?:(?:{mods}){_SP}+)*(?:class|struct|enum|protocol|extension|actor){_SP}+(?P<name>\w+)", True, None),
+        (rf"^{_SP}*(?:@\w+(?:\([^)\n]*\))?{_SP}+)*(?:(?:{mods}){_SP}+)*func{_SP}+(?P<name>\w+)", False, None),
+        (rf"^{_SP}*(?:(?:{mods}){_SP}+)*(?P<name>init){_SP}*[?!]?{_SP}*\(", False, None),
+    ]
+
+
+_RULESETS = {
+    "ts": (_ts_rules, 0), "cs": (_cs_rules, 0), "java": (_java_rules, 0), "go": (_go_rules, 0),
+    "rs": (_rust_rules, 0), "ps": (_ps_rules, re.I), "gd": (_gd_rules, 0), "c": (_c_rules, 0),
+    "rb": (_rb_rules, 0), "php": (_php_rules, 0), "swift": (_swift_rules, 0)}
+_EXT_KIND = {
+    ".ts": "ts", ".tsx": "ts", ".js": "ts", ".jsx": "ts", ".mjs": "ts", ".cjs": "ts", ".cs": "cs",
+    ".java": "java", ".kt": "java", ".go": "go", ".rs": "rs", ".ps1": "ps", ".psm1": "ps", ".gd": "gd",
+    ".c": "c", ".h": "c", ".cpp": "c", ".hpp": "c", ".rb": "rb", ".php": "php", ".swift": "swift"}
+_TOKEN = re.compile(r"[A-Za-z_]\w{2,}")
+_PS_TOKEN = re.compile(r"[A-Za-z_][\w-]{2,}")
+_IFACE = re.compile(r"\b(?:interface|trait|protocol)\b")
+
+
+@lru_cache(maxsize=None)
+def _rules(kind):
+    build, extra = _RULESETS[kind]
+    return [(re.compile(p, re.M | extra), container, needs) for p, container, needs in build()]
+
+
+def _indent(line):
+    n = 0
+    for ch in line:
+        if ch == " ":
+            n += 1
+        elif ch == "\t":
+            n += 4
+        else:
+            break
+    return n
+
+
+def _parse_pattern(kind, text):
+    if "\r" in text:
+        text = text.replace("\r", "")
+    rules = _rules(kind)
+    hits = {}
+    for r, (rx, _, _) in enumerate(rules):
+        for m in rx.finditer(text):
+            hits.setdefault(m.start(), (r, m.group("name")))
+    defs, stack = [], []  # stack of (indent, index, is_interface) for open containers
+    for start in sorted(hits):
+        r, name = hits[start]
+        _, container, needs = rules[r]
+        end = text.find("\n", start)
+        line = text[start:end if end >= 0 else len(text)]
+        indent = _indent(line)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1] if stack else None
+        if needs and (parent is None or (needs == "iface" and not parent[2])):
+            continue
+        if parent and indent - parent[0] > NESTING_LIMIT:
+            continue
+        sig = line.strip()
+        if len(sig) > MAX_SIG:
+            sig = sig[:MAX_SIG - 1] + "…"
+        idx = len(defs)
+        defs.append((name, sig, len(stack), parent[1] if parent else -1))
+        if container:
+            stack.append((indent, idx, bool(_IFACE.search(sig))))
+    refs = Counter((_PS_TOKEN if kind == "ps" else _TOKEN).findall(text))
+    return tuple(defs), refs, None
+
+
+def _parse(ext, text):
+    """Returns (defs, refs, error). A def is (name, signature, depth, parent index or -1)."""
+    if ext == ".py":
+        return _parse_py(text)
+    return _parse_pattern(_EXT_KIND[ext], text)
+
+
+# --- file list -----------------------------------------------------------
+
+def _ext(name):
+    return os.path.splitext(name)[1].lower()
+
+
+def _git_files(root):
+    try:
+        p = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=root,
+                           capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    return sorted({n for n in p.stdout.decode("utf-8", "replace").split("\0") if n})
+
+
+def _walk_files(root):
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        base = os.path.relpath(dirpath, root)
+        for name in sorted(filenames):
+            out.append(name if base == "." else base + os.sep + name)
+    return out
+
+
+def _list_files(root, files, notes):
+    """Relative `/` paths of the source files to map."""
+    if files is not None:
+        names, outside = [], 0
+        for f in files:
+            try:
+                rel = os.path.relpath(os.path.join(root, os.fspath(f)), root)
+            except ValueError:
+                rel = ".."
+            if rel == ".." or rel.startswith(".." + os.sep):
+                outside += 1
+            else:
+                names.append(rel)
+        if outside:
+            notes.append(f"ignored {outside} files outside the root")
+    else:
+        names = _git_files(root)
+        if names is None:
+            names = _walk_files(root)
+    seen, out = set(), []
+    for name in names:
+        rel = name.replace("\\", "/")
+        if _ext(rel) in SOURCE_EXTS and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
+# --- ranking -------------------------------------------------------------
+
+def _pagerank(edges, personal, damping=0.85, iterations=30):
+    n = len(edges)
+    total = sum(personal)
+    p = [x / total for x in personal]
+    out = [sum(e.values()) for e in edges]
+    rank = p[:]
+    for _ in range(iterations):
+        dangling = sum(rank[i] for i in range(n) if not out[i])
+        new = [(1 - damping + damping * dangling) * p[i] for i in range(n)]
+        for i, e in enumerate(edges):
+            if out[i]:
+                share = damping * rank[i] / out[i]
+                for j, w in e.items():
+                    new[j] += share * w
+        delta = sum(abs(a - b) for a, b in zip(new, rank))
+        rank = new
+        if delta < 1e-9:
+            break
+    return rank
+
+
+def _focus_path_match(rel, entry):
+    return rel == entry or rel.startswith(entry + "/") or rel.endswith("/" + entry)
+
+
+def _norm_focus(root, entry):
+    entry = entry.replace("\\", "/")
+    if os.path.isabs(entry):
+        try:
+            entry = os.path.relpath(entry, root).replace(os.sep, "/")
+        except ValueError:
+            pass
+    entry = entry.strip()
+    while entry.startswith("./"):
+        entry = entry[2:]
+    return entry.rstrip("/")
+
+
+def _render(rows, defs_of, score, top, count):
+    chosen = defaultdict(set)
+    for _, i, k in top[:count]:
+        chosen[i].add(k)
+    out = []
+    for i in sorted(chosen, key=lambda i: (-score[i], i)):
+        defs = defs_of[i]
+        keep = set(chosen[i])
+        for k in chosen[i]:  # a member brings its enclosing classes along
+            p = defs[k][3]
+            while p >= 0 and p not in keep:
+                keep.add(p)
+                p = defs[p][3]
+        out.append(rows[i] + ":")
+        last = -1
+        for k in sorted(keep):
+            if k != last + 1:
+                out.append("⋮")
+            out.append("│" + "    " * defs[k][2] + defs[k][1])
+            last = k
+        if last < len(defs) - 1:
+            out.append("⋮")
+    return "\n".join(out), [i for i in sorted(chosen, key=lambda i: (-score[i], i))]
+
+
+def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=20000,
+              max_file_bytes=1_000_000, time_budget_seconds=20, cache=None, clock=time.monotonic):
+    """Outline `root`: its most depended-on files and their key definitions, in ~budget_tokens.
+
+    Returns a dict: text, files [{path, score}] shown in rank order, files_scanned,
+    files_total, files_parsed (not served from `cache`), symbols_total, truncated,
+    notes, elapsed_ms. `cache` is an optional dict that keeps parsed files between calls.
+    """
+    t0 = clock()
+    root = os.path.abspath(os.fspath(root))
+    notes = []
+    found = _list_files(root, files, notes)
+    files_total = len(found)
+    truncated = False
+
+    # Focused paths are scanned first, so a time cut loses the least useful files.
+    focus_entries = [_norm_focus(root, str(f)) for f in (focus or []) if str(f).strip()]
+    focus_paths = {rel for rel in found if any(_focus_path_match(rel, e) for e in focus_entries)}
+    order = [r for r in found if r in focus_paths] + [r for r in found if r not in focus_paths]
+    if len(order) > max_files:
+        order = order[:max_files]
+        truncated = True
+        notes.append(f"file cap: mapped {max_files} of {files_total} files")
+
+    rows, defs_of, refs_of = [], [], []
+    parsed_now, too_big, errors, time_cut = 0, [], [], False
+    for rel in order:
+        if clock() - t0 > time_budget_seconds:
+            time_cut = True
+            break
+        full = os.path.join(root, rel)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if st.st_size > max_file_bytes:
+            too_big.append(rel)
+            continue
+        key = (full, st.st_mtime_ns, st.st_size)
+        hit = cache.get(key) if cache is not None else None
+        if hit is None:
+            try:
+                with open(full, "rb") as fh:
+                    text = fh.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            hit = _parse(_ext(rel), text)
+            parsed_now += 1
+            # shortcut: stale versions of a changed file stay in the cache; the caller can clear it when it grows.
+            if cache is not None:
+                cache[key] = hit
+        if hit[2]:
+            errors.append(f"{rel}: {hit[2]}")
+        rows.append(rel)
+        defs_of.append(hit[0])
+        refs_of.append(hit[1])
+    n = len(rows)
+    if time_cut:
+        truncated = True
+        notes.append(f"scanned {n} of {files_total} files in the time budget ({time_budget_seconds:g}s)")
+    if too_big:
+        notes.append(f"skipped {len(too_big)} files over the size limit ({max_file_bytes} bytes): " + ", ".join(too_big[:3]))
+    if errors:
+        notes.append(f"skipped {len(errors)} unparsable files: " + "; ".join(errors[:5]) + (f"; +{len(errors) - 5} more" if len(errors) > 5 else ""))
+
+    # who defines what
+    definers_all = defaultdict(list)
+    for i in range(n):
+        for name in {d[0] for d in defs_of[i] if len(d[0]) >= 3}:
+            definers_all[name].append(i)
+        if rows[i].endswith(".py"):
+            stem = os.path.splitext(os.path.basename(rows[i]))[0]
+            if stem == "__init__":
+                stem = os.path.basename(os.path.dirname(rows[i]))
+            if stem:
+                definers_all["module:" + stem].append(i)
+
+    # edge i -> j: i refers to names j defines
+    edges = [{} for _ in range(n)]
+    nref = Counter()
+    for i in range(n):
+        e = edges[i]
+        for name, count in refs_of[i].items():
+            ds = definers_all.get(name)
+            if ds is None:
+                continue
+            nref[name] += 1
+            if len(ds) > MAX_DEFINERS:
+                continue
+            w = math.sqrt(count) / len(ds)  # sqrt: one file calling a name 500 times is not 500 votes
+            for j in ds:
+                if j != i:
+                    e[j] = e.get(j, 0.0) + w
+
+    # focus: teleport mostly to the focused files and to files defining focused names
+    personal = [1.0] * n
+    focused = set()
+    for entry in focus_entries:
+        hit_files = {i for i in range(n) if _focus_path_match(rows[i], entry)}
+        hit_files.update(definers_all.get(entry, ()))
+        if not hit_files and not any(_focus_path_match(r, entry) for r in found):
+            notes.append(f"focus not found: {entry}")
+        focused.update(hit_files)
+    for i in focused:
+        personal[i] = FOCUS_WEIGHT * max(n, 1)
+    score = _pagerank(edges, personal) if n else []
+
+    # symbols: best first. A file's k-th best symbol is worth score/(1+k), so one big file can't eat the budget.
+    symbols_total = sum(len(d) for d in defs_of)
+    limit = max(int(budget_tokens), 0) * 4
+    ranked = []
+    for i in range(n):
+        defs = defs_of[i]
+        if not defs:
+            continue
+        refs = refs_of[i]
+        ext = [nref[d[0]] - (1 if d[0] in refs else 0) for d in defs]
+        for rank, k in enumerate(sorted(range(len(defs)), key=lambda k: (-ext[k], k))):
+            ranked.append((-score[i] / (1 + rank), i, k))
+    # no line is shorter than 3 characters, so only limit/3 symbols can ever fit
+    top = heapq.nsmallest(limit // 3 + 1, ranked) if len(ranked) > limit // 3 + 1 else sorted(ranked)
+    lo, hi = 0, len(top)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(_render(rows, defs_of, score, top, mid)[0]) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    text, shown = _render(rows, defs_of, score, top, lo) if lo else ("", [])
+    if lo < len(ranked):
+        truncated = True
+    return {
+        "text": text,
+        "files": [{"path": rows[i], "score": round(score[i], 6)} for i in shown],
+        "files_scanned": n,
+        "files_total": files_total,
+        "files_parsed": parsed_now,
+        "symbols_total": symbols_total,
+        "truncated": truncated,
+        "notes": notes,
+        "elapsed_ms": int((clock() - t0) * 1000),
+    }
