@@ -3188,19 +3188,25 @@ class Capabilities:
 
         if proc.poll() is not None:
             drain()
-        error_type, hint = None, None
+        error_type, hint, stuck = None, None, False
         running = proc.poll() is None
         if cancelled:
             error_type, hint = "cancelled", "The call was cancelled, so its command was stopped."
         elif item.ended == "idle_timeout":
             error_type = "idle_timeout"
+            drain()
+            # The watcher marks it ended before stopping, and a hung stop can outlast this call:
+            # a stop that failed or is still going leaves it running, kept so process stop can end it.
+            stuck = bool(item.stop_error) or proc.poll() is None or held(item)
             if item.stop_error:
                 hint = (f"no output for {item.idle_timeout:g} s, but stopping it failed (see stop_error): it may still "
                         f"be running, as process {item.id}; `process stop {item.id}` ends it")
+            elif stuck:
+                hint = (f"no output for {item.idle_timeout:g} s, so it is being stopped, but stopping it is still in "
+                        f"progress; `process stop {item.id}` ends it")
             else:
                 hint = (f"no output for {item.idle_timeout:g} s: it may be waiting for input; pass `input`, "
                         "or start it with `process start` and answer with `process write`")
-            drain()
         elif running or held(item):
             # Still running, or exited while a process it started holds
             # its output open: either way it can move to the background.
@@ -3229,8 +3235,6 @@ class Capabilities:
                              if held(item) else ", so what it left running was stopped.")
         elif proc.returncode != 0:
             error_type = "process_exit"
-        # An idle stop that failed leaves it running: kept, so process stop can end it.
-        stuck = error_type == "idle_timeout" and item.stop_error
         if error_type != "backgrounded" and not stuck:
             self.processes.discard(item)
         with item.lock:
@@ -3268,7 +3272,9 @@ class Capabilities:
         if err_path:
             result["stderr_path"] = err_path
         if stuck:
-            result.update(process_id=item.id, stop_error=item.stop_error)
+            result["process_id"] = item.id
+            if item.stop_error:
+                result["stop_error"] = item.stop_error
         if error_type == "backgrounded":
             result["process_id"] = item.id
             result["next_after"] = last

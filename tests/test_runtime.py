@@ -6248,6 +6248,25 @@ def test_execute_whose_idle_stop_failed_keeps_the_command_as_a_process(tmp_path,
             server.processes.stop(out["process_id"], True)
 
 
+def test_execute_whose_idle_stop_is_still_running_keeps_the_command_as_a_process(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    release = threading.Event()
+
+    def hung(item, force):
+        release.wait(30)
+    monkeypatch.setattr(server.processes, "_stop", hung)
+    out = server.cap.execute([sys.executable, "-c", SILENT], timeout=3, idle_timeout=1)
+    try:
+        assert out["error_type"] == "idle_timeout" and "process_id" in out and "stop_error" not in out, out
+        assert "still in progress" in out["hint"] and f"process stop {out['process_id']}" in out["hint"], out
+        assert server.call("process", {"action": "status", "process_id": out["process_id"]})["state"] == "running"
+    finally:
+        release.set()
+        monkeypatch.undo()
+        if "process_id" in out:
+            server.processes.stop(out["process_id"], True)
+
+
 def test_execute_counts_no_match_exits_as_success(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("hay\n")
