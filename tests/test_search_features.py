@@ -346,3 +346,10 @@ def test_new_search_arguments_work_through_batch(tmp_path):
     counts, page, ranges = (call["result"] for call in sorted(out["results"], key=lambda c: c["index"]))
     assert counts["total"] == 2 and flat(page) == [("a.txt", 2)]
     assert ranges["ranges"] == [{"path": "a.txt", "start": 1, "end": 5, "hits": 2, "searches": [0]}]
+
+
+def test_new_search_arguments_work_through_program(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\nhit\n")
+    body = server.call("program", {"code": "return lf.search(query='hit', count=True)['total']"})
+    assert body["value"] == 2
