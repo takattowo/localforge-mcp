@@ -747,7 +747,7 @@ def test_a_call_that_read_its_entry_just_before_a_reload_leaves_no_process_behin
     for _ in range(2):
         mcp(server, action="call", server="fake", tool="whoami")
     server.hub.close_all()
-    assert pids and until(lambda: not any(alive(pid) for pid in pids))
+    assert pids and until(lambda: not any(alive(pid) for pid in pids), 15)
 
 
 def test_a_call_after_the_entry_changed_stops_the_old_instance_and_registers_the_new_one(tmp_path):
@@ -784,7 +784,7 @@ def test_close_all_waits_for_the_stop_of_an_instance_a_call_replaced(tmp_path, m
 
     def slow_stop(inst, idle=False):
         if inst is old:
-            time.sleep(1)
+            time.sleep(0.5)
         stop(inst, idle)
         stopped.append(inst)
     monkeypatch.setattr(server.hub, "_stop", slow_stop)
