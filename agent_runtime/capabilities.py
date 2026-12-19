@@ -29,6 +29,7 @@ from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography
 from .processes import harmless_exit, held
+from . import repomap
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
 # pypdf reads pages on demand, but a PDF this big is still too slow to page through.
@@ -1163,7 +1164,7 @@ class Capabilities:
             for lock in reversed(locks):
                 lock.release()
 
-    def workspace(self, action, path=None):
+    def workspace(self, action, path=None, budget_tokens=None, focus=None):
         if action == "get":
             return self._workspace_info()
         if action == "set_cwd":
@@ -1175,7 +1176,22 @@ class Capabilities:
             if self.store is not None:
                 self.store.save_cwd(str(resolved))
             return self._workspace_info()
-        raise RuntimeFault("invalid_action", "workspace action must be get or set_cwd")
+        if action == "map":
+            return self._repo_map(path, budget_tokens, focus)
+        raise RuntimeFault("invalid_action", "workspace action must be get, set_cwd or map")
+
+    def _repo_map(self, path, budget_tokens, focus):
+        # Default the cwd, as git and search do; the cwd itself never moves.
+        root = self.paths.resolve(path or ".", cwd=self.cwd, access="read", must_exist=True)
+        if not root.is_dir():
+            raise RuntimeFault("not_directory", f"Not a directory: {root}")
+        budget = max(100, min(8000, int(1000 if budget_tokens is None else budget_tokens)))
+        result = repomap.build_map(root, budget_tokens=budget, focus=focus,
+                                   max_files=int(self.cfg.repo_map_max_files),
+                                   max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
+                                   time_budget_seconds=int(self.cfg.repo_map_time_budget_seconds))
+        result["root"] = str(root)
+        return result
 
     def _workspace_info(self):
         # One read: a parallel set_cwd must not mix two folders.
