@@ -2044,6 +2044,60 @@ def test_a_close_moves_the_epoch_only_for_text_the_disk_lacks(manager, tmp_path)
     assert server_of(m).epoch == epoch + 1
 
 
+def test_text_over_5_mb_is_refused_before_it_is_sent(manager, tmp_path):
+    a = touch(tmp_path / "a.py")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    big = "x" * 6_000_000
+    with pytest.raises(lsp.LspInputError, match="too big for the language server: 6.0 MB"):
+        m.set_text(a, big)
+    r = m.check_edit(a, "x = 1\n", big)
+    assert r["status"] == "error" and "too big for the language server: 6.0 MB" in r["message"]
+    time.sleep(0.3)
+    assert changes(tmp_path) == [] and [e["params"]["textDocument"]["text"]
+                                        for e in logged(tmp_path, "textDocument/didOpen")] == ["x = 1\n"]
+
+
+def test_an_unencodable_reopen_keeps_its_floor(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
+    m = manager({"python": fake_spec(tmp_path)}, max_open=1)
+    ok(m, a)
+    m.sync(a)
+    m.sync(b)  # the LRU closes a at version 1
+    assert m.set_text(a, "a\ud800")["status"] == "error"
+    m.sync(a)
+    wait_until(lambda: len(logged(tmp_path, "textDocument/didOpen")) == 3)
+    assert logged(tmp_path, "textDocument/didOpen")[-1]["params"]["textDocument"]["version"] == 2
+
+
+def test_a_manager_bug_is_not_an_unexpected_reply(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "foo\n")
+    m = manager({"python": fake_spec(tmp_path)})
+    ok(m, a)
+
+    def broken(contents):
+        raise RuntimeError("manager bug")
+    monkeypatch.setattr(lsp, "_hover_text", broken)
+    with pytest.raises(RuntimeError, match="manager bug"):
+        m.hover(a, 1, column=1)
+
+
+def test_a_resolver_exception_is_unavailable_for_that_call_only(manager, tmp_path, monkeypatch):
+    real, seen = lsp.resolve_command, []
+
+    def flaky(spec, overrides=None):
+        seen.append(spec.language)
+        if len(seen) == 1:
+            raise OSError(5, "Access is denied")
+        return real(spec, overrides)
+    monkeypatch.setattr(lsp, "resolve_command", flaky)
+    m = manager({"python": fake_spec(tmp_path)})
+    a = touch(tmp_path / "a.py")
+    r = m.ensure(a)
+    assert (r["status"], r["reason"]) == ("unavailable", "OSError: [Errno 5] Access is denied")
+    ok(m, a)  # the next call resolves again
+
+
 def test_diagnostics_waits_for_a_fresh_set_without_the_lock(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 30}})})

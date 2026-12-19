@@ -766,6 +766,16 @@ CRASH_EPISODE = 600  # seconds a client must run before its crash counts as a ne
 MAX_FILE_BYTES = 5_000_000  # bigger files are refused: servers refuse them too, and the encode holds the lock
 
 
+def _shaped(shape, *args):
+    """shape(*args) on a server reply; a reply of the wrong shape is LspError error "unexpected reply"."""
+    try:
+        return shape(*args)
+    except LspInputError:
+        raise
+    except (TypeError, AttributeError, KeyError, IndexError, ValueError) as e:
+        raise LspError("error", f"unexpected reply: {type(e).__name__}: {e}") from None
+
+
 def _split_lines(text):
     return re.split(r"\r\n|\r|\n", text)  # LSP's line ends; str.splitlines also splits on \f, \x1c and more
 
@@ -1011,7 +1021,11 @@ class LspManager:
             s = self._servers.setdefault((spec.language, _key(root)), _Server(spec, root))
             self._check_crash(s)
             if s.state == "stopped":
-                argv, init, reason = self._resolve(s)  # milliseconds: a missing server is unavailable at once
+                try:
+                    argv, init, reason = self._resolve(s)  # milliseconds: a missing server is unavailable at once
+                except Exception as e:  # noqa: BLE001 - e.g. an unreadable root: this call only, the next resolves again
+                    return None, None, {"status": "unavailable", **base, "state": "unavailable",
+                                        "reason": f"{type(e).__name__}: {e}", "stderr": s.stderr}
                 if reason:
                     s.state, s.reason = "unavailable", reason
                 else:
@@ -1033,16 +1047,14 @@ class LspManager:
                             "progress": client.progress_text() if client else ""}
 
     def _resolve(self, s):
-        """(argv, initialization options, None) for s's server, or (None, None, reason). Cheap: no dotnet."""
-        try:
-            argv, reason = resolve_command(s.spec, self.overrides)
-            init = json.loads(json.dumps(s.spec.initialization_options))  # a copy per server
-            if argv and s.language == "typescript":
-                ts, reason = resolve_tsserver(s.root, self.tsserver)
-                init.setdefault("tsserver", {})["path"] = ts
-            return argv, init, reason
-        except Exception as e:  # noqa: BLE001 - e.g. an unreadable root: unavailable, never stuck starting
-            return None, None, f"{type(e).__name__}: {e}"
+        """(argv, initialization options, None) for s's server, or (None, None, reason). Cheap: no dotnet.
+        A reason sticks until restart(); an exception is the caller's, for one call."""
+        argv, reason = resolve_command(s.spec, self.overrides)
+        init = json.loads(json.dumps(s.spec.initialization_options))  # a copy per server
+        if argv and s.language == "typescript":
+            ts, reason = resolve_tsserver(s.root, self.tsserver)
+            init.setdefault("tsserver", {})["path"] = ts
+        return argv, init, reason
 
     def _launch(self, s, launch, argv, init):
         """On its own thread: csharp's SDK check (it runs dotnet, seconds), then start the client with what
@@ -1299,6 +1311,9 @@ class LspManager:
         uri = path_to_uri(path)
         key = uri_key(uri)
         digest = _digest(text)
+        size = len(text.encode("utf-8", "surrogatepass"))  # outside the lock: a 5 MB encode takes a while
+        if size > MAX_FILE_BYTES:
+            raise LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
         with self._lock:
             self._check_client(s, client)
             doc = s.docs.get(key)
@@ -1307,9 +1322,10 @@ class LspManager:
                     "epoch": s.epoch}
             if doc is None:
                 language_id = LANGUAGE_IDS.get(Path(path).suffix.lower(), s.language)
-                version = s.floor.pop(key, 0) + 1
+                version = s.floor.get(key, 0) + 1
                 client.notify("textDocument/didOpen", {"textDocument": {
                     "uri": uri, "languageId": language_id, "version": version, "text": text}})
+                s.floor.pop(key, None)  # only once sent: after an encode error the reopen still goes above it
                 if not on_disk:  # memory text: other files may see it instead of the disk's
                     mark = self._bump(s, mark)
                 doc = s.docs[key] = {"uri": uri, "version": version, "hash": digest, "text": text, "marks": mark}
@@ -1355,9 +1371,8 @@ class LspManager:
             result.update(status="error" if e.kind == "error" else "timeout", message=e.message)
             if e.kind == "busy":
                 result["busy"] = True
-        except Exception as e:  # noqa: BLE001 - a malformed reply, such as [null] for definition
-            result.update(status="error", message=f"unexpected reply: {type(e).__name__}: {e}")
-        s.last_used = self.clock()
+        with self._lock:
+            s.last_used = self.clock()
         return result
 
     def _request(self, s, client, method, params, deadline):
@@ -1379,7 +1394,7 @@ class LspManager:
             text = self._read(path)
             params = {"textDocument": {"uri": path_to_uri(path)}, **params_of(text)}
             self._push(s, client, path, text, True)
-            return shape(self._request(s, client, method, params, deadline))
+            return _shaped(shape, self._request(s, client, method, params, deadline))
         params_of(self._read(path))  # bad input is refused before any server is asked
         return self._run(path, wait, work)
 
@@ -1476,12 +1491,14 @@ class LspManager:
                 if e.kind != "timeout":
                     raise
                 return diag, False
-            unchanged = reply.get("kind") == "unchanged"
-            kept = ({k: diag[k] for k in ("items", "counts", "total")} if unchanged and diag
-                    else _kept(reply.get("items") or []))
+            def shape(reply):
+                unchanged = reply.get("kind") == "unchanged"
+                kept = ({k: diag[k] for k in ("items", "counts", "total")} if unchanged and diag
+                        else _kept(reply.get("items") or []))
+                return kept, (reply.get("resultId") or prev) if unchanged else reply.get("resultId")
+            kept, rid = _shaped(shape, reply)
             diag = {"version": want["version"], "text": want["text"], "epoch": want["epoch"], **kept,
-                    "fresh": fresh, "at": self.clock(),
-                    "result_id": (reply.get("resultId") or prev) if unchanged else reply.get("resultId")}
+                    "fresh": fresh, "at": self.clock(), "result_id": rid}
             if fresh:
                 return diag, True
             until = min(deadline, mark["at"] + s.spec.diag_settle, self.clock() + 1.0)
@@ -1511,7 +1528,7 @@ class LspManager:
             with client.changed:  # the reader thread writes diagnostics under this lock
                 e = client.diagnostics.get(key)
             if e and e["version"] == version:  # not fresh, but for this version: its columns fit the text
-                return {**record, **_kept(e["diagnostics"]), "fresh": False, "at": self.clock()}, False
+                return {**record, **_shaped(_kept, e["diagnostics"]), "fresh": False, "at": self.clock()}, False
             return diag, False  # the last record, with the text it was for; None when nothing is known
         first = not (diag and diag["fresh"] and diag["version"] == version and diag["epoch"] == want["epoch"])
         if first and best["seq"] > mark["seq"]:  # the first look at this version and epoch, with a new push
@@ -1524,7 +1541,7 @@ class LspManager:
                 seen = e["seq"]
                 if e["version"] in (None, version):
                     best = e
-        return {**record, **_kept(best["diagnostics"]), "fresh": True, "at": self.clock()}, True
+        return {**record, **_shaped(_kept, best["diagnostics"]), "fresh": True, "at": self.clock()}, True
 
     def diagnostics(self, path, wait=0, max_results=50):
         """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set, the
@@ -1537,7 +1554,7 @@ class LspManager:
                 self._push(s, client, path, self._read(path), True)
             diag, fresh = self._fresh_diag(s, client, path, started + budget)  # one deadline, start included
             rec = diag or {}
-            entries = _diag_entries(rec.get("items"), rec.get("text"))[:max_results]  # the text it was for
+            entries = _shaped(_diag_entries, rec.get("items"), rec.get("text"))[:max_results]  # the text it was for
             total = rec.get("total", 0)  # counts and total are from before the record's cut
             result = {"diagnostics": entries, "total": total, "truncated": len(entries) < total,
                       "counts": dict(rec.get("counts") or dict.fromkeys(SEVERITIES, 0))}
@@ -1570,7 +1587,7 @@ class LspManager:
             finally:
                 s.check_lock.release()
 
-        def work(s, client):
+        def check(s, client):
             wait, deadline = s.spec.edit_wait, held["deadline"]
             with self._lock:
                 doc = s.docs.get(key) or {}
@@ -1601,8 +1618,8 @@ class LspManager:
                     out.update(status="timeout", busy=True)
                 return out
             # shortcut: only path's own errors count, not the ones the edit causes in other files.
-            olds = [e for e in _diag_entries(before["items"], before["text"]) if e["severity"] == "error"]
-            errors = [e for e in _diag_entries(after["items"], after["text"]) if e["severity"] == "error"]
+            olds = [e for e in _shaped(_diag_entries, before["items"], before["text"]) if e["severity"] == "error"]
+            errors = [e for e in _shaped(_diag_entries, after["items"], after["text"]) if e["severity"] == "error"]
             base = Counter((e["code"], e["message"]) for e in olds)
             left = []
             for e in errors:  # by code and message: a line shift never makes an error new
@@ -1626,6 +1643,11 @@ class LspManager:
                     new.append({k: e[k] for k in ("line", "column", "end_line", "message", "code", "source")})
             return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(loose.values()),
                     "error_count": len(errors), "ms": ms}
+        def work(s, client):
+            try:
+                return check(s, client)
+            except LspInputError as e:  # text too big for the server: the edit itself still stands
+                return {"status": "error", "message": str(e)}
         return self._run(path, 0, work, hold=hold)
 
     def prefetch(self, path):
@@ -1685,20 +1707,22 @@ class LspManager:
         else:
             target = None
             self._read(path)  # a missing file is refused before any server is asked
+
         def work(s, client):
             deadline = self.clock() + s.spec.query_timeout
             if path is not None:  # tsserver only searches projects with an open file
                 self._push(s, client, path, self._read(path), True)
-            line_of = _line_reader()
-            found = []
-            syms = self._request(s, client, "workspace/symbol", {"query": query}, deadline) or []
-            for sym in syms[:MAX_LOCATIONS]:  # server order is its ranking; only kept ones read their file
-                where = sym.get("location") or {}
-                # shortcut: a WorkspaceSymbol without a range shows line 1; resolve it if that matters.
-                found.append({"name": sym.get("name"), "kind": _kind(sym.get("kind")),
-                              "container": sym.get("containerName") or "",
-                              **_place(where.get("uri", ""), (where.get("range") or {}).get("start") or {}, line_of)})
-            return {"symbols": found, "total": len(syms), "truncated": len(syms) > MAX_LOCATIONS}
+
+            def shape(syms):
+                line_of, found = _line_reader(), []
+                for sym in syms[:MAX_LOCATIONS]:  # server order is its ranking; only kept ones read their file
+                    where = sym.get("location") or {}
+                    # shortcut: a WorkspaceSymbol without a range shows line 1; resolve it if that matters.
+                    found.append({"name": sym.get("name"), "kind": _kind(sym.get("kind")),
+                                  "container": sym.get("containerName") or "",
+                                  **_place(where.get("uri", ""), (where.get("range") or {}).get("start") or {}, line_of)})
+                return {"symbols": found, "total": len(syms), "truncated": len(syms) > MAX_LOCATIONS}
+            return _shaped(shape, self._request(s, client, "workspace/symbol", {"query": query}, deadline) or [])
         return self._run(path, wait, work, target)
 
     def calls(self, path, line, *, symbol=None, column=None, occurrence=1, direction="incoming", wait=0):
@@ -1712,22 +1736,25 @@ class LspManager:
             text = self._read(path)
             position = _position(text, line, symbol, column, occurrence)
             self._push(s, client, path, text, True)
-            items = self._request(s, client, "textDocument/prepareCallHierarchy",
-                                  {"textDocument": {"uri": path_to_uri(path)}, "position": position}, deadline) or []
-            if not items:
+            item = _shaped(lambda items: items[0] if items else None, self._request(
+                s, client, "textDocument/prepareCallHierarchy",
+                {"textDocument": {"uri": path_to_uri(path)}, "position": position}, deadline))
+            if not item:
                 return {"item": None, "calls": [], "total": 0, "truncated": False}
-            line_of = _line_reader()
-            found = []
-            calls = self._request(s, client, f"callHierarchy/{direction}Calls", {"item": items[0]}, deadline) or []
             here = uri_to_path(path_to_uri(path))
-            for call in calls[:MAX_LOCATIONS]:
-                other = call.get("from" if direction == "incoming" else "to") or {}
-                where = other.get("selectionRange") or other.get("range") or {}
-                place = _place(other.get("uri", ""), where.get("start") or {}, line_of)
-                found.append({"name": other.get("name"), "kind": _kind(other.get("kind")), **place,
-                              # call lines are in the caller: the entry for incoming, the queried file for outgoing
-                              "call_path": place["path"] if direction == "incoming" else here,
-                              "call_lines": sorted({r["start"]["line"] + 1 for r in call.get("fromRanges") or []})})
-            return {"item": items[0].get("name"), "calls": found, "total": len(calls),
-                    "truncated": len(calls) > MAX_LOCATIONS}
+
+            def shape(calls):
+                line_of, found = _line_reader(), []
+                for call in calls[:MAX_LOCATIONS]:
+                    other = call.get("from" if direction == "incoming" else "to") or {}
+                    where = other.get("selectionRange") or other.get("range") or {}
+                    place = _place(other.get("uri", ""), where.get("start") or {}, line_of)
+                    found.append({"name": other.get("name"), "kind": _kind(other.get("kind")), **place,
+                                  # call lines are in the caller: the entry for incoming, the queried file for outgoing
+                                  "call_path": place["path"] if direction == "incoming" else here,
+                                  "call_lines": sorted({r["start"]["line"] + 1 for r in call.get("fromRanges") or []})})
+                return {"item": item.get("name"), "calls": found, "total": len(calls),
+                        "truncated": len(calls) > MAX_LOCATIONS}
+            return _shaped(shape, self._request(s, client, f"callHierarchy/{direction}Calls", {"item": item},
+                                                deadline) or [])
         return self._run(path, wait, work)
