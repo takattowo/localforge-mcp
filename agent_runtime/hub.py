@@ -15,6 +15,7 @@ import math
 import os
 import queue
 import re
+import reprlib
 import subprocess
 import threading
 import time
@@ -253,6 +254,7 @@ class Connection:
         self._pending = {}
         self._lock = threading.Lock()
         self.dead = None  # why the connection is gone, once it is
+        self.dropped_message = None  # the last message route() couldn't use, and why
         self.instructions = None
         self.protocol = None
         self.on_list_changed = None
@@ -330,8 +332,9 @@ class Connection:
         """One message from the server: a reply to us, a request to answer, or a notification."""
         try:
             self._route(message)
-        except Exception:
-            pass  # a malformed one (an id of [1], say) is dropped: it must not stop the reader
+        except Exception as e:
+            # A malformed one (an id of [1], say) is dropped: it must not stop the reader. servers shows the last.
+            self.dropped_message = _line(f"{reprlib.repr(message)}: {type(e).__name__}: {e}", 300)
 
     def _route(self, message):
         if not isinstance(message, dict):
@@ -1032,6 +1035,9 @@ class Hub:
             errors = [inst for inst in insts if inst.error]
             if errors:
                 row["last_error"] = max(errors, key=lambda inst: inst.failed_at or 0).error
+            dropped = [inst.conn.dropped_message for inst in insts if inst.conn and inst.conn.dropped_message]
+            if dropped:
+                row["dropped_message"] = dropped[-1]
             cached = self.cache.get(key_of(spec))
             if cached:
                 row["tools"] = len(cached["tools"])
@@ -1189,13 +1195,13 @@ class Hub:
             # batch or program: Server.call drops the key with a note, so nothing is decoded or shrunk.
             out[IMAGE_KEY] = None
             return
-        kept, total, left = [], 0, 0
+        kept, total, dropped = [], 0, 0
         for block in images:
             data, mime = block.get("data"), block.get("mimeType")
             if not isinstance(data, str) or not isinstance(mime, str):
                 continue
-            if left:
-                left += 1
+            if dropped:
+                dropped += 1
                 continue
             resized = None
             if len(data) * 3 // 4 > IMAGE_MAX_BYTES:
@@ -1210,7 +1216,7 @@ class Hub:
                 data = base64.b64encode(raw).decode("ascii")
             # All of them together, too: Quick's device relay drops a bigger reply.
             if total + len(data) * 3 // 4 > IMAGE_MAX_BYTES:
-                left += 1
+                dropped += 1
                 continue
             total += len(data) * 3 // 4
             if resized:
@@ -1218,8 +1224,9 @@ class Hub:
                 notes.append(f"An image over the {IMAGE_MAX_BYTES}-byte limit came back re-encoded and scaled "
                               "down (first frame only).")
             kept.append({"data": data, "mimeType": mime})
-        if left:
-            notes.append(f"{left} more image(s) left out: one reply carries at most {IMAGE_MAX_BYTES} bytes of images.")
+        if dropped:
+            notes.append(f"{dropped} more image(s) left out: one reply carries at most {IMAGE_MAX_BYTES} "
+                         "bytes of images.")
         if kept:
             out["images"] = len(kept)
             out[IMAGE_KEY] = kept

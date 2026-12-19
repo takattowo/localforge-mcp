@@ -730,7 +730,8 @@ def test_a_call_that_read_its_entry_just_before_a_reload_leaves_no_process_behin
         if sys._getframe(1).f_code.co_name == "_instance" and not raced:
             # The entry changes in a reload that runs as soon as it can after _instance read it.
             raced.append(True)
-            (tmp_path / "localforge.mcp.json").write_text(json.dumps({"mcpServers": {"fake": fake(timeout_seconds=30)}}))
+            servers = {"mcpServers": {"fake": fake(timeout_seconds=30)}}
+            (tmp_path / "localforge.mcp.json").write_text(json.dumps(servers))
             reloading = threading.Thread(target=server.hub.reload)
             reloading.start()
             reloading.join(1)
@@ -762,6 +763,9 @@ def test_a_malformed_message_does_not_stop_the_reader(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     assert mcp(server, action="call", server="fake", tool="bad_id", timeout_seconds=5)["content"] == ["fine"]
     assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "x"})["content"] == ["x"]
+    # The last one dropped shows in servers.
+    dropped = entry(server, "fake")["dropped_message"]
+    assert "[1]" in dropped and "TypeError" in dropped
 
 
 def test_a_server_that_exits_while_its_child_holds_stdout_fails_the_call(tmp_path):

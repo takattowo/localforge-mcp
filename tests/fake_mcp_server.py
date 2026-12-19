@@ -61,7 +61,8 @@ TOOLS = [
     {"name": "bad_id", "description": "Send a message with an id of [1] first, then answer.", "inputSchema": schema()},
     {"name": "orphan", "description": "Start a child that keeps stdout open, then exit without answering.",
      "inputSchema": schema()},
-    {"name": "deaf", "description": "Stop reading stdin for seconds.", "inputSchema": schema(seconds={"type": "number"})},
+    {"name": "deaf", "description": "Stop reading stdin for seconds.",
+     "inputSchema": schema(seconds={"type": "number"})},
 ]
 
 
