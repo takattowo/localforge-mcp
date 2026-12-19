@@ -49,7 +49,7 @@ _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _OLE_EXT = {".doc", ".docx", ".docm", ".ppt", ".pptx", ".pptm", ".xls", ".xlsx", ".xlsm"}
 _ZIP_EXT = {".docx", ".docm", ".pptx", ".pptm"}
 _OLE_MESSAGE = ("a password-protected or legacy Office file (OLE); "
-                "save it without a password as .docx, .pptx or PDF")
+                "save it without a password as .docx, .xlsx, .pptx or PDF")
 
 
 def detect(path):
@@ -102,7 +102,7 @@ def _parse_pages(spec):
             raise _bad(f"Bad pages {spec!r}: use a number (at most 7 digits), a range or a list, "
                        "such as 3, 1-5 or 2,4,7-9")
         first = int(m[1])
-        last = int(m[3]) if m[3] else None if m[2] else first
+        last = int(m[3]) if m[3] else (None if m[2] else first)
         if first < 1 or (last is not None and last < first):
             raise _bad(f"Bad pages {spec!r}: numbers start at 1 and a range must go up")
         if last is not None:
@@ -687,7 +687,7 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
         raise DocumentError("unsupported", _OLE_MESSAGE)
     if kind is None:
         raise DocumentError("unsupported", "Not a PDF, .docx or .pptx file")
-    if kind not in _FORMATS:
+    if not isinstance(kind, str) or kind not in _FORMATS:
         raise _bad(f"kind must be pdf, docx, pptx or None, not {kind!r}")
     if not isinstance(max_chars, int) or max_chars < MIN_CHARS:
         raise _bad(f"max_chars must be an integer of at least {MIN_CHARS}")

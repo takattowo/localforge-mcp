@@ -114,7 +114,7 @@ def truncate_half(path):
 
 def test_detect_truncated_office_zip_is_corrupt(tmp_path):
     for path in (make_docx(tmp_path, wp("x" * 2000), name="t.bin"),  # by its first member
-                 zipped(tmp_path / "u.pptx", {"hello.txt": "hi" * 500, "ppt/presentation.xml": "<x/>"})):  # by name
+                 zipped(tmp_path / "u.pptx", {"hello.txt": "hi" * 500, "ppt/presentation.xml": "<x/>"})):  # by extension
         with pytest.raises(DocumentError) as e:
             detect(truncate_half(path))
         assert e.value.code == "corrupt" and "zip directory" in e.value.message
@@ -139,7 +139,7 @@ def test_ole_office_file_is_unsupported_with_advice(tmp_path):
     assert detect(str(p)) == "ole"
     with pytest.raises(DocumentError) as e:
         extract(str(p))
-    assert e.value.code == "unsupported" and "(OLE)" in e.value.message and ".docx" in e.value.message
+    assert e.value.code == "unsupported" and "(OLE)" in e.value.message and ".xlsx" in e.value.message
     m = tmp_path / "setup.msi"
     m.write_bytes(OLE)
     assert detect(str(m)) is None
@@ -149,9 +149,10 @@ def test_extract_with_kind_skips_detect(tmp_path, monkeypatch):
     path = make_docx(tmp_path, wp("hi"))
     monkeypatch.setattr(documents, "detect", lambda p: pytest.fail("detect ran"))
     assert body_of(extract(path, "docx")) == "hi"
-    with pytest.raises(DocumentError) as e:
-        extract(path, "xlsx")
-    assert e.value.code == "invalid_arguments"
+    for kind in ("xlsx", ["docx"]):
+        with pytest.raises(DocumentError) as e:
+            extract(path, kind)
+        assert e.value.code == "invalid_arguments"
 
 
 def test_extract_unsupported_file(tmp_path):
