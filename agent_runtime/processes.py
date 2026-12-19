@@ -96,13 +96,14 @@ def harmless_exit(command, code, stderr_empty):
     """A note when a nonzero exit code means no match or success with info, else None.
 
     Told by the program's name (argv[0], or a string command's first word when the
-    string chains nothing): rg, grep, findstr exit 1 with empty stderr; robocopy 1..7;
-    git diff --exit-code/--quiet and git grep exit 1.
+    string chains nothing outside quotes): rg, grep, findstr exit 1 with empty stderr;
+    robocopy 1..7; git diff --exit-code/--quiet and git grep exit 1.
     """
     if not code:
         return None
     if isinstance(command, str):
-        if any(op in command for op in ("|", ";", "&&", "||")):
+        # |, ||, &&, ;, & or a line break outside quotes: the code is the chain's last command's.
+        if re.search(r"[|;&\n]", re.sub(r"\"[^\"]*\"|'[^']*'", "", command.strip())):
             return None
         try:
             words = [word.strip("\"'") for word in shlex.split(command, posix=False)]
@@ -121,8 +122,8 @@ def harmless_exit(command, code, stderr_empty):
     if name == "git" and code == 1:
         rest = words[1:]
         while rest and rest[0].startswith("-"):
-            # -C and -c take a value.
-            rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
+            # These take a value as the next word.
+            rest = rest[2:] if rest[0] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else rest[1:]
         if rest and rest[0] == "diff" and ("--exit-code" in rest or "--quiet" in rest):
             return "exit code 1: differences found"
         if rest and rest[0] == "grep":

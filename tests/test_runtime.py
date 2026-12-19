@@ -6154,6 +6154,32 @@ def test_process_status_gives_no_note_while_its_pumps_still_read(tmp_path, monke
     assert done["exit_code"] and "note" not in done, done
 
 
+def test_harmless_exit_sees_chains_only_outside_quotes(tmp_path):
+    from agent_runtime.processes import harmless_exit
+    assert harmless_exit('rg "a|b" f', 1, True) == "exit code 1: no matches"
+    assert harmless_exit("rg 'x;y&z' f", 1, True) == "exit code 1: no matches"
+    # A line break or a lone & starts another command, whose exit code it is.
+    assert harmless_exit("rg foo f\nexit 1", 1, True) is None
+    assert harmless_exit("rg foo f & exit 1", 1, True) is None
+    assert harmless_exit('rg "foo" f|more', 1, True) is None
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hay\n")
+    out = server.cap.execute(f'{GREP} "a|b" a.txt')
+    assert out["success"] is True and out["exit_code"] == 1 and "no matches" in out["note"], out
+
+
+def test_harmless_exit_skips_git_options_and_their_values():
+    from agent_runtime.processes import harmless_exit
+    grep = "exit code 1: no matches"
+    assert harmless_exit(["git", "-C", "repo", "-c", "core.pager=cat", "grep", "needle"], 1, False) == grep
+    assert harmless_exit(["git", "-c", "x=y", "diff", "--quiet"], 1, False) == "exit code 1: differences found"
+    for option in ("--git-dir", "--work-tree", "--namespace"):
+        assert harmless_exit(["git", option, "x", "grep", "needle"], 1, False) == grep, option
+        assert harmless_exit(["git", f"{option}=x", "grep", "needle"], 1, False) == grep, option
+        # The value is not the subcommand, even when it reads like one.
+        assert harmless_exit(["git", option, "grep", "log"], 1, False) is None, option
+
+
 def _read_all_lines(server, pid, **args):
     """Pages of a filtered process read, from 0 until more is false."""
     pages, after = [], 0
