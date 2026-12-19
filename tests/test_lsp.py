@@ -537,7 +537,7 @@ class Clock:
 
 def touch(path, text="x = 1\n"):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode("utf-8"))  # no \r\n on Windows
     return path
 
 
@@ -638,3 +638,94 @@ def test_loading_while_a_token_is_open_then_ready_after_ready_timeout(manager, t
     assert r["status"] == "starting" and r["progress"] == "Indexing: 3/9"
     clock.now = spec.ready_timeout + 1  # some servers never end a token
     assert m.ensure(f)["status"] == "ok"
+
+
+def test_idle_stop_closes_in_the_background(manager, tmp_path):
+    clock = Clock()
+    spec = fake_spec(tmp_path, delays={"shutdown": 1})
+    spec.idle_timeout = 60
+    m = manager({"python": spec}, clock=clock)
+    f = touch(tmp_path / "a.py")
+    ok(m, f)
+    clock.now = 59
+    m.reap()
+    assert m.status()[0]["state"] == "ready"
+    clock.now = 61
+    started = time.monotonic()
+    m.reap()
+    assert time.monotonic() - started < 0.5  # close() runs on its own thread
+    assert (m.status()[0]["state"], m.status()[0]["pid"]) == ("stopped", None)
+    wait_until(lambda: logged(tmp_path, "exit"))
+    assert m.ensure(f)["status"] == "starting"  # the next use starts it again
+
+
+# --- document sync ---
+
+def doc_events(tmp_path):
+    return [(e["method"].split("/")[1], e["params"]["textDocument"].get("version"))
+            for e in read_log(tmp_path) if e.get("method", "").startswith("textDocument/did")]
+
+
+def test_sync_opens_once_then_changes_and_saves(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)})
+    f = touch(tmp_path / "a.py", "\ufeffx = 1\n")
+    wait_until(lambda: m.sync(f)["status"] == "ok")
+    assert m.sync(f)["version"] == 1  # unchanged: nothing sent
+    touch(f, "x = 2\n")
+    assert m.sync(f)["version"] == 2
+    wait_until(lambda: len(doc_events(tmp_path)) == 3)
+    assert doc_events(tmp_path) == [("didOpen", 1), ("didChange", 2), ("didSave", None)]
+    opened = logged(tmp_path, "textDocument/didOpen")[0]["params"]["textDocument"]
+    assert opened == {"uri": lsp.path_to_uri(f), "languageId": "python", "version": 1, "text": "x = 1\n"}
+    assert logged(tmp_path, "textDocument/didChange")[0]["params"]["contentChanges"] == [{"text": "x = 2\n"}]
+
+
+def test_language_ids_by_extension(manager, tmp_path):
+    ts = touch(tmp_path / "ts5" / "tsserver.js", "")
+    spec = fake_spec(tmp_path, "typescript", [".ts", ".tsx", ".js", ".jsx"])
+    m = manager({"typescript": spec}, tsserver=str(ts))
+    for name in ("a.ts", "b.tsx", "c.js", "d.jsx"):
+        f = touch(tmp_path / name, "let x = 1\n")
+        wait_until(lambda: m.sync(f)["status"] == "ok")
+    wait_until(lambda: len(logged(tmp_path, "textDocument/didOpen")) == 4)
+    assert [e["params"]["textDocument"]["languageId"] for e in logged(tmp_path, "textDocument/didOpen")] == [
+        "typescript", "typescriptreact", "javascript", "javascriptreact"]
+
+
+def test_least_recently_used_documents_are_closed(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)}, max_open=2)
+    a, b, c = (touch(tmp_path / n) for n in ("a.py", "b.py", "c.py"))
+    wait_until(lambda: m.sync(a)["status"] == "ok")
+    for f in (b, a, c):  # b is now the least recent
+        m.sync(f)
+    wait_until(lambda: logged(tmp_path, "textDocument/didClose"))
+    assert [e["params"]["textDocument"]["uri"] for e in logged(tmp_path, "textDocument/didClose")] == [
+        lsp.path_to_uri(b)]
+    assert m.status()[0]["open_docs"] == 2
+
+
+def test_set_text_pushes_memory_text_then_sync_rereads_disk(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)})
+    f = touch(tmp_path / "a.py", "x = 1\n")
+    ok(m, f)
+    assert m.set_text(f, "x = 'a'\n")["version"] == 1
+    assert m.set_text(f, "x = 'b'\n")["version"] == 2
+    assert m.document(f)["text"] == "x = 'b'\n" and m.document(f)["version"] == 2
+    assert m.sync(f)["version"] == 3
+    wait_until(lambda: len(doc_events(tmp_path)) == 4)
+    assert doc_events(tmp_path) == [("didOpen", 1), ("didChange", 2), ("didChange", 3), ("didSave", None)]
+    assert logged(tmp_path, "textDocument/didOpen")[0]["params"]["textDocument"]["text"] == "x = 'a'\n"
+    assert [e["params"]["contentChanges"][0]["text"] for e in logged(tmp_path, "textDocument/didChange")] == [
+        "x = 'b'\n", "x = 1\n"]
+    assert f.read_text() == "x = 1\n"
+
+
+def test_deleted_file_is_closed_and_refused(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)})
+    f = touch(tmp_path / "a.py")
+    wait_until(lambda: m.sync(f)["status"] == "ok")
+    f.unlink()
+    with pytest.raises(lsp.LspInputError, match="cannot read"):
+        m.sync(f)
+    wait_until(lambda: logged(tmp_path, "textDocument/didClose"))
+    assert m.document(f) is None

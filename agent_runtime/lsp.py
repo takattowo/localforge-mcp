@@ -3,6 +3,7 @@
 LspManager runs one LspClient per (language, root): lazy start, idle stop, crash restart,
 document sync and the query operations.
 """
+import hashlib
 import itertools
 import json
 import os
@@ -634,6 +635,10 @@ class LspClient:
 
 # --- the server manager: one client per (language, root), started on first use ---
 
+LANGUAGE_IDS = {".py": "python", ".pyi": "python", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript",
+                ".tsx": "typescriptreact", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+                ".jsx": "javascriptreact", ".cs": "csharp"}
+
 class LspInputError(ValueError):
     """A request refused before any server is asked: bad position, missing file, nothing to pick a server."""
 
@@ -866,3 +871,80 @@ class LspManager:
                 "stderr": list(client.stderr)[-5:] if client else s.stderr,
                 "pull_diagnostics": bool(client and client.pull_diagnostics)})
         return out
+
+    # --- documents ---
+
+    def sync(self, path, wait=0):
+        """Bring the server's copy of path up to date with the disk; the result carries its version."""
+        return self._run(path, wait, self._read(path), lambda s, text: {"version": self._push(s, path, text, True)})
+
+    def set_text(self, path, text, wait=0):
+        """Push text as path's content without reading or writing the disk; a later sync rereads the disk."""
+        return self._run(path, wait, text, lambda s, text: {"version": self._push(s, path, text, False)})
+
+    def document(self, path):
+        """A copy of path's open-document record {uri, version, hash, text, last_used}, or None."""
+        key = _key(path)
+        with self._lock:
+            for s in self._servers.values():
+                if key in s.docs:
+                    return dict(s.docs[key])
+        return None
+
+    def _read(self, path):
+        """path's text as servers see it (UTF-8, BOM stripped); when unreadable, close it where open and refuse."""
+        try:
+            return Path(path).read_bytes().decode("utf-8-sig", "replace")
+        except OSError as e:
+            key = _key(path)
+            with self._lock:
+                for s in self._servers.values():
+                    if s.docs.pop(key, None) is not None and s.client is not None:
+                        try:
+                            s.client.notify("textDocument/didClose", {"textDocument": {"uri": path_to_uri(path)}})
+                        except LspError:
+                            pass
+            raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
+
+    def _push(self, s, path, text, save):
+        """Open or update path on s's server with text (didSave too when save); returns the version."""
+        uri = path_to_uri(path)
+        key = uri_key(uri)
+        digest = hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+        with self._lock:
+            client, doc = s.client, s.docs.get(key)
+            if client is None:
+                raise LspError("dead", "the server stopped")
+            if doc is None:
+                language_id = LANGUAGE_IDS.get(Path(path).suffix.lower(), s.language)
+                client.notify("textDocument/didOpen", {"textDocument": {
+                    "uri": uri, "languageId": language_id, "version": 1, "text": text}})
+                doc = s.docs[key] = {"uri": uri, "version": 1, "hash": digest, "text": text}
+                while len(s.docs) > self.max_open:
+                    _, old = s.docs.popitem(last=False)
+                    client.notify("textDocument/didClose", {"textDocument": {"uri": old["uri"]}})
+            elif doc["hash"] != digest:
+                doc.update(version=doc["version"] + 1, hash=digest, text=text)
+                client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": doc["version"]},
+                                                         "contentChanges": [{"text": text}]})
+                if save:
+                    client.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
+            doc["last_used"] = self.clock()
+            s.docs.move_to_end(key)
+            return doc["version"]
+
+    def _run(self, path, wait, text, work):
+        """Get path's ready server, then work(server, text) -> result fields; server errors become a status."""
+        s, early = self._acquire(path, wait)
+        if early:
+            return early
+        result = {"status": "ok", "language": s.language, "root": str(s.root)}
+        try:
+            result.update(work(s, text))
+        except LspError as e:
+            if e.kind == "dead":  # restart once, or failed: see _check_crash
+                _, early = self._acquire(path)
+                return early or {**result, "status": "error", "message": e.message}
+            result.update(status="timeout" if e.kind == "timeout" else "error", message=e.message)
+        s.last_used = self.clock()
+        return result
