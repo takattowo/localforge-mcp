@@ -1207,7 +1207,7 @@ class Capabilities:
         if action == "get":
             return self._workspace_info()
         if action == "set_cwd":
-            resolved = self.paths.resolve(path, access="read", must_exist=True)
+            resolved = self.paths.resolve(path, cwd=self.cwd, access="read", must_exist=True)
             if not resolved.is_dir():
                 raise RuntimeFault("not_directory", f"Not a directory: {resolved}")
             with self._cwd_lock:

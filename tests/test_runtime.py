@@ -3599,6 +3599,15 @@ def test_search_context_numbered_and_per_file(tmp_path, request, engine):
     assert all(Path(r["path"]).is_absolute() for r in server.cap.search("hit", path="..")["results"])
 
 
+def test_set_cwd_resolves_a_relative_path_against_the_cwd(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "sub" / "inner").mkdir(parents=True)
+    (tmp_path / "inner").mkdir()
+    server.cap.workspace("set_cwd", "sub")
+    server.cap.workspace("set_cwd", "inner")
+    assert Path(server.cap.cwd) == (tmp_path / "sub" / "inner").resolve()
+
+
 def test_commands_resolve_cwd_against_runtime_cwd(tmp_path):
     server = make(tmp_path)
     (tmp_path / "sub" / "inner").mkdir(parents=True)
@@ -6447,18 +6456,20 @@ def test_an_idle_stop_that_raises_while_the_process_runs_does_not_wait_on_its_pu
     def broken(item, force):
         item.pumps = [p if isinstance(p, _RecordedPump) else _RecordedPump(p, joins) for p in item.pumps]
         raise OSError("taskkill missing")
-    monkeypatch.setattr(server.processes, "_stop", broken)
-    pid = server.processes.start([sys.executable, "-c", SILENT], idle_timeout=1)["process_id"]
+    pid = None
     try:
-        deadline = time.monotonic() + 20
-        while "stop_error" not in server.processes.status(pid) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        status = server.processes.status(pid)
-        # A live process never ends its pumps: waiting on them only delays the stop_error.
-        assert status["state"] == "running" and "taskkill missing" in status["stop_error"] and not joins, (status, joins)
+        with monkeypatch.context() as patch:  # undone before the real stop below
+            patch.setattr(server.processes, "_stop", broken)
+            pid = server.processes.start([sys.executable, "-c", SILENT], idle_timeout=1)["process_id"]
+            deadline = time.monotonic() + 20
+            while "stop_error" not in server.processes.status(pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            status = server.processes.status(pid)
+            # A live process never ends its pumps: waiting on them only delays the stop_error.
+            assert status["state"] == "running" and "taskkill missing" in status["stop_error"] and not joins, (status, joins)
     finally:
-        monkeypatch.undo()
-        server.processes.stop(pid, True)
+        if pid:
+            server.processes.stop(pid, True)
 
 
 def test_execute_whose_idle_stop_is_still_running_keeps_the_command_as_a_process(tmp_path, monkeypatch):
