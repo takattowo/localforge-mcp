@@ -27,6 +27,7 @@ else:
 
 ACTIONS = frozenset({"write", "replace_text", "multi_edit", "apply_patch", "delete", "move_source",
                      "move_destination", "copy_destination", "restore"})
+MOVES = ("move_source", "move_destination")
 CHUNK = 1 << 20
 # Saves between automatic prunes.
 PRUNE_EVERY = 200
@@ -537,6 +538,13 @@ class CheckpointStore:
             raise CheckpointError("restore_failed", f"{parent} is a file, not a folder, so {path} can't be "
                                   "put back; nothing was restored")
 
+    def _unchanged(self, target, current):
+        """True if restoring target would change nothing: its file already matches (both None
+        means no file either way). A move touches two files, so every one of them must match."""
+        if target["action"] in MOVES:
+            return all(_hash_file(e["path"]) == e["sha256"] for e in self._firsts(target["group"]).values())
+        return target["sha256"] == current
+
     def undo(self, path):
         """Revert the newest change of path not yet undone, an explicit restore included; again
         steps further back. Checkpoints whose restore would change nothing are skipped."""
@@ -551,7 +559,7 @@ class CheckpointStore:
             skipped, revived, i = [], [], 0
             while i < len(queue):
                 target = queue[i]
-                if target["sha256"] != current:  # both None means no file either way
+                if not self._unchanged(target, current):
                     break
                 skipped.append(target["id"])
                 if target["action"] == "restore":
@@ -564,7 +572,7 @@ class CheckpointStore:
             else:
                 raise CheckpointError("not_found", f"nothing to undo: every checkpoint of {path} matches it as it is now")
             # A move is undone whole: its source comes back and its destination goes.
-            moved = target["action"] in ("move_source", "move_destination")
+            moved = target["action"] in MOVES
             targets = list(self._firsts(target["group"]).values()) if moved else [target]
         return {**self._restore(targets, skipped, revived), "undone": target["id"]}
 

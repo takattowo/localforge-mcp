@@ -846,3 +846,13 @@ def test_undo_of_a_restore_whose_marks_were_lost_still_steps_back(store, work, m
     monkeypatch.undo()
     assert store.undo(f)["undone"] == e2["id"] and f.read_bytes() == b"v1"
     assert store.undo(f)["undone"] == e1["id"] and f.read_bytes() == b"v0"
+
+
+def test_undo_of_a_move_that_stopped_halfway_finishes_it(store, work):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"moved")
+    move(store, a, b)
+    a.write_bytes(b"moved")  # an undo wrote the source back, then died before deleting the destination
+    result = store.undo(a)
+    assert a.read_bytes() == b"moved" and not b.exists()
+    assert sorted(r["result"] for r in result["restored"]) == ["deleted", "unchanged"]
