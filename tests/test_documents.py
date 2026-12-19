@@ -7,6 +7,7 @@ import pytest
 
 from agent_runtime import documents
 from agent_runtime.documents import DocumentError, detect, extract
+from test_runtime import make
 
 
 @pytest.fixture(autouse=True)
@@ -90,10 +91,13 @@ def test_detect_docx_by_content_not_name(tmp_path):
     assert detect(path) == "docx"
 
 
+_PPT_ZIP = {".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"}
+
+
 @pytest.mark.parametrize("name, first", [("t" + ext, "other/x.xml") for ext in sorted(documents._ZIP_EXT)]
                          + [("t.bin", "customXml/item1.xml")])
 def test_detect_office_zip_with_a_custom_xml_first_member_or_a_template_extension(tmp_path, name, first):
-    pptx = name.startswith("t.p")  # .ppt*, .pot*, .pps*
+    pptx = os.path.splitext(name)[1] in _PPT_ZIP
     main = {"ppt/presentation.xml": "<x/>"} if pptx else {"word/document.xml": "<x/>"}
     path = zipped(tmp_path / name, {first: "<x/>", "[Content_Types].xml": CONTENT_TYPES, **main})
     assert detect(path) == ("pptx" if pptx else "docx")
@@ -101,12 +105,17 @@ def test_detect_office_zip_with_a_custom_xml_first_member_or_a_template_extensio
 
 def test_detect_none_for_a_non_office_zip_with_a_custom_xml_first_member(tmp_path):
     from agent_runtime.errors import RuntimeFault
-    from test_runtime import make
     zipped(tmp_path / "a.jar", {"customXml/i.xml": "<x/>", "META-INF/MANIFEST.MF": "x"})
     assert detect(str(tmp_path / "a.jar")) is None
     with pytest.raises(RuntimeFault) as fault:  # a plain read still refuses it as binary
         make(tmp_path).cap.filesystem("read", "a.jar")
     assert fault.value.code == "binary_file"
+
+
+def test_detect_none_for_a_workbook_zip_with_a_custom_xml_first_member(tmp_path):
+    path = zipped(tmp_path / "b.jar", {"customXml/i.xml": "<x/>", "[Content_Types].xml": CONTENT_TYPES,
+                                       "xl/workbook.xml": "<workbook/>"})
+    assert detect(path) is None
 
 
 def test_detect_pdf_header(tmp_path):
@@ -170,6 +179,16 @@ def test_ole_office_file_is_unsupported_with_advice(tmp_path):
 
 @pytest.mark.parametrize("ext", sorted(documents._ZIP_EXT))
 def test_a_password_protected_office_template_gets_the_ole_advice(tmp_path, ext):
+    p = tmp_path / ("locked" + ext)
+    p.write_bytes(OLE)
+    assert detect(str(p)) == "ole"
+    with pytest.raises(DocumentError) as e:
+        extract(str(p))
+    assert e.value.code == "unsupported" and "save it without a password" in e.value.message
+
+
+@pytest.mark.parametrize("ext", [".dot", ".pot", ".pps"])
+def test_a_legacy_office_template_gets_the_ole_advice(tmp_path, ext):
     p = tmp_path / ("locked" + ext)
     p.write_bytes(OLE)
     assert detect(str(p)) == "ole"
