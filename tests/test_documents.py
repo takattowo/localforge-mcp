@@ -99,6 +99,16 @@ def test_detect_office_zip_with_a_custom_xml_first_member_or_a_template_extensio
     assert detect(path) == ("pptx" if pptx else "docx")
 
 
+def test_detect_none_for_a_non_office_zip_with_a_custom_xml_first_member(tmp_path):
+    from agent_runtime.errors import RuntimeFault
+    from test_runtime import make
+    zipped(tmp_path / "a.jar", {"customXml/i.xml": "<x/>", "META-INF/MANIFEST.MF": "x"})
+    assert detect(str(tmp_path / "a.jar")) is None
+    with pytest.raises(RuntimeFault) as fault:  # a plain read still refuses it as binary
+        make(tmp_path).cap.filesystem("read", "a.jar")
+    assert fault.value.code == "binary_file"
+
+
 def test_detect_pdf_header(tmp_path):
     p = tmp_path / "a.dat"
     p.write_bytes(b"%PDF-1.4\n%%EOF\n")
