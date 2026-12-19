@@ -144,6 +144,20 @@ def test_unreadable_files_keep_the_page_complete(tmp_path, monkeypatch):
 
 
 @ENGINES
+def test_max_per_file_flags_the_file_the_spread_limit_stops_in(tmp_path, request, engine):
+    # 6 x 7 + 3 = 45 kept before c.txt; the spread limit (10 x 5 = 50) stops after 5 of its 12.
+    pick(request, engine)
+    server = make(tmp_path)
+    for n in range(1, 7):
+        (tmp_path / f"a{n}.txt").write_text("hit\n" * 7)
+    (tmp_path / "b.txt").write_text("hit\n" * 3)
+    (tmp_path / "c.txt").write_text("hit\n" * 12)
+    out = server.call("search", {"query": "hit", "max_per_file": 7, "max_results": 10})
+    flags = {e["path"]: e.get("more_in_file", False) for e in out["results"]}
+    assert flags["c.txt"] is True and not any(flags[p] for p in flags if p != "c.txt"), flags
+
+
+@ENGINES
 def test_multiline_block_keeps_its_blank_last_line(tmp_path, request, engine):
     # Only the block's own line break goes: a match ending in an empty line ends on that line.
     pick(request, engine)

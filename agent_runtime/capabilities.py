@@ -2832,7 +2832,8 @@ class Capabilities:
                     if not text or text.endswith("\n"):
                         lines.pop()
                     kept = in_file = 0
-                    for number, end, line in Capabilities._python_hits(text, lines, pattern, query, case_sensitive, multiline):
+                    hits = iter(Capabilities._python_hits(text, lines, pattern, query, case_sensitive, multiline))
+                    for number, end, line in hits:
                         if per_file and in_file >= per_file:
                             more.add(str(item))
                             break
@@ -2846,6 +2847,9 @@ class Capabilities:
                         # Stopped early only when a match is left out.
                         if len(results) >= limit:
                             stopped = True
+                            # ripgrep (-m per_file + 1) still sees this file's match past the cap: look for it too.
+                            if per_file and in_file + sum(1 for _ in zip(range(per_file + 1 - in_file), hits)) > per_file:
+                                more.add(str(item))
                             break
                         kept += 1
                         entry = {"path": str(item), "line": number, "text": _cap_line(line)}
