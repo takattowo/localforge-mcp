@@ -3,7 +3,6 @@
 The filesystem tool's hooks (edit checks, read warm-up, change notices) live here too; none of them may fail
 or hold up the call it serves beyond the manager's own budget.
 """
-import os
 import threading
 import time
 from pathlib import Path
@@ -119,22 +118,18 @@ class LspBridge:
         try:
             if not Path(path).is_dir():
                 return [""], False, None
-            found, seen, end = [], 0, time.monotonic() + WALK_SECONDS
-            for dirpath, dirnames, filenames in os.walk(path):
-                dirnames[:] = sorted(d for d in dirnames if d.lower() not in repomap.SKIP_DIRS
-                                     and not repomap._is_link(os.path.join(dirpath, d)))
-                seen += 1
-                for name in sorted(filenames):
-                    if seen > MAX_FOLDER_WALK or time.monotonic() > end:
+            found, walked, end = [], [0, False], time.monotonic() + WALK_SECONDS
+
+            def over():  # the entry cap and the time cap, counted by iter_files for every folder and file
+                walked[1] = walked[1] or walked[0] > MAX_FOLDER_WALK or time.monotonic() > end
+                walked[0] += 1
+                return walked[1]
+            for rel in repomap.iter_files(path, on_entry=over):
+                if Path(rel).suffix.lower() in self._extensions:
+                    if len(found) >= MAX_FOLDER_FILES:
                         return found, True, None
-                    seen += 1
-                    if Path(name).suffix.lower() in self._extensions:
-                        if len(found) >= MAX_FOLDER_FILES:
-                            return found, True, None
-                        found.append(os.path.relpath(os.path.join(dirpath, name), path))
-                if seen > MAX_FOLDER_WALK or time.monotonic() > end:
-                    return found, True, None
-            return found, False, None
+                    found.append(rel)
+            return found, walked[1], None
         except Exception as e:  # noqa: BLE001 - reported by notify; the call goes on
             return [], False, e
 

@@ -956,3 +956,35 @@ def test_walk_files_does_not_follow_a_junction_loop(tmp_path):
     names = walk_files(str(tmp_path))
     assert time.monotonic() - start < 5  # a loop that never ends is what this catches, not speed
     assert len(names) == 100 and not any(name.startswith("loop") for name in names)
+
+
+def _walk_tree(tmp_path):
+    write(tmp_path, {"a/x.py": "x = 1\n", "a/y.py": "y = 1\n", "b/z.py": "z = 1\n", "node_modules/n.py": "n = 1\n"})
+    return [os.path.join("a", "x.py"), os.path.join("a", "y.py"), os.path.join("b", "z.py")]
+
+
+def test_iter_files_default_walk_is_unchanged(tmp_path):
+    from agent_runtime.repomap import iter_files, walk_files
+    want = _walk_tree(tmp_path)
+    assert list(iter_files(str(tmp_path))) == want == walk_files(str(tmp_path))  # node_modules is pruned
+
+
+def test_iter_files_calls_on_entry_once_per_folder_and_file_visited(tmp_path):
+    from agent_runtime.repomap import iter_files
+    _walk_tree(tmp_path)
+    calls = []
+    list(iter_files(str(tmp_path), on_entry=lambda: calls.append(1)))  # a hook that returns None never stops it
+    assert len(calls) == 6  # the root, a and b, then x, y and z; the pruned node_modules is never visited
+
+
+def test_iter_files_stops_when_on_entry_returns_true(tmp_path):
+    from agent_runtime.repomap import iter_files
+    want = _walk_tree(tmp_path)
+    seen = []
+
+    def stop_at_the_fourth():
+        seen.append(1)
+        return len(seen) == 4  # the root, a, x.py, then y.py: it is not yielded
+
+    assert list(iter_files(str(tmp_path), on_entry=stop_at_the_fourth)) == want[:1]
+    assert len(seen) == 4  # and nothing after it was visited
