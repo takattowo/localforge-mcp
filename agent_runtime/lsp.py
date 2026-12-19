@@ -1424,20 +1424,25 @@ class LspManager:
     def _push_fresh(self, s, client, doc, want, deadline):
         """The last push for the wanted version after the mark; pushes are collected for 0.5 s after the first."""
         key, version, mark, diag = uri_key(doc["uri"]), want["version"], want["mark"], doc.get("diag")
+        own, settle = want["own"], s.spec.diag_settle
         record = {"version": version, "text": want["text"], "epoch": want["epoch"]}
 
         def final():  # pure: runs under the client lock
             e = client.diagnostics.get(key)
-            if not e or e["seq"] <= mark["seq"] or e["version"] not in (None, version):
+            if not e or e["version"] not in (None, version):
                 return None
-            return e if e["diagnostics"] or not client.progress_active() else None  # [] while busy: not yet
+            if e["seq"] > mark["seq"]:
+                return e if e["diagnostics"] or not client.progress_active() else None  # [] while busy: not yet
+            # Another file changed last. Push servers publish again only the files a change affects, so once
+            # that has settled, this file's set from after its own change still holds.
+            return e if mark is not own and e["seq"] > own["seq"] and self.clock() >= mark["at"] + settle else None
         best = client.wait_for(final, max(0, deadline - self.clock()))
         if not best:
             e = client.diagnostics.get(key)
             return {**record, "items": e["diagnostics"] if e else (diag or {}).get("items", []),
                     "fresh": False, "at": self.clock()}, False
         first = not (diag and diag["fresh"] and diag["version"] == version and diag["epoch"] == want["epoch"])
-        if first:  # the first look at this version and epoch
+        if first and best["seq"] > mark["seq"]:  # the first look at this version and epoch, with a new push
             end, seen = min(deadline, self.clock() + 0.5), best["seq"]
             while self.clock() < end:
                 e = client.wait_for(lambda: (client.diagnostics.get(key) or {}).get("seq", 0) > seen

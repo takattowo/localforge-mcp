@@ -1688,6 +1688,19 @@ def test_two_checks_in_a_row_on_one_file_use_the_cache(manager, tmp_path):
     assert read_log(tmp_path)[sent]["method"] == "textDocument/didChange"  # no baseline fetch before it
 
 
+def test_a_push_re_baseline_falls_back_for_a_file_not_published_again(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path, pull=False)})  # it publishes only the file that changed
+    ok(m, a)
+    m.sync(b)
+    assert m.diagnostics(a)["status"] == "ok"
+    touch(b, "y\n")
+    m.sync(b)  # the epoch moves: a's baseline needs a fresh set, and no push for a comes
+    touch(a, "E1\nE2\n")
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["new_count"], r["error_count"]) == ("ok", 1, 2)
+
+
 def test_check_edit_without_a_cached_baseline(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\nE2\n")
     m = manager({"python": lint_spec(tmp_path)})
