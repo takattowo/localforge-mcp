@@ -6,7 +6,7 @@ LocalForge MCP applies application-level policy before its dedicated tools touch
 
 Use a dedicated low-privilege Windows account, VM, container, AppContainer, or restricted token if untrusted agent output or repository content is in scope. Use Windows Firewall or a controlled proxy for enforceable network restrictions.
 
-Existing symlinks and junctions are resolved before policy checks. A check-to-use race remains possible if another process can replace a path with a reparse point between validation and access.
+Existing symlinks and junctions are resolved before policy checks. `delete` and `move` refuse a link as their target, so they never act on the folder it points to. A check-to-use race remains possible if another process can replace a path with a reparse point between validation and access.
 
 Saved output: oversized `execute` output and tool results are written to `spill_dir` (default: a per-config folder under `%TEMP%\localforge-results`), even in `READ_ONLY` mode, and that folder is added to the read roots. Saved files can hold anything a tool returned, so do not point two configs with different policies at the same `spill_dir`. `denied_paths` still apply inside it.
 
