@@ -209,3 +209,28 @@ def test_map_does_not_follow_a_junction_out_of_the_read_roots(tmp_path):
     subprocess.run(["cmd", "/c", "mklink", "/J", str(repo / "link"), str(outside)], check=True, capture_output=True)
     result = _map(make(tmp_path / "roots"), repo)
     assert "far_function" not in result["text"]
+
+
+def _parsed(server, repo, calls):
+    return [_map(server, repo)["files_parsed"] for _ in range(calls)]
+
+
+def test_parsed_files_are_cached_per_server(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    assert _parsed(make(tmp_path), repo, 2) == [2, 0]
+    assert _parsed(make(tmp_path), repo, 1) == [2]
+
+
+def test_the_cache_is_cleared_past_repo_map_cache_files(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    # Two entries: over a cap of 1, so each call starts empty; a cap of 2 keeps them; 0 turns the cache off.
+    assert _parsed(make(tmp_path, repo_map_cache_files=1), repo, 3) == [2, 2, 2]
+    assert _parsed(make(tmp_path, repo_map_cache_files=2), repo, 3) == [2, 0, 0]
+    assert _parsed(make(tmp_path, repo_map_cache_files=0), repo, 2) == [2, 2]
+
+
+def test_parallel_maps_of_one_repo_parse_it_once(tmp_path):
+    repo = _many(tmp_path / "many", files=40)
+    call = {"tool": "workspace", "arguments": {"action": "map", "path": str(repo)}}
+    results = make(tmp_path).call("batch", {"calls": [call] * 4})["results"]
+    assert sum(r["result"]["files_parsed"] for r in results) == 40

@@ -1102,6 +1102,9 @@ class Capabilities:
         self._path_locks = [threading.Lock() for _ in range(PATH_LOCK_STRIPES)]
         self._git_lock = threading.Lock()
         self._git_root_cache = (None, None, 0.0)
+        # workspace map: parsed files by (path, mtime, size), for every chat; maps run one at a time, so a
+        # parallel map of the same repo waits and reuses the parse.
+        self._repomap_cache, self._repomap_lock = {}, threading.Lock()
         self.store = store
         # Oversized outputs are saved here so the reply can stay
         # small. The folder is added to the read roots so the agent
@@ -1189,10 +1192,16 @@ class Capabilities:
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         budget = max(100, min(8000, int(1000 if budget_tokens is None else budget_tokens)))
         files, refused = self._repo_map_files(root)
-        result = repomap.build_map(root, files=files, budget_tokens=budget, focus=focus,
-                                   max_files=int(self.cfg.repo_map_max_files),
-                                   max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
-                                   time_budget_seconds=int(self.cfg.repo_map_time_budget_seconds))
+        limit = int(self.cfg.repo_map_cache_files)
+        with self._repomap_lock:
+            # Stale versions of changed files stay in the cache, so it is emptied once past the cap.
+            if len(self._repomap_cache) > limit:
+                self._repomap_cache.clear()
+            result = repomap.build_map(root, files=files, budget_tokens=budget, focus=focus,
+                                       max_files=int(self.cfg.repo_map_max_files),
+                                       max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
+                                       time_budget_seconds=int(self.cfg.repo_map_time_budget_seconds),
+                                       cache=self._repomap_cache if limit else None)
         result["root"] = str(root)
         if refused:
             result["notes"].append(f"left out {refused} files the read policy refuses")
