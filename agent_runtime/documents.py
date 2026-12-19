@@ -182,7 +182,9 @@ _BREAK = object()  # an explicit page break in a stream of paragraph text
 _SOFT = object()   # Word's rendered page break: a new page only if this one has something on it
 _PIC = object()    # a picture: content on the page, though not text
 _WRAP = {"ins", "hyperlink", "smartTag", "sdt", "sdtContent", "fldSimple", "moveTo", "customXml"}
-_BLOCK = {"body", "sdt", "sdtContent", "ins", "moveTo", "customXml"}  # never del or moveFrom
+_CONTAINERS = ("sdt", "sdtContent", "customXml", "ins", "moveTo")  # walked through; never del or moveFrom
+_SKIP = ("Fallback", "del", "moveFrom")  # mc:Fallback copies the Choice; the others are deleted text
+_BLOCK = ("body",) + _CONTAINERS
 # Symbol-font glyphs in the private use area, by (font, char)
 _SYMBOLS = {("wingdings", 0xF0FC): "\u2713", ("wingdings", 0xF0FB): "\u2717", ("symbol", 0xF0B7): "\u2022"}
 _STYLE = re.compile(r"heading\s*([1-9])", re.I)
@@ -236,10 +238,10 @@ def _math(el):
     return "".join(t.text or "" for t in el.iter() if _local(t) == "t")
 
 
-def _textboxes(el):  # skips mc:Fallback, a copy of the Choice
+def _textboxes(el):
     for c in el:
         t = _local(c)
-        if t == "Fallback":
+        if t in _SKIP:
             continue
         if t == "txbxContent":
             yield c
@@ -255,8 +257,30 @@ def _cell_paras(el):
             yield c
             for box in _textboxes(c):
                 yield from _cell_paras(box)
-        elif t not in ("Fallback", "del", "moveFrom"):
+        elif t not in _SKIP:
             yield from _cell_paras(c)
+
+
+def _children(el, tag):
+    """el's children called tag, also those inside content controls and insertions."""
+    for c in el:
+        t = _local(c)
+        if t == tag:
+            yield c
+        elif t in _CONTAINERS:
+            yield from _children(c, tag)
+
+
+def _sectprs(parent):
+    """Paragraph sectPrs in the order _docx_walk meets them, so section numbers line up."""
+    for el in parent:
+        t = _local(el)
+        if t == "p":
+            yield from (c for ppr in el if _local(ppr) == "pPr" for c in ppr if _local(c) == "sectPr")
+            for box in _textboxes(el):
+                yield from _sectprs(box)
+        elif t in _BLOCK:
+            yield from _sectprs(el)
 
 
 def _paragraph_prefix(p):
@@ -345,16 +369,14 @@ def _docx_walk(parent, out):
             if ppr is not None and any(_local(c) == "sectPr" for c in ppr):
                 out.end_section()
         elif tag == "tbl":
-            for tr in el:
-                if _local(tr) == "tr":
-                    # Word's marker (or a break) in a row: the row starts the next page
-                    if any(_local(x) == "lastRenderedPageBreak" or (_local(x) == "br" and _attr(x, "type") == "page")
-                           for x in tr.iter()):
-                        out.new_page(soft=True)
-                    cells = [_cell(" ".join(_flat(p) for p in _cell_paras(tc)))
-                             for tc in tr if _local(tc) == "tc"]
-                    if cells:
-                        out.line("| " + " | ".join(cells) + " |")
+            for tr in _children(el, "tr"):
+                # Word's marker (or a break) in a row: the row starts the next page
+                if any(_local(x) == "lastRenderedPageBreak" or (_local(x) == "br" and _attr(x, "type") == "page")
+                       for x in tr.iter()):
+                    out.new_page(soft=True)
+                cells = [_cell(" ".join(_flat(p) for p in _cell_paras(tc))) for tc in _children(tr, "tc")]
+                if cells:
+                    out.line("| " + " | ".join(cells) + " |")
         elif tag in ("oMath", "oMathPara"):
             text = _math(el).strip()
             if text:
@@ -385,7 +407,7 @@ def _docx(path, stack):
     zf = stack.enter_context(_open_zip(path))
     root = _xml(zf, "word/document.xml")
     body = next((c for c in root if _local(c) == "body"), root)
-    sects = [c for ppr in root.iter() if _local(ppr) == "pPr" for c in ppr if _local(c) == "sectPr"]
+    sects = list(_sectprs(root))
     sects += [c for c in body if _local(c) == "sectPr"]
     out = _Pages([next((_attr(t, "val") for t in s if _local(t) == "type"), None) for s in sects])
     _docx_walk(root, out)

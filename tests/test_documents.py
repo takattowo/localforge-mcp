@@ -7,6 +7,12 @@ import pytest
 from agent_runtime import documents
 from agent_runtime.documents import DocumentError, detect, extract
 
+
+@pytest.fixture(autouse=True)
+def empty_cache():
+    documents._CACHE.clear()
+
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 CONTENT_TYPES = '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'
 
@@ -329,6 +335,22 @@ def test_docx_text_boxes_are_read_once(tmp_path):
     assert body_of(extract(make_docx(tmp_path, body))) == "before\nboxed\nafter\n| cell inbox |"
 
 
+def test_docx_deleted_text_boxes_are_skipped(tmp_path):
+    gone = "<w:del>" + textbox("gone") + "</w:del><w:moveFrom>" + textbox("away") + "</w:moveFrom>"
+    body = wp("a", gone) + wtable([wr("cell") + gone])
+    assert body_of(extract(make_docx(tmp_path, body))) == "a\n| cell |"
+
+
+def sdt(inner):
+    return f"<w:sdt><w:sdtContent>{inner}</w:sdtContent></w:sdt>"
+
+
+def test_docx_rows_and_cells_in_content_controls_are_read(tmp_path):
+    body = ("<w:tbl><w:tr><w:tc>" + wp("a") + "</w:tc>" + sdt("<w:tc>" + wp("b") + "</w:tc>") + "</w:tr>"
+            + sdt("<w:tr><w:tc>" + wp("c") + "</w:tc></w:tr>") + "</w:tbl>")
+    assert body_of(extract(make_docx(tmp_path, body))) == "| a | b |\n| c |"
+
+
 def test_docx_equations_in_place_and_as_blocks(tmp_path):
     body = wp("so ", omath("x=1"), " holds") + f'<m:oMathPara xmlns:m="{M}">{omath("a+b")}{omath("c")}</m:oMathPara>'
     assert body_of(extract(make_docx(tmp_path, body))) == "so x=1 holds\na+b\nc"
@@ -396,6 +418,12 @@ def test_docx_section_break_takes_the_next_sections_type(tmp_path, second, pages
     # section 1's own type (continuous) is how section 1 starts, so it doesn't count here
     body = wp("one", extra=sect_pr("continuous")) + wp("two") + sect_pr(second)
     assert extract(make_docx(tmp_path, body))["pages_total"] == pages
+
+
+def test_docx_section_breaks_skip_deleted_paragraphs(tmp_path):
+    body = (f'<w:del w:id="1">{wp("gone", extra=sect_pr("nextPage"))}</w:del>'
+            + wp("one", extra=sect_pr("continuous")) + wp("two") + sect_pr("nextPage"))
+    assert extract(make_docx(tmp_path, body))["pages_total"] == 2
 
 
 def test_docx_table_row_with_rendered_break_starts_a_page(tmp_path):
