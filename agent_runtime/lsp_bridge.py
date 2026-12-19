@@ -133,6 +133,17 @@ class LspBridge:
         except Exception as e:  # noqa: BLE001 - reported by notify; the call goes on
             return [], False, e
 
+    def release(self, folder):
+        """Before a folder delete or move: stop the servers rooted in folder and wait briefly for them to go, as
+        Windows can't remove a running process's working folder. Never starts anything, never fails."""
+        m = self.existing()
+        if m is None:
+            return
+        try:
+            m.stop_under(folder)
+        except Exception:  # noqa: BLE001 - the delete or move goes on and reports its own error
+            pass
+
     def notify(self, snap, gone=None, added=None, overwrote=False):
         """After a delete, move or copy: one files_changed batch (gone kind 3; added kind 1, or 2 when it overwrote a
         file), then sync each added file open on a server. Returns (lsp block, note): a status error block on a

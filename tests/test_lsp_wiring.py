@@ -752,6 +752,34 @@ def test_no_walk_without_a_manager_and_no_failure_from_one(lsp_server, monkeypat
     assert r["lsp"]["status"] == "error" and (ws / "b.py").exists()
 
 
+def servers(server):
+    return [(s["root"], s["state"]) for s in server.call("lsp", {"action": "status"})["servers"]]
+
+
+@pytest.mark.lsp
+@pytest.mark.parametrize("action, args", [("delete", {"recursive": True}), ("move", {"destination": "moved"})])
+def test_a_folder_a_server_is_rooted_in_can_be_deleted_or_moved(lsp_server, action, args):
+    server, ws = lsp_server()
+    started(server, tl.touch(ws / "pkg" / "a.py"))
+    assert servers(server) == [(str((ws / "pkg").resolve()), "ready")]  # a file with no markers: its top folder
+    if "destination" in args:
+        args = {"destination": str(ws / args["destination"])}
+    r = fs(server, action, ws / "pkg", **args)
+    # Windows can't remove or rename a running process's working folder: the server is stopped first.
+    assert not (ws / "pkg").exists(), r
+    assert [state for _, state in servers(server)] == ["stopped"]
+
+
+@pytest.mark.lsp
+def test_deleting_a_subfolder_of_a_server_root_leaves_the_server_running(lsp_server):
+    server, ws = lsp_server()
+    started(server, tl.touch(ws / "pkg" / "a.py"))
+    tl.touch(ws / "pkg" / "sub" / "b.py")
+    fs(server, "delete", ws / "pkg" / "sub", recursive=True)
+    fs(server, "write", ws / "pkg" / "c.py", content="y = 2\n")
+    assert servers(server) == [(str((ws / "pkg").resolve()), "ready")]
+
+
 # --- checkpoint restore and undo tell the servers too (D5) ---
 
 @pytest.mark.lsp

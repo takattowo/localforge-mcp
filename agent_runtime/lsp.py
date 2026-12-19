@@ -1255,8 +1255,26 @@ class LspManager:
         """Stop everything, waiting at most timeout seconds in total for the servers to go."""
         self._closed.set()
         self.stop()
+        self._join(list(self._closers), timeout)
+
+    def stop_under(self, folder, timeout=5):
+        """Stop the servers rooted at folder or inside it, waiting at most timeout seconds in total for them to go:
+        Windows can't remove or rename a running process's working folder."""
+        key = _key(folder)
+        inside = key.rstrip("\\/") + os.sep
+        with self._lock:
+            before = set(self._closers)
+            for (_, k), s in self._servers.items():
+                if (k == key or k.startswith(inside)) and (s.client is not None or s.state == "starting"):
+                    self._detach(s, "stopped")
+                    s.crashes = 0
+            closers = [t for t in self._closers if t not in before]
+        self._join(closers, timeout)
+
+    @staticmethod
+    def _join(closers, timeout):
         deadline = time.monotonic() + timeout
-        for closer in list(self._closers):
+        for closer in closers:
             closer.join(max(0, deadline - time.monotonic()))
 
     def status(self):
