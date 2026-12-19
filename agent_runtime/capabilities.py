@@ -1517,9 +1517,10 @@ class Capabilities:
             result["changed_since_read"] = True
             self._noted(result, CHANGED_NOTE)
 
-    def _checkpoint(self, out, path, action, group=None):
+    def _checkpoint(self, out, path, action, group=None, note=True):
         """Back up path just before an edit changes it; out gets checkpoint (the entry id) or
-        checkpoint_skipped and a note. Returns the id to settle once the edit is done, or None."""
+        checkpoint_skipped and a note (without note, why: the reason alone). Returns the id to
+        settle once the edit is done, or None."""
         if self.checkpoints is None:
             return None
         saved = self.checkpoints.save(path, group=group or self.checkpoints.begin(action), action=action)
@@ -1527,13 +1528,19 @@ class Capabilities:
             out["checkpoint"] = saved["id"]
             return saved["id"]
         out["checkpoint_skipped"] = saved["skipped"]
-        self._skip_note(out, saved["skipped"], saved.get("error"))
+        why = self._skip_why(saved["skipped"], saved.get("error"))
+        if note:
+            self._skip_note(out, why)
+        else:
+            out["why"] = why
         return None
 
-    def _skip_note(self, out, reason, error=None):
-        self._noted(out, f"No checkpoint: {SKIPPED_WHY.get(reason, reason)}"
-                         + (f" ({error})" if error else "")
-                         + "; this edit can't be undone with filesystem undo.")
+    @staticmethod
+    def _skip_why(reason, error=None):
+        return SKIPPED_WHY.get(reason, reason) + (f" ({error})" if error else "")
+
+    def _skip_note(self, out, why):
+        self._noted(out, f"No checkpoint: {why}; this edit can't be undone with filesystem undo.")
 
     def _checkpoint_files(self, out, items, label):
         """Back up several (path, action) files as one group: a move's two ends, a folder's
@@ -1544,7 +1551,7 @@ class Capabilities:
         a file the move replaces there is still saved, as a delete, so undo can bring it back."""
         if self.checkpoints is None:
             return []
-        group, ids, whole, lost, replaced = self.checkpoints.begin(label), [], True, False, False
+        group, ids, whole, lost, replaced, skip = self.checkpoints.begin(label), [], True, False, None, None
         for path, action in items:
             swapped = False
             if lost and action == "move_destination":
@@ -1554,17 +1561,24 @@ class Capabilities:
                     continue
                 action, swapped = "delete", True
             one = {}
-            ids.append(self._checkpoint(one, path, action, group))
-            replaced = replaced or (swapped and ids[-1] is not None)
+            ids.append(self._checkpoint(one, path, action, group, note=False))
+            if swapped and ids[-1] is not None:
+                replaced = path
             lost = action == "move_source" and "checkpoint_skipped" in one
             whole = whole and "checkpoint_skipped" not in one
-            if "checkpoint_skipped" in one and "checkpoint_skipped" not in out:
+            if "checkpoint_skipped" in one and skip is None:
+                skip = one
                 out["checkpoint_skipped"] = one["checkpoint_skipped"]
-                self._noted(out, one["note"])
         if any(ids) and whole:
             out["checkpoint_group"] = group
-        if replaced:
-            self._noted(out, "The file it replaced was backed up: filesystem undo of the destination brings it back.")
+        if replaced:  # one note: the move as a whole can't be undone, the file it replaced can
+            self._noted(out, f"No backup of the moved file ({skip['why']}), so the move can't be undone as a "
+                             f"whole. The file it replaced was saved: filesystem undo of {replaced} puts it back "
+                             "and keeps the moved file in the undo_group."
+                             + (" The moved file is over checkpoint_max_file_bytes, so move it aside first; "
+                                "undo refuses while it sits there." if skip["checkpoint_skipped"] == "too_large" else ""))
+        elif skip:
+            self._skip_note(out, skip["why"])
         return ids
 
     def _checkpoint_folder(self, out, folder, label, ends, sized=True):
@@ -1577,7 +1591,7 @@ class Capabilities:
             return []
         if repomap._is_link(folder):
             out["checkpoint_skipped"] = "link"
-            self._skip_note(out, "link")
+            self._skip_note(out, self._skip_why("link"))
             return []
         files, total, links = [], 0, 0
         for root, dirs, names in os.walk(folder):
@@ -1600,7 +1614,7 @@ class Capabilities:
                        else "too_large_group" if sized and total > self.checkpoints.max_bytes / 2 else None)
                 if why:
                     out["checkpoint_skipped"] = why
-                    self._skip_note(out, why)
+                    self._skip_note(out, self._skip_why(why))
                     return []
         if links:
             self._noted(out, f"{links} link{'s' if links > 1 else ''} not backed up; "

@@ -261,7 +261,9 @@ def test_an_overwrite_move_whose_source_backup_fails_still_saves_what_it_replace
     fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "a.txt")
     done = fs(server, action="move", path="a.txt", destination="b.txt", overwrite=True)
     assert done["checkpoint_skipped"] == "error" and "checkpoint_group" not in done and "checkpoint" not in done
-    assert "replaced was backed up" in done["note"]
+    assert done["note"].startswith("No backup of the moved file (the backup failed (")
+    assert "b.txt puts it back and keeps the moved file in the undo_group." in done["note"]
+    assert "can't be undone with filesystem undo" not in done["note"] and "move it aside" not in done["note"]
     back = fs(server, action="undo", path="b.txt")
     assert (tmp_path / "b.txt").read_bytes() == b"old"
     fs(server, action="restore", group=back["undo_group"])  # the moved content was saved before the undo
@@ -274,7 +276,12 @@ def test_an_overwrite_move_of_a_source_too_large_to_back_up_still_saves_what_it_
     (tmp_path / "b.txt").write_bytes(b"old")
     done = fs(server, action="move", path="a.txt", destination="b.txt", overwrite=True)
     assert done["checkpoint_skipped"] == "too_large" and "checkpoint_group" not in done
-    with pytest.raises(RuntimeFault, match="too large to back up"):
+    assert done["note"].startswith("No backup of the moved file (the file is over checkpoint_max_file_bytes), "
+                                   "so the move can't be undone as a whole.")
+    assert done["note"].endswith("undo_group. The moved file is over checkpoint_max_file_bytes, so move it "
+                                 "aside first; undo refuses while it sits there.")
+    assert "can't be undone with filesystem undo" not in done["note"]
+    with pytest.raises(RuntimeFault, match=r"b\.txt is too large to back up"):
         fs(server, action="undo", path="b.txt")  # it can't save the moved file first, so it leaves it
     assert (tmp_path / "b.txt").read_bytes() == b"123456"
     (tmp_path / "b.txt").rename(tmp_path / "kept.txt")

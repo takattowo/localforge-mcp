@@ -628,8 +628,8 @@ class CheckpointStore:
         except OSError:
             info = None
         if info is not None and stat.S_ISREG(info.st_mode) and info.st_size > self.max_file_bytes:
-            raise CheckpointError("restore_failed", f"the current {path} is {info.st_size / 1e6:.1f} MB, "
-                                  "too large to back up; nothing was restored")
+            raise CheckpointError("restore_failed", f"{path} is too large to back up first ({info.st_size / 1e6:.1f} MB, "
+                                  "over checkpoint_max_file_bytes): move that file aside; nothing was restored")
         parent = os.path.dirname(path)
         while not os.path.lexists(parent) and os.path.dirname(parent) != parent:
             parent = os.path.dirname(parent)
