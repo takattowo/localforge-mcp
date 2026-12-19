@@ -1181,7 +1181,7 @@ def test_content_modified_is_retried_once(manager, tmp_path):
     assert len(logged(tmp_path, "textDocument/definition")) == 4
 
 
-def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tmp_path):
+def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "foo\n")
     item = {"name": "foo", "kind": 12, "uri": lsp.path_to_uri(a), "range": span(0, 0), "selectionRange": rng(0, 0)}
     modified = {"$error": {"code": -32801, "message": "content modified"}}
@@ -1191,9 +1191,18 @@ def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tm
     spec.query_timeout = 1.8  # 0.6 + 0.6 + 0.1 + 0.6 would pass it
     m = manager({"python": spec})
     ok(m, a)
+    client, budgets = server_of(m).client, []
+    real_request = client.request
+
+    def request(method, params, timeout):
+        budgets.append((m.clock(), timeout))
+        return real_request(method, params, timeout)
+    monkeypatch.setattr(client, "request", request)
     started = time.monotonic()
     r = m.calls(a, 1, symbol="foo")
-    assert r["status"] == "timeout" and time.monotonic() - started < 5 * 1.8  # each request alone fits 1.8 s
+    assert r["status"] == "timeout" and time.monotonic() - started < 5 * 1.8  # outer guard only
+    first = budgets[0][0]
+    assert len(budgets) == 3 and all(at + timeout <= first + 1.8 + 0.2 for at, timeout in budgets), budgets
     wait_until(lambda: len(logged(tmp_path, "callHierarchy/incomingCalls")) == 2)  # retried within it
 
 
@@ -1747,15 +1756,19 @@ def test_no_pull_once_the_deadline_has_passed(manager, tmp_path):
     assert m.diagnostics(a)["status"] == "timeout" and not pulls(tmp_path)
 
 
-def test_diagnostics_has_one_deadline_for_the_start_and_the_fresh_set(manager, tmp_path):
+def test_diagnostics_has_one_deadline_for_the_start_and_the_fresh_set(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "E1\n")
     clock = StepClock(0.03)  # readings, not wall time: a loaded box can't stretch the budget
-    m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.5, extra={"start_delay": 0.3})},  # never fresh
-                clock=clock)
+    m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.5)}, clock=clock)  # never fresh
+    ok(m, a)  # started first: a slow start can't use the wait up
+    deadlines, real_fresh = [], m._fresh_diag
+    monkeypatch.setattr(m, "_fresh_diag", lambda s, client, path, deadline: deadlines.append(deadline)
+                        or real_fresh(s, client, path, deadline))
     before = clock.now
-    r = m.diagnostics(a, wait=3)  # the start (a Python process here: over 1 clock s) takes part of the 3 s
-    assert r["status"] in ("timeout", "starting")  # starting: the start alone used the 3 s up on a slow box
-    assert clock.now - before < 3 + 0.7  # one deadline: start + 3 s would be past it
+    r = m.diagnostics(a, wait=3)
+    assert r["status"] == "timeout"
+    # one deadline, start + 3 from its first reading (a reading by another thread meanwhile adds a step)
+    assert deadlines and all(before + 3 < d <= before + 3 + 3 * 0.03 for d in deadlines), (before, deadlines)
 
 
 def test_diagnostics_waits_past_edit_wait_when_asked(manager, tmp_path):
@@ -2036,7 +2049,8 @@ def test_check_edit_server_error(manager, tmp_path):
     ok(m, a)
     r = m.check_edit(a, "E1\n", "E2\n")
     assert r["status"] == "error" and "boom" in r["message"]
-    assert m.document(a)["text"] == "E2\n" and changes(tmp_path) == ["E2\n"]  # new_text went out all the same
+    assert m.document(a)["text"] == "E2\n"
+    wait_until(lambda: changes(tmp_path) == ["E2\n"])  # new_text went out all the same; the fake logs it a bit later
 
 
 def test_check_edit_times_itself_with_the_manager_clock(manager, tmp_path):
@@ -2329,13 +2343,15 @@ def test_a_short_lock_wait_then_an_indexing_server_is_pending_not_busy(manager, 
     indexing = {"textDocument/didOpen": [progress("t", {"kind": "begin", "title": "Checking"})]}
     spec = lint_spec(tmp_path, pull=False, wait=0.4, push_delay=30, extra={"send_on": indexing})
     spec.ready_timeout = 0  # ready though a token stays open
-    m = manager({"python": spec})
+    clock = StepClock(0.01)
+    m = manager({"python": spec}, clock=clock)
     ok(m, a)
     m.sync(a)
-    with m._hold(a, m.clock() + 5):
+    with m._hold(a, clock() + 5):
+        started = clock.now
         t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
         wait_until(lambda: m._doc_locks[lsp._key(a)].users == 2)  # the check waits for a's lock
-        time.sleep(0.01)
+        assert clock.now - started < 0.4  # let go under one edit_wait on the check's own clock
     t.join(10)
     assert out["r"]["status"] == "pending" and "busy" not in out["r"]
 
