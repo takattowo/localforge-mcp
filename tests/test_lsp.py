@@ -1504,7 +1504,9 @@ def test_pull_before_settle_is_stale_so_it_pulls_again(manager, tmp_path):
 
 def test_pull_after_a_refresh_is_fresh_before_settle(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, settle=10, wait=12, stale_pulls=1, refresh=True)})
+    # each pull answers 0.4 s late, so the refresh after the stale one comes past the 0.25 s guard
+    m = manager({"python": lint_spec(tmp_path, settle=10, wait=12, stale_pulls=1, refresh=True,
+                                     extra={"delays": {"textDocument/diagnostic": 0.4}})})
     ok(m, a)
     m.diagnostics(a)
     touch(a, "E1\nE2\n")
@@ -1512,6 +1514,17 @@ def test_pull_after_a_refresh_is_fresh_before_settle(manager, tmp_path):
     r = m.diagnostics(a)
     assert (r["status"], r["total"]) == ("ok", 2) and time.monotonic() - started < 5  # well before settle
     assert len(pulls(tmp_path)) - before == 2  # the stale one, then one more on the refresh
+
+
+def test_an_early_refresh_does_not_make_a_stale_pull_fresh(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    # pulls answer for the old text for 0.6 s after a change, and a refresh comes right after it
+    m = manager({"python": lint_spec(tmp_path, settle=1.0, wait=3, stale_for=0.6, late_refresh=0.02)})
+    ok(m, a)
+    assert m.diagnostics(a)["status"] == "ok"
+    touch(a, "E1\nE2\n")
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["new_count"]) == ("ok", 1)
 
 
 def test_a_diagnostic_without_severity_counts_as_an_error(manager, tmp_path):

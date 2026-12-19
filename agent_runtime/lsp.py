@@ -383,6 +383,7 @@ class LspClient:
         self.diagnostics = {}  # uri_key -> {"uri", "version", "diagnostics", "seq"}
         self.diagnostics_seq = 0  # bumped on every publishDiagnostics
         self.diagnostics_refreshed = 0  # bumped on every workspace/diagnostic/refresh
+        self.diagnostics_refreshed_at = 0.0  # self.clock() at the last one
         self.progress = {}  # token -> {"title", "message", "percentage", "done"}
         self.logs = deque(maxlen=LOG_LINES)  # window/logMessage and showMessage
         self.stderr = deque(maxlen=LOG_LINES)
@@ -589,6 +590,7 @@ class LspClient:
             if method == "workspace/diagnostic/refresh":  # pulled diagnostics are stale: pull again
                 with self._lock:
                     self.diagnostics_refreshed += 1
+                    self.diagnostics_refreshed_at = self.clock()
                     self.changed.notify_all()
             return {"result": None}
         if method == "workspace/workspaceFolders":
@@ -1365,13 +1367,17 @@ class LspManager:
         return diag, fresh
 
     def _pull_fresh(self, s, client, doc, deadline):
-        """Pull until fresh: sent after a refresh that followed the change, or diag_settle after it."""
+        """Pull until fresh: sent after a refresh that came at least guard after the change, or diag_settle after it."""
         version, diag = doc["version"], doc.get("diag")
+        # shortcut: a refresh sooner than guard after the change is taken to belong to the change before
+        guard = min(0.25, s.spec.diag_settle / 2)
         while True:
             if self.clock() >= deadline:  # never a pull past it: check_edit stays within 2 x edit_wait
                 return diag, False
-            seen = client.diagnostics_refreshed
-            fresh = seen > doc["refreshed0"] or self.clock() >= doc["changed_at"] + s.spec.diag_settle
+            with client.changed:
+                seen, seen_at = client.diagnostics_refreshed, client.diagnostics_refreshed_at
+            fresh = (seen > doc["refreshed0"] and seen_at >= doc["changed_at"] + guard
+                     or self.clock() >= doc["changed_at"] + s.spec.diag_settle)
             prev = (diag or {}).get("result_id")
             params = {"textDocument": {"uri": doc["uri"]}, **({"previousResultId": prev} if prev else {})}
             try:

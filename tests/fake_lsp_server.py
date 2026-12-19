@@ -23,6 +23,8 @@ Scenario keys (all optional):
         {"mode": "pull"|"push",
          "stale_pulls": N  the first N pulls after a change answer for the previous text,
          "refresh": true   send workspace/diagnostic/refresh after the last stale pull's answer,
+         "stale_for": s    pulls in the first s seconds after a change answer for the previous text too,
+         "late_refresh": s  send workspace/diagnostic/refresh s seconds after each change,
          "stale_push": true  push the previous text's set (and version) after the current one,
          "empty_first": true  push [] for the new version first,
          "push_delay": s   the current set goes out s seconds after the change}
@@ -127,7 +129,13 @@ def main():
                                    "prev_text": td.get("text"), "prev_version": td.get("version"), "stale": 0}
         else:
             d.update(prev_text=d["text"], prev_version=d["version"], text=params["contentChanges"][-1]["text"],
-                     version=td.get("version"), stale=linting.get("stale_pulls", 0))
+                     version=td.get("version"), stale=linting.get("stale_pulls", 0),
+                     stale_until=time.monotonic() + linting.get("stale_for", 0))
+            if "late_refresh" in linting:
+                refresh = {"jsonrpc": "2.0", "id": f"late-{d['version']}", "method": "workspace/diagnostic/refresh"}
+                timer = threading.Timer(linting["late_refresh"], send, [refresh])
+                timer.daemon = True
+                timer.start()
         if linting.get("mode") != "push":
             return
         if linting.get("empty_first"):
@@ -205,6 +213,8 @@ def main():
                 text, version = d["prev_text"], d["prev_version"]
                 if d["stale"] == 0 and linting.get("refresh"):
                     follow.append({"jsonrpc": "2.0", "id": f"refresh-{count}", "method": "workspace/diagnostic/refresh"})
+            elif time.monotonic() < d.get("stale_until", 0):
+                text, version = d["prev_text"], d["prev_version"]
             rid = str(version)
             reply["result"] = ({"kind": "unchanged", "resultId": rid} if params.get("previousResultId") == rid
                                else {"kind": "full", "resultId": rid, "items": lint(text)})
