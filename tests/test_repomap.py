@@ -1,0 +1,493 @@
+"""The repo map: a ranked, token-budgeted outline of a repo's files and their definitions."""
+import shutil
+import subprocess
+import textwrap
+import time
+
+import pytest
+from agent_runtime.repomap import build_map
+
+
+def write(root, files):
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+
+
+def paths(res):
+    return [f["path"] for f in res["files"]]
+
+
+def lines(res):
+    return res["text"].splitlines()
+
+
+MIXED = {
+    "core/engine.py": """
+        class Engine:
+            def start(self): pass
+        def run_engine(): pass
+        def tick(): pass
+    """,
+    "app/a.py": """
+        from core.engine import Engine, run_engine
+        def main_a():
+            Engine(); run_engine()
+    """,
+    "app/b.py": """
+        from core.engine import Engine
+        def main_b():
+            Engine().start()
+    """,
+    "app/c.py": """
+        from core import engine
+        def main_c():
+            engine.tick()
+    """,
+    "web/api.ts": """
+        export class ApiClient {}
+        export function fetchData() {}
+    """,
+    "web/page.ts": """
+        import { ApiClient } from './api';
+        export function render() { new ApiClient(); fetchData(); }
+    """,
+    "web/other.ts": """
+        export function other() { return new ApiClient(); }
+    """,
+    "svc/Core.cs": """
+        public class CoreService
+        {
+            public void Execute() { }
+        }
+    """,
+    "svc/Use.cs": """
+        public class Use
+        {
+            public void Go() { var s = new CoreService(); s.Execute(); }
+        }
+    """,
+}
+
+
+# --- ranking and focus ---------------------------------------------------
+
+def test_central_module_ranks_first(tmp_path):
+    write(tmp_path, MIXED)
+    res = build_map(tmp_path)
+    assert paths(res)[0] == "core/engine.py"
+    scores = [f["score"] for f in res["files"]]
+    assert scores == sorted(scores, reverse=True)
+    assert res["files_total"] == res["files_scanned"] == len(MIXED)
+    assert not res["truncated"]
+
+
+def test_python_import_alone_links_files(tmp_path):
+    # No name is used, only `import zeta`: ties would put alpha.py first.
+    write(tmp_path, {
+        "alpha.py": "def lonely(): pass\n",
+        "zeta.py": "def target(): pass\n",
+        "u1.py": "import zeta\ndef one(): pass\n",
+        "u2.py": "import zeta\ndef two(): pass\n",
+    })
+    assert paths(build_map(tmp_path))[0] == "zeta.py"
+
+
+def test_focus_on_a_path_pulls_that_file_up(tmp_path):
+    write(tmp_path, MIXED)
+    assert paths(build_map(tmp_path))[0] == "core/engine.py"
+    assert paths(build_map(tmp_path, focus=["svc/Core.cs"]))[0] == "svc/Core.cs"
+    absolute = str(tmp_path / "web" / "api.ts")
+    assert paths(build_map(tmp_path, focus=[absolute]))[0] == "web/api.ts"
+
+
+def test_focus_on_an_identifier_pulls_its_definer_up(tmp_path):
+    write(tmp_path, MIXED)
+    assert paths(build_map(tmp_path, focus=["ApiClient"]))[0] == "web/api.ts"
+
+
+def test_unknown_focus_is_noted(tmp_path):
+    write(tmp_path, MIXED)
+    res = build_map(tmp_path, focus=["nothing_like_this"])
+    assert any("nothing_like_this" in n and "focus" in n for n in res["notes"])
+    assert paths(res)[0] == "core/engine.py"
+
+
+# --- budget --------------------------------------------------------------
+
+def big_repo(root):
+    files = {"core/engine.py": "def run_engine(): pass\nclass Engine:\n    def go(self): pass\n"}
+    for i in range(39):
+        files[f"mod/m{i:02d}.py"] = (
+            f"from core.engine import run_engine\n"
+            f"def helper_{i}(a, b=1):\n    return run_engine()\n"
+            f"class Thing{i}:\n    def method_{i}(self, x): pass\n    def other_{i}(self): pass\n")
+    write(root, files)
+
+
+def test_text_fits_the_budget_and_grows_with_it(tmp_path):
+    big_repo(tmp_path)
+    sizes = []
+    for budget in (60, 400, 5000):
+        res = build_map(tmp_path, budget_tokens=budget)
+        assert len(res["text"]) <= budget * 4
+        assert res["files"][0]["path"] == "core/engine.py"
+        sizes.append(len(res["files"]))
+    assert sizes[0] < sizes[1] <= sizes[2]
+    assert build_map(tmp_path, budget_tokens=60)["truncated"]
+    full = build_map(tmp_path, budget_tokens=5000)
+    assert not full["truncated"] and len(full["files"]) == 40
+
+
+def test_a_budget_too_small_for_anything_gives_empty_text(tmp_path):
+    big_repo(tmp_path)
+    res = build_map(tmp_path, budget_tokens=1)
+    assert res["text"] == "" and res["files"] == [] and res["truncated"]
+
+
+def test_render_shape_has_path_header_bars_and_gaps(tmp_path):
+    write(tmp_path, {"m.py": "def a(): pass\ndef b(): pass\ndef c(): pass\n"})
+    full = lines(build_map(tmp_path))
+    assert full == ["m.py:", "│def a():", "│def b():", "│def c():"]
+    # A tight budget drops symbols and marks the gap.
+    tight = lines(build_map(tmp_path, budget_tokens=8))
+    assert tight[0] == "m.py:" and "⋮" in tight
+
+
+# --- file list -----------------------------------------------------------
+
+def test_built_in_excludes_and_non_source_files_are_skipped(tmp_path):
+    skipped = [".git/hooks/h.py", "node_modules/pkg/index.js", ".venv/lib/x.py", "venv/g.py",
+               "__pycache__/m.py", "dist/a.js", "build/out.js", "target/x.rs", "bin/Debug/x.cs",
+               "obj/x.cs", ".next/b.js", ".idea/f.py", ".vs/d.cs", "packages/e.cs", ".godot/c.gd"]
+    files = {p: "def f(): pass\n" for p in skipped}
+    files.update({"src/ok.py": "def ok(): pass\n", "docs/readme.md": "# hi\n", "data.json": "{}\n"})
+    write(tmp_path, files)
+    res = build_map(tmp_path)
+    assert paths(res) == ["src/ok.py"] and res["files_total"] == 1
+
+
+def test_files_argument_replaces_discovery(tmp_path):
+    write(tmp_path, {"a.py": "def a(): pass\n", "b.py": "def b(): pass\n", "notes.txt": "x\n"})
+    res = build_map(tmp_path, files=["a.py", str(tmp_path / "notes.txt")])
+    assert paths(res) == ["a.py"] and res["files_total"] == 1
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_git_repo_uses_ls_files(tmp_path):
+    write(tmp_path, {"tracked.py": "def t(): pass\n", "untracked.py": "def u(): pass\n",
+                     "ignored.py": "def i(): pass\n", ".gitignore": "ignored.py\n"})
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "--", "tracked.py"], cwd=tmp_path, check=True)
+    res = build_map(tmp_path)
+    assert sorted(paths(res)) == ["tracked.py", "untracked.py"]
+
+
+# --- extraction ----------------------------------------------------------
+
+def test_python_signatures_elide_defaults_keep_return_annotation(tmp_path):
+    write(tmp_path, {"m.py": """
+        class Server(Base):
+            def call(self, name, arguments, images=False):
+                def inner(): pass
+        async def fetch(a, /, b=1, *args, c=2, **kw) -> int:
+            pass
+        def plain(x, *, y): ...
+        def typed(x: int, y: str = "s") -> list[int]: ...
+    """})
+    out = lines(build_map(tmp_path))
+    assert "│class Server(Base):" in out
+    assert "│    def call(self, name, arguments, images=…):" in out
+    assert "│async def fetch(a, /, b=…, *args, c=…, **kw) -> int:" in out
+    assert "│def plain(x, *, y):" in out
+    assert "│def typed(x, y=…) -> list[int]:" in out
+    assert not any("inner" in line for line in out)
+
+
+def test_python_syntax_error_is_skipped_with_a_note(tmp_path):
+    write(tmp_path, {"bad.py": "def broken(:\n", "good.py": "def fine(): pass\n"})
+    res = build_map(tmp_path)
+    assert paths(res) == ["good.py"]
+    assert any("bad.py" in n and "syntax" in n for n in res["notes"])
+
+
+TS = """
+export class ApiClient extends Base {
+  async fetchData(url: string): Promise<Data> {
+    return null;
+  }
+}
+export interface Options {
+  retries: number;
+}
+export function load(path: string) {
+}
+export const handler = async (req, res) => {
+};
+const helper = (a: number) => a * 2;
+type Id = string;
+export enum Mode { A, B }
+"""
+CS = """
+namespace App.Core
+{
+    public interface IService
+    {
+        Task<int> RunAsync(string name);
+    }
+    public class CoreService : IService
+    {
+        public CoreService(int n) { }
+        public async Task<int> RunAsync(string name)
+        {
+            var x = Helper(name);
+            return x;
+        }
+        private static int Helper(string s) => s.Length;
+    }
+    public record Point(int X, int Y);
+    public enum Color { Red }
+}
+"""
+GO = """
+package main
+type Server struct {
+	addr string
+}
+type Handler interface {
+	Serve()
+}
+func NewServer(addr string) *Server {
+	return &Server{}
+}
+func (s *Server) Run() error {
+	return nil
+}
+"""
+RS = """
+pub struct Server { port: u16 }
+impl Server {
+    pub fn new(port: u16) -> Self { Server { port } }
+    fn run(&self) {}
+}
+pub trait Handler { fn handle(&self); }
+pub async fn start() {}
+"""
+JAVA = """
+public class Greeter implements Named {
+    private final String name;
+    public Greeter(String name) { this.name = name; }
+    public String greet(String who) {
+        return helper(who);
+    }
+    static int helper(String s) { return 1; }
+}
+interface Named { String name(); }
+public enum Level { LOW, HIGH }
+"""
+KT = """
+class Repo(val db: Db) {
+    suspend fun load(id: Int): Item? = db.get(id)
+    private fun helper() {}
+}
+object Registry
+data class Item(val id: Int)
+fun main() {}
+"""
+PS = """
+function Get-Thing {
+    param($x)
+}
+function Set-Thing($a) { }
+filter Only-Odd { }
+"""
+GD = "class_name Player\nextends Node\nsignal died\nfunc _ready():\n\tpass\nstatic func make(n: int) -> Player:\n\treturn null\nclass Inner:\n\tfunc hit(d):\n\t\tpass\n"
+CPP = """
+#include <x.h>
+struct Point {
+    int x;
+};
+class Widget : public Base {
+public:
+    void draw(int w);
+    int size() const { return 1; }
+};
+static int add(int a, int b) {
+    return a + b;
+}
+namespace util
+{
+}
+"""
+RB = """
+module Billing
+  class Invoice < Base
+    def total(items)
+      items.sum
+    end
+    def self.build(h)
+    end
+    def paid?
+    end
+  end
+end
+"""
+PHP = """
+<?php
+abstract class Repo extends Base {
+    public function find($id) {
+        return $this->db->get($id);
+    }
+    private static function make() {}
+}
+function helper() {}
+interface Thing {}
+"""
+SWIFT = """
+public struct Point {
+    var x: Int
+    public init(x: Int) { self.x = x }
+    mutating func move(by d: Int) {}
+}
+protocol Drawable { func draw() }
+final class View: Drawable {
+    func draw() {}
+}
+"""
+JS = "export function a() {}\nfunction b(x) { return x; }\n"
+
+CASES = [
+    ("api.ts", TS, [
+        "export class ApiClient extends Base {",
+        "    async fetchData(url: string): Promise<Data> {",
+        "export interface Options {",
+        "export function load(path: string) {",
+        "export const handler = async (req, res) => {",
+        "const helper = (a: number) => a * 2;",
+        "type Id = string;",
+        "export enum Mode { A, B }"], ["return null", "retries"]),
+    ("view.tsx", "export function View() { return 1; }\n", ["export function View() { return 1; }"], []),
+    ("util.mjs", JS, ["export function a() {}", "function b(x) { return x; }"], []),
+    ("Core.cs", CS, [
+        "public interface IService",
+        "    Task<int> RunAsync(string name);",
+        "public class CoreService : IService",
+        "    public CoreService(int n) { }",
+        "    public async Task<int> RunAsync(string name)",
+        "    private static int Helper(string s) => s.Length;",
+        "public record Point(int X, int Y);",
+        "public enum Color { Red }"], ["var x", "return x"]),
+    ("main.go", GO, [
+        "type Server struct {", "type Handler interface {",
+        "func NewServer(addr string) *Server {", "func (s *Server) Run() error {"], ["return nil", "Serve()"]),
+    ("lib.rs", RS, [
+        "pub struct Server { port: u16 }", "impl Server {",
+        "    pub fn new(port: u16) -> Self { Server { port } }", "    fn run(&self) {}",
+        "pub trait Handler { fn handle(&self); }", "pub async fn start() {}"], []),
+    ("Greeter.java", JAVA, [
+        "public class Greeter implements Named {",
+        "    public Greeter(String name) { this.name = name; }",
+        "    public String greet(String who) {",
+        "    static int helper(String s) { return 1; }",
+        "interface Named { String name(); }", "public enum Level { LOW, HIGH }"], ["return helper", "private final"]),
+    ("Repo.kt", KT, [
+        "class Repo(val db: Db) {", "    suspend fun load(id: Int): Item? = db.get(id)",
+        "    private fun helper() {}", "object Registry", "data class Item(val id: Int)",
+        "fun main() {}"], []),
+    ("tools.ps1", PS, ["function Get-Thing {", "function Set-Thing($a) { }", "filter Only-Odd { }"], ["param"]),
+    ("player.gd", GD, [
+        "class_name Player", "func _ready():", "static func make(n: int) -> Player:",
+        "class Inner:", "    func hit(d):"], ["extends", "signal", "return null"]),
+    ("widget.cpp", CPP, [
+        "struct Point {", "class Widget : public Base {", "    void draw(int w);",
+        "    int size() const { return 1; }", "static int add(int a, int b) {", "namespace util"],
+        ["return a + b", "#include", "int x;"]),
+    ("billing.rb", RB, [
+        "module Billing", "    class Invoice < Base", "        def total(items)",
+        "        def self.build(h)", "        def paid?"], ["items.sum"]),
+    ("repo.php", PHP, [
+        "abstract class Repo extends Base {", "    public function find($id) {",
+        "    private static function make() {}", "function helper() {}", "interface Thing {}"], ["return $this"]),
+    ("view.swift", SWIFT, [
+        "public struct Point {", "    public init(x: Int) { self.x = x }",
+        "    mutating func move(by d: Int) {}", "protocol Drawable { func draw() }",
+        "final class View: Drawable {", "    func draw() {}"], ["var x"]),
+]
+
+
+@pytest.mark.parametrize("name,source,expected,absent", CASES, ids=[c[0] for c in CASES])
+def test_pattern_extraction_per_language(tmp_path, name, source, expected, absent):
+    (tmp_path / name).write_text(source, encoding="utf-8")
+    out = lines(build_map(tmp_path, budget_tokens=5000))
+    for line in expected:
+        assert "│" + line in out, f"missing {line!r} in {out}"
+    for text in absent:
+        assert not any(text in line for line in out), f"{text!r} should not be shown"
+
+
+# --- limits and speed ----------------------------------------------------
+
+class Tick:
+    """A clock that moves one second per read."""
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        self.t += 1.0
+        return self.t
+
+
+def test_time_budget_cuts_the_scan_and_says_so(tmp_path):
+    write(tmp_path, {f"f{i}.py": f"def fn{i}(): pass\n" for i in range(10)})
+    res = build_map(tmp_path, time_budget_seconds=3.5, clock=Tick())
+    assert 0 < res["files_scanned"] < res["files_total"] == 10
+    assert res["truncated"]
+    assert any("time budget" in n for n in res["notes"])
+
+
+def test_file_cap(tmp_path):
+    write(tmp_path, {f"f{i}.py": f"def fn{i}(): pass\n" for i in range(10)})
+    res = build_map(tmp_path, max_files=3)
+    assert res["files_scanned"] == 3 and res["files_total"] == 10
+    assert res["truncated"] and any("cap" in n for n in res["notes"])
+
+
+def test_big_files_are_skipped_with_a_note(tmp_path):
+    write(tmp_path, {"small.py": "def s(): pass\n", "big.py": "def b(): pass\n" + "# pad\n" * 400})
+    res = build_map(tmp_path, max_file_bytes=1000)
+    assert paths(res) == ["small.py"]
+    assert any("big.py" in n and "size" in n for n in res["notes"])
+
+
+def test_cache_reparses_only_changed_files(tmp_path):
+    write(tmp_path, {f"f{i}.py": f"def fn{i}(): pass\n" for i in range(4)})
+    cache = {}
+    first = build_map(tmp_path, cache=cache)
+    assert first["files_parsed"] == 4
+    second = build_map(tmp_path, cache=cache)
+    assert second["files_parsed"] == 0 and second["text"] == first["text"]
+    (tmp_path / "f2.py").write_text("def fn2(): pass\ndef extra_one(): pass\n", encoding="utf-8")
+    third = build_map(tmp_path, cache=cache)
+    assert third["files_parsed"] == 1 and "extra_one" in third["text"]
+
+
+def test_five_thousand_files_map_in_seconds(tmp_path):
+    n = 5000
+    for i in range(n):
+        j = (i * 7 + 1) % n
+        kind = i % 3
+        if kind == 0:
+            name, src = f"p/m{i}.py", f"def fn_{i}(a, b=1):\n    return fn_{j}(a)\nclass K_{i}:\n    def m(self): pass\n"
+        elif kind == 1:
+            name, src = f"t/m{i}.ts", f"export function fn_{i}(a) {{ return fn_{j}(a); }}\n"
+        else:
+            name, src = f"c/M{i}.cs", f"public class K_{i}\n{{\n    public void Run_{i}() {{ fn_{j}(); }}\n}}\n"
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(src, encoding="utf-8")
+    start = time.perf_counter()
+    res = build_map(tmp_path, time_budget_seconds=60)
+    assert time.perf_counter() - start < 10
+    assert res["files_scanned"] == n and not any("time budget" in x for x in res["notes"])
+    assert res["files"] and res["elapsed_ms"] < 10000
