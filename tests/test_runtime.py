@@ -1270,6 +1270,26 @@ def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
     assert "text" not in r and "1 of the ranges came back without text" in out["note"]
     assert peak < 2_000_000, peak
 
+def test_a_file_named_like_a_glob_error_is_no_invalid_glob(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n")
+    real = subprocess.run
+
+    def unreadable(command, *args, **kwargs):
+        if "--json" not in command:
+            return real(command, *args, **kwargs)
+        # ripgrep could not read one file, whose name happens to hold the phrase.
+        return subprocess.CompletedProcess(command, 2, "", f"rg: {tmp_path / 'error parsing glob.txt'}: Access is denied. (os error 5)\n")
+    monkeypatch.setattr(subprocess, "run", unreadable)
+    try:
+        server.cap.search("hit", ".")
+    except RuntimeFault as e:
+        assert "Invalid glob" not in e.message
+    monkeypatch.undo()
+    with pytest.raises(RuntimeFault, match="Invalid glob") as fault:
+        server.cap.search("hit", ".", glob=["["])
+    assert fault.value.code == "invalid_arguments"
+
 def test_move_across_drives_skips_a_file_deleted_while_checking_for_links(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "proj").mkdir()

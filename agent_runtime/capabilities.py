@@ -3029,7 +3029,8 @@ class Capabilities:
         except subprocess.TimeoutExpired:
             raise _search_timed_out() from None
         # A bad -g glob stops ripgrep before it searches anything: an argument error, as a bad regex is.
-        if result.returncode == 2 and "error parsing glob" in (result.stderr or ""):
+        if (result.returncode == 2 and not result.stdout
+                and (result.stderr or "").startswith("rg: error parsing glob '")):
             raise RuntimeFault("invalid_arguments", f"Invalid glob: {self._rg_error(result)}")
         return result
 
