@@ -406,3 +406,21 @@ def test_a_restore_that_fails_midway_names_what_it_did_in_the_fault_data(tmp_pat
     with pytest.raises(RuntimeFault) as caught:
         fs(server, action="restore", checkpoint=done["checkpoint"])
     assert (caught.value.code, caught.value.data) == ("restore_failed", {"restored": [str(tmp_path / "a.txt")], "undo_group": "g1"})
+
+
+def test_undo_restore_and_checkpoints_work_through_batch_and_program(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"v0")
+    out = server.call("batch", {"sequential": True, "calls": [
+        {"tool": "filesystem", "arguments": {"action": "write", "path": "a.txt", "content": "v1"}},
+        {"tool": "filesystem", "arguments": {"action": "undo", "path": "a.txt"}},
+        {"tool": "filesystem", "arguments": {"action": "checkpoints", "path": "a.txt"}}]})
+    assert out["completed"] == 3 and (tmp_path / "a.txt").read_bytes() == b"v0"
+    assert len(out["results"][2]["result"]["checkpoints"]) == 2  # the write and the undo's own backup
+    ran = server.call("program", {"code": (
+        "lf.filesystem(action='write', path='a.txt', content='v2')\n"
+        "g = lf.filesystem(action='move', path='a.txt', destination='b.txt')['checkpoint_group']\n"
+        "back = lf.filesystem(action='restore', group=g)\n"
+        "return [r['result'] for r in back['restored']]")})
+    assert ran["ok"] and sorted(ran["value"]) == ["deleted", "written"], ran
+    assert (tmp_path / "a.txt").read_bytes() == b"v2" and not (tmp_path / "b.txt").exists()
