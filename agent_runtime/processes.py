@@ -391,7 +391,8 @@ class ProcessManager:
         """read with grep or max_lines (caller holds item.lock): the finished lines
         after the cursor, either stream, in arrival order, those regex matches, at most
         max_lines (and about limit_bytes). A stream's unfinished last line counts once
-        the stream has closed, where its last chunk came. Returns (lines, more, cursor);
+        the stream has closed, where it arrived (at its last chunk), or at the cursor when
+        that point was already passed. Returns (lines, more, cursor);
         the cursor is a wait mark (see wait), so a read or wait from it goes on after
         the last line returned.
         """
@@ -419,8 +420,9 @@ class ProcessManager:
     def _lines_after(item, after, mark, done):
         """The lines a lines read from cursor after goes through, in arrival order, as
         (stream, text, cursor just past it, None, or for a closed stream's unfinished
-        last line the seq of its last chunk). That line comes where its last chunk came,
-        or first, at the cursor, when that chunk is before it (its stream closed later)."""
+        last line the seq of its last chunk). That line comes where it arrived (its last
+        chunk), or first, at the cursor, when that point was already passed (its stream
+        closed later than the cursor)."""
         first = after if mark is not None else after + 1
         heads = ProcessManager._line_heads(item, first - 1)
         if mark is not None and mark[0]:
@@ -470,20 +472,19 @@ class ProcessManager:
         that ends after the after cursor; a line the cursor cuts is
         matched whole. While the process runs, only finished lines are
         matched, so a line still being written cannot match half-way.
-        Returns the status plus reason (matched, exited, or timeout),
-        the matched line (None without one), tail (the last tail_lines
-        lines of the kept output, both streams in arrival order, within
-        max_inline_output_bytes), and next_after: after a match, the
-        chunk holding the matched line (the newest chunk for an
-        unfinished last line at exit), and a wait or read from it goes on
-        with the line after the match (a wait from a cursor a plain read
-        returned goes on after the whole chunk); otherwise the newest
-        chunk, and a
-        wait from it still looks at unfinished last lines. A
-        process whose pipes something it started still holds counts as
-        exited EXIT_GRACE_SECONDS after it exits, with output_held true;
-        with a pattern it is watched until wait_ms passes instead, so a
-        daemon it started can still print the line waited for.
+        Returns the status plus reason (matched, exited, or timeout), the
+        matched line (None without one), tail (the last tail_lines lines of
+        the kept output, both streams in arrival order, within
+        max_inline_output_bytes), and next_after. After a match that is the
+        chunk holding the matched line (the newest chunk for an unfinished
+        last line at exit), and a wait or read from it goes on with the line
+        after the match (a wait from a cursor a plain read returned goes on
+        after the whole chunk). Otherwise it is the newest chunk, and a wait
+        from it still looks at unfinished last lines. A process whose pipes
+        something it started still holds counts as exited EXIT_GRACE_SECONDS
+        after it exits, with output_held true; with a pattern it is watched
+        until wait_ms passes instead, so a daemon it started can still print
+        the line waited for.
         """
         try:
             regex = re.compile(pattern) if pattern is not None else None
