@@ -6316,6 +6316,17 @@ def test_harmless_exit_sees_chains_only_outside_quotes(tmp_path):
     assert out["success"] is True and out["exit_code"] == 1 and "no matches" in out["note"], out
 
 
+def test_harmless_exit_gives_no_note_when_quotes_are_escaped_or_unpaired(tmp_path):
+    from agent_runtime.processes import harmless_exit
+    # The \" leaves a lone " behind, so the chain's last command (false) is the one that exited.
+    assert harmless_exit('grep "a\\"b" f ; false "c" ; false "d"', 1, True) is None
+    # PowerShell's `" is a literal quote: the ; in it is a real separator.
+    assert harmless_exit('rg `"a;b`" f', 1, True) is None
+    assert harmless_exit("rg don't f", 1, True) is None
+    assert harmless_exit('rg "a|b" f', 1, True) == "exit code 1: no matches"
+    assert harmless_exit("rg 'x;y&z' f", 1, True) == "exit code 1: no matches"
+
+
 def test_harmless_exit_skips_git_options_and_their_values():
     from agent_runtime.processes import harmless_exit
     grep = "exit code 1: no matches"
