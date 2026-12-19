@@ -774,8 +774,9 @@ def test_root_by_markers_globs_and_workspace_root(manager, tmp_path):
     touch(ws / "proj" / "pyproject.toml", "")
     m = manager({"python": missing_spec()}, [ws])
     assert m.ensure(touch(ws / "proj" / "pkg" / "a.py"))["root"] == real(ws / "proj")
-    loose = m.ensure(touch(ws / "other" / "B.PY"))
-    assert (loose["language"], loose["root"]) == ("python", real(ws))
+    loose = m.ensure(touch(ws / "other" / "deep" / "B.PY"))  # no marker up to the root: the root's top folder
+    assert (loose["language"], loose["root"]) == ("python", real(ws / "other"))
+    assert m.ensure(touch(ws / "top.py"))["root"] == real(ws)  # a file right in the root keeps the root
     assert m.ensure(touch(tmp_path / "elsewhere" / "c.py"))["root"] == real(tmp_path)  # markers up first
     lone = manager({"python": missing_spec(markers=("no-such-marker-xyz",))}, [ws])
     assert lone.ensure(tmp_path / "elsewhere" / "c.py")["root"] == real(tmp_path / "elsewhere")

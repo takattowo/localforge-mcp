@@ -1041,12 +1041,16 @@ class LspManager:
                 if any(_has_marker(folder, m) for m in spec.root_markers):
                     return spec, folder
             return spec, path.parent
+        child = None
         for folder in [path.parent, *path.parent.parents]:
             if any(_has_marker(folder, m) for m in spec.root_markers):
                 return spec, folder
             if _key(folder) == _key(enclosing):
                 break
-        return spec, enclosing
+            child = folder
+        # No marker up to the read root: use the root's top folder that holds the file, so a root holding
+        # several repos (workspace_root set to their parent) never becomes one server over all of them.
+        return spec, child or enclosing
 
     def ensure(self, path, wait=0):
         """Start the file's server if needed: ok once it is ready, else a starting or unavailable result."""
