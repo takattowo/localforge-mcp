@@ -301,15 +301,20 @@ class ProcessManager:
                 # Tried once more (a hung taskkill included): a watcher that died here would leave the tree
                 # running unseen.
                 error = e
-        if item.proc.poll() is not None:  # an exited process's pumps end within moments: don't take them for a holder
-            end = time.monotonic() + 1  # a live one's never end: no wait then
-            for pump in item.pumps:
-                pump.join(max(0, end - time.monotonic()))
-        with item.lock:
-            # Only news while it may still run: a stop can raise after the tree is gone, and a process stop
-            # that worked meanwhile has the last word.
-            if not item.stopped_ok and (item.proc.poll() is None or held(item)):
-                item.stop_error = f"{type(error).__name__}: {error}"
+        end = time.monotonic() + 1  # one deadline for every join: an exited process's pumps end within moments
+        while True:
+            exited = item.proc.poll() is not None
+            if exited:  # don't take its ending pumps for a holder; a live process's never end: no wait then
+                for pump in item.pumps:
+                    pump.join(max(0, end - time.monotonic()))
+            with item.lock:
+                if not exited and item.proc.poll() is not None:
+                    continue  # it exited since the look above: wait for its pumps first
+                # Only news while it may still run: a stop can raise after the tree is gone, and a process stop
+                # that worked meanwhile has the last word.
+                if not item.stopped_ok and (not exited or held(item)):
+                    item.stop_error = f"{type(error).__name__}: {error}"
+                return
 
     def active(self):
         """Running processes plus exited ones whose output is still held,

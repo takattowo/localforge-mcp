@@ -6452,6 +6452,64 @@ def test_an_idle_stop_that_raises_waits_for_the_output_pumps_before_it_calls_the
     assert out["error_type"] == "idle_timeout" and "stop_error" not in out, out
 
 
+def test_an_idle_stop_that_raises_as_the_process_exits_waits_for_the_pumps_too(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    real, items = server.processes._stop, []
+
+    def raises_after(item, force):
+        items.append(item)
+        real(item, force)
+        item.proc.wait(10)
+        item.pumps = [_LingeringPump(p) for p in item.pumps]
+        polls, poll = [], item.proc.poll
+
+        def late_exit():
+            # The watcher's first look still sees it running; it is gone by the next.
+            polls.append(1)
+            return None if len(polls) == 1 else poll()
+        item.proc.poll = late_exit
+        raise OSError("job already closed")
+    monkeypatch.setattr(server.processes, "_stop", raises_after)
+    server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
+    for watcher in [t for t in threading.enumerate() if "_watch_idle" in t.name]:
+        watcher.join(30)
+    assert items and items[0].stop_error is None, items[0].stop_error
+
+
+class _EndlessPump:
+    """A pump that never ends: each join waits its whole timeout."""
+
+    def __init__(self, waited):
+        self.waited = waited
+
+    def is_alive(self):
+        return True
+
+    def join(self, timeout=None):
+        started = time.monotonic()
+        time.sleep(timeout or 0)
+        self.waited.append(time.monotonic() - started)
+
+
+def test_an_idle_stop_shares_one_deadline_across_the_pumps(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    real, items, waited = server.processes._stop, [], []
+
+    def raises_after(item, force):
+        items.append(item)
+        real(item, force)
+        item.proc.wait(10)
+        item.pumps = [_EndlessPump(waited), _EndlessPump(waited)]
+        raise OSError("job already closed")
+    monkeypatch.setattr(server.processes, "_stop", raises_after)
+    server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
+    for watcher in [t for t in threading.enumerate() if "_watch_idle" in t.name]:
+        watcher.join(30)
+    assert items and len(waited) == 2 and sum(waited) <= 1.2, waited
+    # Something still holds the output, so the failed stop is news.
+    assert "job already closed" in items[0].stop_error
+
+
 class _RecordedPump:
     """A pump that notes each join, so a test can tell whether the idle watcher waited on it."""
 
