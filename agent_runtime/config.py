@@ -5,6 +5,7 @@ import json
 import os
 import re
 from .security import resolve_shell
+from .lsp import default_specs
 
 MODES = {"READ_ONLY", "WORKSPACE", "DEVELOPMENT", "FULL_ACCESS"}
 # The repo folder: localforge.json there is used when no variable names a config.
@@ -97,6 +98,18 @@ class Config:
     # default localforge.mcp.json there.
     mcp_hub: bool = True
     mcp_servers_file: str | None = None
+    # Language servers: the lsp tool, new errors on edit results, a warm-up on reads. A server starts only when its
+    # program resolves (lsp_overrides, LocalForge's own scripts folder, then PATH) and stops when idle.
+    lsp: bool = True
+    lsp_languages: list[str] = field(default_factory=lambda: ["python", "typescript"])
+    lsp_overrides: dict[str, str] = field(default_factory=dict)  # language -> server program path
+    lsp_tsserver: str | None = None  # a TypeScript 5 tsserver.js, when the project has none
+    lsp_opt_in: dict[str, list[str]] = field(default_factory=dict)  # {"csharp": [repo roots]}
+    # language -> seconds; a language left out keeps the server's own default.
+    lsp_idle_timeout: dict[str, float] = field(default_factory=dict)
+    lsp_edit_wait: dict[str, float] = field(default_factory=dict)
+    lsp_max_open: int = 200
+    lsp_check_edits: bool = True
 
     def __post_init__(self):
         # Resolved once, so the rest of the server only sees real shells.
@@ -134,7 +147,7 @@ class Config:
             raise ValueError(f"invalid mode: {cfg.mode}")
         if cfg.network not in NETWORK_MODES:
             raise ValueError("network must be 'disabled' or 'unrestricted'")
-        for name in ("default_timeout_seconds", "execute_background_after_seconds", "max_capture_bytes", "max_file_read_bytes", "max_read_chars", "process_buffer_bytes", "process_ttl_seconds", "max_processes", "max_concurrency", "max_inline_output_bytes", "max_result_bytes", "edit_check_timeout_seconds", "max_project_instruction_bytes", "program_timeout_seconds", "program_max_timeout_seconds", "program_max_calls", "repo_map_time_budget_seconds", "repo_map_max_files", "repo_map_max_file_bytes"):
+        for name in ("default_timeout_seconds", "execute_background_after_seconds", "max_capture_bytes", "max_file_read_bytes", "max_read_chars", "process_buffer_bytes", "process_ttl_seconds", "max_processes", "max_concurrency", "max_inline_output_bytes", "max_result_bytes", "edit_check_timeout_seconds", "max_project_instruction_bytes", "program_timeout_seconds", "program_max_timeout_seconds", "program_max_calls", "repo_map_time_budget_seconds", "repo_map_max_files", "repo_map_max_file_bytes", "lsp_max_open"):
             if int(getattr(cfg, name)) <= 0:
                 raise ValueError(f"{name} must be positive")
         if int(cfg.max_read_chars) < 64:
@@ -182,6 +195,7 @@ class Config:
                 raise ValueError(f"{name} must be positive")
         if cfg.checkpoint_max_bytes < cfg.checkpoint_max_file_bytes:
             raise ValueError("checkpoint_max_bytes must be at least checkpoint_max_file_bytes")
+        _check_lsp(cfg)
         if not cfg.state_file:
             cfg.state_file = str(Path(cfg.config_path).parent / ".localforge-state.json")
         if cfg.call_log is not None and not isinstance(cfg.call_log, str):
@@ -189,6 +203,38 @@ class Config:
         if cfg.call_log:
             cfg.call_log = _log_path(cfg.call_log, Path(cfg.config_path).parent)
         return cfg
+
+
+def _check_lsp(cfg):
+    """Validate the lsp_* keys in place; paths get ~ expanded."""
+    known = list(default_specs())
+    for name in ("lsp", "lsp_check_edits"):
+        if not isinstance(getattr(cfg, name), bool):
+            raise ValueError(f"{name} must be true or false")
+    langs = cfg.lsp_languages
+    if not isinstance(langs, list) or not all(isinstance(x, str) and x in known for x in langs):
+        raise ValueError("lsp_languages must be a list of: " + ", ".join(known))
+    if not isinstance(cfg.lsp_overrides, dict) or not all(
+            lang in known and isinstance(path, str) and path for lang, path in cfg.lsp_overrides.items()):
+        raise ValueError('lsp_overrides must map a language to its server program, e.g. {"python": "C:/venv/Scripts/basedpyright-langserver.exe"}')
+    cfg.lsp_overrides = {lang: str(Path(path).expanduser()) for lang, path in cfg.lsp_overrides.items()}
+    if cfg.lsp_tsserver is not None:
+        if not isinstance(cfg.lsp_tsserver, str) or not cfg.lsp_tsserver.strip():
+            raise ValueError("lsp_tsserver must be a tsserver.js path or null")
+        cfg.lsp_tsserver = str(Path(cfg.lsp_tsserver).expanduser())
+    if not isinstance(cfg.lsp_opt_in, dict) or not all(
+            lang in known and isinstance(roots, list) and all(isinstance(r, str) and r for r in roots)
+            for lang, roots in cfg.lsp_opt_in.items()):
+        raise ValueError('lsp_opt_in must map a language to a list of folders, e.g. {"csharp": ["D:/repo"]}')
+    cfg.lsp_opt_in = {lang: [str(Path(r).expanduser()) for r in roots] for lang, roots in cfg.lsp_opt_in.items()}
+    if "csharp" in langs and not cfg.lsp_opt_in.get("csharp"):
+        raise ValueError('csharp needs its repos in lsp_opt_in, e.g. {"csharp": ["D:/repo"]}: its server runs the repo\'s build')
+    for name in ("lsp_idle_timeout", "lsp_edit_wait"):
+        value = getattr(cfg, name)
+        if not isinstance(value, dict) or not all(
+                lang in known and not isinstance(s, bool) and isinstance(s, (int, float)) and s > 0
+                for lang, s in value.items()):
+            raise ValueError(f'{name} must map a language to a positive number of seconds, e.g. {{"python": 3}}')
 
 
 # ${NAME} anywhere, %NAME% on Windows, bare $NAME. One pass checks and expands, unlike os.path.expandvars, which on
