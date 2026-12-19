@@ -475,6 +475,7 @@ class CheckpointStore:
                 targets = list(self._firsts(group).values())
                 if not targets:
                     raise CheckpointError("not_found", f"No checkpoints in group {group}")
+            self._prune_paused += 1  # in the hold that picked the targets: a prune now could drop them
         return self._restore(targets)
 
     def _firsts(self, group):
@@ -516,11 +517,10 @@ class CheckpointStore:
 
     def _restore(self, targets, skipped=None, revived=()):
         """Write targets back, every check done first, then mark what that undid. skipped is set
-        for an undo. The store lock is taken per file and for the marking only, so saves go on
+        for an undo. The caller paused pruning (_prune_paused += 1) in the lock hold that picked
+        targets; this lifts it. The store lock is taken per file and for the marking only, so saves go on
         while a big group is written."""
         what = "restore" if skipped is None else "undo"
-        with self._lock:
-            self._prune_paused += 1  # a prune now could drop the blobs this restore reads
         try:
             missing = [e["path"] for e in targets if e["existed"] and not self._blob(e["sha256"]).is_file()]
             if missing:
@@ -600,6 +600,8 @@ class CheckpointStore:
         steps further back. Checkpoints whose restore would change nothing are skipped."""
         self._require()
         key = _path_key(path)
+        # Callers must hold the path locks of undo_paths(path) (capabilities does): an edit in
+        # flight, saved but not yet written, would otherwise be taken for a no-op and skipped.
         with self._lock:
             queue = [e for e in reversed(self._entries.values()) if e["key"] == key and e["undone"] is None]
             if not queue:
@@ -624,6 +626,7 @@ class CheckpointStore:
             # A move is undone whole: its source comes back and its destination goes.
             moved = target["action"] in MOVES
             targets = list(self._firsts(target["group"]).values()) if moved else [target]
+            self._prune_paused += 1  # in the hold that picked the targets: a prune now could drop them
         return {**self._restore(targets, skipped, revived), "undone": target["id"]}
 
     def _restore_one(self, entry, last, undo_group, own=None):

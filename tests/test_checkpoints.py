@@ -461,6 +461,28 @@ def test_a_prune_due_during_a_group_restore_waits_until_it_ends(tmp_path, work, 
     store.close()
 
 
+@pytest.mark.parametrize("how", ["restore", "undo"])
+def test_a_prune_between_picking_a_restore_target_and_writing_it_waits(tmp_path, work, monkeypatch, how):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock)
+    f = work / "new.txt"
+    made = edit(store, f, b"made")  # existed: False, so a dropped entry has no blob to miss
+    clock.now += 8 * DAY  # its group is past the age limit now
+    edit(store, work / "other.txt", b"x")  # a newer group, so made's is not the newest
+    real, seen = store._restore, []
+
+    def late(*args, **kwargs):
+        seen.append(store.prune())  # another thread's prune, just after the targets were picked
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_restore", late)
+    result = store.restore(entry_id=made["id"]) if how == "restore" else store.undo(f)
+    assert result["restored"][0]["result"] == "deleted" and not f.exists()
+    assert seen == [{"skipped": "restore_running"}]
+    assert store.list(group=made["group"]) == []  # the prune it held back ran once the restore ended
+    store.close()
+
+
 def test_undo_after_a_restore_undoes_the_restore_then_steps_back(store, work):
     f = work / "a.txt"
     f.write_bytes(b"v0")
