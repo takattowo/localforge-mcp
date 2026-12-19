@@ -1749,10 +1749,13 @@ def test_no_pull_once_the_deadline_has_passed(manager, tmp_path):
 
 def test_diagnostics_has_one_deadline_for_the_start_and_the_fresh_set(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.5, extra={"start_delay": 1.5})})  # never fresh
-    started = time.monotonic()
-    r = m.diagnostics(a, wait=4)  # the start takes part of the 4 s
-    assert r["status"] == "timeout" and time.monotonic() - started < 4 + 1.2
+    clock = StepClock(0.03)  # readings, not wall time: a loaded box can't stretch the budget
+    m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.5, extra={"start_delay": 0.3})},  # never fresh
+                clock=clock)
+    before = clock.now
+    r = m.diagnostics(a, wait=3)  # the start (a Python process here: over 1 clock s) takes part of the 3 s
+    assert r["status"] in ("timeout", "starting")  # starting: the start alone used the 3 s up on a slow box
+    assert clock.now - before < 3 + 0.7  # one deadline: start + 3 s would be past it
 
 
 def test_diagnostics_waits_past_edit_wait_when_asked(manager, tmp_path):
@@ -2432,3 +2435,27 @@ def test_concurrent_checks_on_one_server_stay_exact(manager, tmp_path):
     tb.join(10)
     assert (outa["r"]["status"], outa["r"]["new_count"]) == ("ok", 0)  # b's error is not a's edit's
     assert outb["r"]["status"] == "ok"
+
+
+def test_a_file_grown_past_5_mb_is_closed_and_moves_the_epoch(manager, tmp_path):
+    a = touch(tmp_path / "a.py")
+    m = manager({"python": fake_spec(tmp_path)})
+    ok(m, a)
+    m.sync(a)
+    epoch = server_of(m).epoch
+    touch(a, "x = 1\n" * 1_000_000)
+    with pytest.raises(lsp.LspInputError, match="too big for the language server"):
+        m.sync(a)
+    assert m.document(a) is None and server_of(m).epoch > epoch  # the server no longer keeps the old text
+    wait_until(lambda: logged(tmp_path, "textDocument/didClose"))
+
+
+def test_a_close_moves_the_epoch_when_the_disk_changed_behind_the_doc(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
+    m = manager({"python": fake_spec(tmp_path)}, max_open=1)
+    ok(m, a)
+    m.sync(a)
+    touch(a, "y = 2\n")  # changed outside LocalForge: no files_changed
+    epoch = server_of(m).epoch
+    m.sync(b)  # the LRU closes a, whose open text the disk no longer holds
+    assert server_of(m).epoch == epoch + 1

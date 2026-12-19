@@ -950,6 +950,17 @@ def _digest(text):
     return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _disk_differs(doc):
+    """True when the disk no longer holds doc's open text: changed, gone or too big."""
+    try:
+        path = Path(uri_to_path(doc["uri"]))
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return True
+        return _digest(path.read_bytes().decode("utf-8-sig", "replace")) != doc["hash"]
+    except (OSError, TypeError):
+        return True
+
+
 def _inside(path, root):
     path, root = _key(path), _key(root)
     return path == root or path.startswith(root.rstrip("\\/") + os.sep)
@@ -1302,31 +1313,34 @@ class LspManager:
                     self._bump(s, mark)
 
     def _read(self, path):
-        """path's text as servers see it (UTF-8, BOM stripped); when unreadable, close it where open and refuse."""
+        """path's text as servers see it (UTF-8, BOM stripped); when unreadable or too big, close it where open
+        and refuse: the server must not keep text the disk no longer holds."""
         try:
             size = Path(path).stat().st_size
-            if size > MAX_FILE_BYTES:
-                raise LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
-            return Path(path).read_bytes().decode("utf-8-sig", "replace")
+            if size <= MAX_FILE_BYTES:
+                return Path(path).read_bytes().decode("utf-8-sig", "replace")
+            refused = LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
         except OSError as e:
-            try:
-                with self._hold(path, self.clock() + 1):
-                    key = _key(path)
-                    with self._lock:
-                        for s in self._servers.values():
-                            if key in s.docs and s.client is not None:
-                                try:
-                                    self._close(s, s.client, key, gone=True)
-                                except LspError:
-                                    pass
-            except LspError:
-                pass  # another call holds it: a later op closes it
-            raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
+            refused = LspInputError(f"cannot read {path}: {e.strerror or e}")
+        try:
+            with self._hold(path, self.clock() + 1):
+                key = _key(path)
+                with self._lock:
+                    for s in self._servers.values():
+                        if key in s.docs and s.client is not None:
+                            try:
+                                self._close(s, s.client, key, gone=True)
+                            except LspError:
+                                pass
+        except LspError:
+            pass  # another call holds it: a later op closes it
+        raise refused
 
     def _close(self, s, client, key, gone=False):
         """Under the lock: close key on client, keeping its last version so a reopen goes above it
         (a late push from this session must not hide the new one's). Closing a file that is gone, or text
-        the disk doesn't hold, changes what other files see: that moves the epoch."""
+        the disk doesn't hold (also when changed outside LocalForge), changes what other files see: that moves
+        the epoch."""
         doc = s.docs.pop(key)
         s.floor[key] = doc["version"]
         s.floor.move_to_end(key)
@@ -1335,7 +1349,8 @@ class LspManager:
         mark = {"at": self.clock(), "refreshed": client.diagnostics_refreshed, "seq": client.diagnostics_seq,
                 "epoch": s.epoch}
         client.close_document(doc["uri"])
-        if gone or not doc.get("on_disk"):
+        # shortcut: reads the file under the lock (5 MB at most); LRU and delete closes are rare.
+        if gone or not doc.get("on_disk") or _disk_differs(doc):
             self._bump(s, mark)
 
     def _check_client(self, s, client):
