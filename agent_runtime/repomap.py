@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import heapq
+import itertools
 import math
 import os
 import re
@@ -492,6 +493,19 @@ def _render(rows, defs_of, score, top, count):
     return "\n".join(out), [i for i in sorted(chosen, key=lambda i: (-score[i], i))]
 
 
+def _top(rel):
+    return rel.split("/", 1)[0] if "/" in rel else ""
+
+
+def _round_robin(rels):
+    """Top-level folders take turns, shallow files first in each, so a cut still reaches every module."""
+    groups = defaultdict(list)
+    for r in rels:
+        groups[_top(r)].append(r)
+    queues = [sorted(g, key=lambda r: (r.count("/"), r)) for _, g in sorted(groups.items())]
+    return [r for turn in itertools.zip_longest(*queues) for r in turn if r is not None]
+
+
 def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=20000,
               max_file_bytes=1_000_000, time_budget_seconds=20, cache=None, clock=time.monotonic):
     """Outline `root`: its most depended-on files and their key definitions, in ~budget_tokens.
@@ -510,17 +524,14 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     # Focused paths are scanned first, so a time cut loses the least useful files.
     focus_entries = [_norm_focus(root, os.fspath(f)) for f in _as_list(focus) if os.fspath(f).strip()]
     focus_paths = {rel for rel in found if any(_focus_path_match(rel, e) for e in focus_entries)}
-    # shortcut: shallow files first, so a time or file-cap cut keeps the top of the tree; not smarter than that.
-    rest = sorted((r for r in found if r not in focus_paths), key=lambda r: (r.count("/"), r)) if files is None else \
-        [r for r in found if r not in focus_paths]
-    order = [r for r in found if r in focus_paths] + rest
+    order = sorted(focus_paths) + _round_robin([r for r in found if r not in focus_paths])
     if len(order) > max_files:
         order = order[:max_files]
         truncated = True
         notes.append(f"file cap: mapped {max_files} of {files_total} files")
 
     rows, defs_of, refs_of = [], [], []
-    parsed_now, too_big, errors, time_cut, special, minified = 0, [], [], False, 0, 0
+    parsed_now, too_big, errors, time_cut, special, minified, done = 0, [], [], False, 0, 0, 0
     fetch = partial(_fetch, root, cache, max_file_bytes)
     # Reads wait on the disk (and virus scanners), so a few threads read ahead while this thread parses.
     with ThreadPoolExecutor(READ_THREADS) as pool:
@@ -531,6 +542,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
                 if clock() - t0 > time_budget_seconds:
                     time_cut = True
                     break
+                done += 1
                 if status == "big":
                     too_big.append(rel)
                     continue
@@ -560,6 +572,11 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     if time_cut:
         truncated = True
         notes.append(f"scanned {n} of {files_total} files in the time budget ({time_budget_seconds:g}s)")
+    if truncated:
+        missed = sorted({_top(r) for r in found} - {_top(r) for r in order[:done]})
+        if missed:
+            names = [m or "(root files)" for m in missed]
+            notes.append("not scanned: " + ", ".join(names[:3]) + (f", +{len(names) - 3} more" if len(names) > 3 else ""))
     if too_big:
         notes.append(f"skipped {len(too_big)} files over the size limit ({max_file_bytes} bytes): " + ", ".join(too_big[:3]))
     if special:

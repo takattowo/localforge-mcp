@@ -575,6 +575,26 @@ def test_file_cap(tmp_path):
     assert res["truncated"] and any("cap" in n for n in res["notes"])
 
 
+def six_modules(root):
+    write(root, {f"mod{m}/{'deep/' * (i % 3)}f{i:03d}.py": f"def fn_{m}_{i}(): pass\n"
+                 for m in "ABCDEF" for i in range(100)})
+
+
+def test_file_cap_takes_from_every_top_level_folder(tmp_path):
+    six_modules(tmp_path)
+    res = build_map(tmp_path, max_files=150, budget_tokens=20000)
+    per = [sum(p.startswith(f"mod{m}/") for p in paths(res)) for m in "ABCDEF"]
+    assert per == [25] * 6
+    assert not any("not scanned" in n for n in res["notes"])
+
+
+def test_a_tight_cap_names_the_folders_it_never_reached(tmp_path):
+    six_modules(tmp_path)
+    res = build_map(tmp_path, max_files=2)
+    assert sorted(paths(res)) == ["modA/f000.py", "modB/f000.py"]
+    assert "not scanned: modC, modD, modE, +1 more" in res["notes"]
+
+
 def test_big_files_are_skipped_with_a_note(tmp_path):
     write(tmp_path, {"small.py": "def s(): pass\n", "big.py": "def b(): pass\n" + "# pad\n" * 400})
     res = build_map(tmp_path, max_file_bytes=1000)
