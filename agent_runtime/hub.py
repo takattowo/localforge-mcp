@@ -781,9 +781,6 @@ class Hub:
                 inst.busy += hold
                 return inst
             replaced = inst
-            if replaced is not None:
-                # In the same hold that takes it out of instances, so close_all never misses it.
-                self._unstopped.add(replaced)
             live = expand(name, spec)
             if spec["type"] == "http":
                 if self.cfg.network == "disabled":
@@ -804,6 +801,10 @@ class Hub:
                 plan = (argv, cwd, env)
             inst = _Instance(name, session, spec)
             inst.busy += hold
+            if replaced is not None:
+                # In the same hold that takes it out of instances, so close_all never misses it, and
+                # after every check that can raise, which leave it in instances.
+                self._unstopped.add(replaced)
             self.instances[(name, session)] = inst
             if self._reaper is None:
                 self._reaper = threading.Thread(target=self._reap, name="localforge-hub-idle", daemon=True)

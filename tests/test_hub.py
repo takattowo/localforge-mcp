@@ -793,6 +793,18 @@ def test_close_all_waits_for_the_stop_of_an_instance_a_call_replaced(tmp_path, m
     assert old in stopped
 
 
+def test_a_call_that_fails_its_checks_leaves_the_old_instance_running_and_not_unstopped(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    old_pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
+    old = server.hub.instances[("fake", "default")]
+    spec = server.hub.specs["fake"]
+    server.hub.specs = {**server.hub.specs, "fake": {**spec, "cwd": str(tmp_path / "missing")}}
+    with pytest.raises(RuntimeFault, match="cwd is not a folder"):
+        server.hub._instance("fake")
+    assert server.hub.instances[("fake", "default")] is old and alive(old_pid)
+    assert old not in server.hub._unstopped  # still in instances: close_all stops it once, not twice
+
+
 def test_a_stopper_that_fails_to_start_stops_the_replaced_instance_inline(tmp_path, monkeypatch):
     import threading
     server = hub(tmp_path, {"fake": fake()})
@@ -850,7 +862,7 @@ def test_close_all_stops_an_instance_a_call_is_just_replacing(tmp_path, monkeypa
     spec = server.hub.specs["fake"]
     server.hub.specs = {**server.hub.specs, "fake": {**spec, "timeout_seconds": spec["timeout_seconds"] + 1}}
     entered, release = threading.Event(), threading.Event()
-    real_thread = threading.Thread
+    real_thread, started = threading.Thread, []
 
     class Held(real_thread):
         def __init__(self, *args, **kwargs):
@@ -858,6 +870,11 @@ def test_close_all_stops_an_instance_a_call_is_just_replacing(tmp_path, monkeypa
                 entered.set()  # out of instances, its stopper not yet registered
                 release.wait(10)
             super().__init__(*args, **kwargs)
+
+        def start(self):
+            if getattr(self._target, "__name__", "") == "_stop_replaced":
+                started.append(self)
+            super().start()
     monkeypatch.setattr(threading, "Thread", Held)
     call = real_thread(target=server.hub._instance, args=("fake",), daemon=True)
     call.start()
@@ -868,6 +885,7 @@ def test_close_all_stops_an_instance_a_call_is_just_replacing(tmp_path, monkeypa
     finally:
         release.set()
         call.join(10)
+    assert not started  # close_all was done by then: the call stopped the old one inline, in no stopper thread
     server.hub.close_all()
 
 
