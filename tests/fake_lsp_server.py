@@ -8,6 +8,7 @@ Scenario keys (all optional):
   capabilities: the initialize result's capabilities.
   pull: true sends client/registerCapability for textDocument/diagnostic (id "reg-pull") after initialized.
   after_initialized: messages sent after initialized. One with an "id" is a request to the client.
+  raw: strings written to stdout as they are, after after_initialized (broken frames).
   send_on: {method: [messages]} sent when that method arrives, before its answer. In them, the strings
            "$uri" and "$version" become the received params.textDocument.uri / .version.
   responses: {method: result}; sequences: {method: [result, ...]} answered in order, the last repeats;
@@ -115,6 +116,10 @@ def main():
                         "identifier": "fake", "interFileDependencies": True, "workspaceDiagnostics": False}}]}}))
             for out in sc.get("after_initialized", []):
                 send(with_jsonrpc(out))
+            for raw in sc.get("raw", []):
+                with _lock:
+                    sys.stdout.buffer.write(raw.encode("utf-8"))
+                    sys.stdout.buffer.flush()
         if "id" not in message:
             continue
         reply = {"jsonrpc": "2.0", "id": message["id"]}

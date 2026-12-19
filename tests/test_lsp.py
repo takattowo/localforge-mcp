@@ -515,6 +515,93 @@ def test_close_kills_a_server_that_ignores_shutdown_and_exit(make, tmp_path):
     assert logged(tmp_path, "shutdown") and logged(tmp_path, "exit")  # exit even after shutdown timed out
 
 
+def test_unencodable_params_fail_only_that_call(make):
+    client = make(responses={"textDocument/hover": {"contents": "hi"}})
+    for bad in ({"x": object()}, {"x": "\ud800"}):
+        with pytest.raises(lsp.LspError) as e:
+            client.request("textDocument/hover", bad, 1)
+        assert e.value.kind == "error" and "encode" in str(e.value)
+        with pytest.raises(lsp.LspError, match="encode"):
+            client.notify("x/y", bad)
+    assert client.request("textDocument/hover", {}, 5) == {"contents": "hi"} and not client.dead
+
+
+def test_notify_after_death_raises_dead(make):
+    client = make(crash_after=2)
+    client.notify("x/y")  # the crash
+    assert client.wait_for(lambda: client.dead, 5)
+    with pytest.raises(lsp.LspError) as e:
+        client.notify("x/y")
+    assert e.value.kind == "dead"
+
+
+class BrokenStdin(io.RawIOBase):
+    def writable(self):
+        return True
+
+    def write(self, data):
+        raise RuntimeError("pipe trouble")
+
+
+def test_any_write_failure_kills_the_client(tmp_path):
+    proc = FakeProc()
+    proc.stdin = BrokenStdin()
+    client = lsp.LspClient(["fake"], tmp_path, spawn=lambda argv, cwd, env: (proc, proc.kill))
+    client.connect()
+    try:
+        with pytest.raises(lsp.LspError) as e:
+            client.request("x", {}, 5)
+        assert e.value.kind == "dead" and "cannot write" in str(e.value) and "pipe trouble" in str(e.value)
+    finally:
+        client.close()
+
+
+def test_a_server_that_stops_reading_is_dead(tmp_path):
+    proc = FakeProc()
+    client = lsp.LspClient(["fake"], tmp_path, spawn=lambda argv, cwd, env: (proc, proc.kill))
+    client.connect()
+    try:
+        with pytest.raises(lsp.LspError) as e:
+            for _ in range(1100):  # the writer is stuck on the first; the rest queue up
+                client.notify("x/y", {})
+        assert e.value.kind == "dead" and "stopped reading" in str(e.value)
+    finally:
+        proc.stdin.release.set()
+        client.close()
+
+
+def test_bad_server_requests_get_invalid_params(make, tmp_path):
+    make(after_initialized=[
+        {"id": 1, "method": "workspace/configuration", "params": {"items": [None]}},
+        {"id": 2, "method": "client/registerCapability", "params": {"registrations": [{"method": "x"}]}},
+        {"id": 3, "method": "workspace/configuration", "params": "nope"}])
+    wait_until(lambda: len([e for e in read_log(tmp_path) if "reply_to" in e]) == 3)
+    assert [(e["reply_to"], e["error"]["code"]) for e in read_log(tmp_path) if "reply_to" in e] == [
+        (1, -32602), (2, -32602), (3, -32602)]
+
+
+def test_unreadable_frame_is_skipped_but_bad_length_is_fatal(make):
+    log = lsp.encode_message({"jsonrpc": "2.0", "method": "window/logMessage",
+                              "params": {"type": 3, "message": "still here"}}).decode()
+    client = make(raw=["Content-Length: 5\r\n\r\n{bad}", log, "Content-Length: abc\r\n\r\n{}"])
+    assert client.wait_for(lambda: client.dead, 5)
+    assert list(client.logs) == ["info: still here"] and "unreadable" in client.dropped
+    assert "framing" in client.dead
+
+
+def test_start_fails_cleanly(tmp_path):
+    for keys, timeout, kind in [({"errors": {"initialize": {"code": -32603, "message": "no"}}}, 10, "error"),
+                                ({"delays": {"initialize": 3}}, 0.5, "timeout")]:
+        client = lsp.LspClient(scenario(tmp_path, **keys), tmp_path)
+        with pytest.raises(lsp.LspError) as e:
+            client.start(timeout)
+        assert e.value.kind == kind and client.dead
+    client = lsp.LspClient([str(tmp_path / "no-such-server.exe")], tmp_path)
+    with pytest.raises(lsp.LspError) as e:
+        client.start(1)
+    assert e.value.kind == "dead" and "cannot start" in str(e.value)
+
+
 # --- the manager ---
 
 def fake_spec(tmp_path, language="python", extensions=(".py",), root_markers=(), **keys):

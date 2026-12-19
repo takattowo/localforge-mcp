@@ -231,6 +231,10 @@ def encode_message(message):
     return b"Content-Length: %d\r\n\r\n" % len(body) + body
 
 
+class FramingError(ValueError):
+    """The stream lost its framing: nothing after it can be trusted."""
+
+
 def read_message(stream):
     """The next message from a binary stream, or None at EOF. Short reads are fine."""
     length = None
@@ -248,7 +252,7 @@ def read_message(stream):
             try:
                 length = int(value)
             except ValueError:
-                length = None
+                raise FramingError(f"bad Content-Length {value[:40]!r}") from None
     body = bytearray()
     while len(body) < length:
         chunk = stream.read(length - len(body))
@@ -261,6 +265,7 @@ def read_message(stream):
 # --- the client ---
 
 LOG_LINES = 200
+MAX_QUEUED = 1000  # outgoing messages; more means the server stopped reading its input
 
 
 class LspError(Exception):
@@ -269,6 +274,14 @@ class LspError(Exception):
     def __init__(self, kind, message, code=None):
         super().__init__(message)
         self.kind, self.message, self.code = kind, message, code
+
+
+def _encode(message):
+    """encode_message, with a value JSON or UTF-8 can't carry as an LspError for the caller alone."""
+    try:
+        return encode_message(message)
+    except (TypeError, ValueError) as e:  # UnicodeEncodeError is a ValueError
+        raise LspError("error", f"cannot encode {message.get('method')}: {e}") from None
 
 
 class _Slot:
@@ -351,7 +364,11 @@ class LspClient:
 
     def connect(self):
         """Spawn the server and start the reader, writer and stderr threads; start() also initializes."""
-        self.proc, self.kill_tree = self.spawn(self.argv, str(self.root), None)
+        try:
+            self.proc, self.kill_tree = self.spawn(self.argv, str(self.root), None)
+        except OSError as e:
+            self._die(f"cannot start {self.argv[0]}: {e}")
+            raise LspError("dead", self.dead) from None
         self._stderr_thread = threading.Thread(target=self._drain, daemon=True)
         self._stderr_thread.start()
         threading.Thread(target=self._write, daemon=True).start()
@@ -360,14 +377,16 @@ class LspClient:
     def request(self, method, params=None, timeout=5):
         slot = _Slot()
         with self._lock:
-            if self.dead:
-                raise LspError("dead", self.dead)
             request_id = next(self._ids)
-            self._pending[request_id] = slot
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             message["params"] = params
-        self._outbox.put(message)
+        data = _encode(message)
+        with self._lock:
+            if self.dead:
+                raise LspError("dead", self.dead)
+            self._pending[request_id] = slot
+        self._put(data, request_id)
         deadline = self.clock() + timeout
         try:
             while not slot.event.wait(0.05):
@@ -378,7 +397,8 @@ class LspClient:
                 self._pending.pop(request_id, None)
             if not slot.event.is_set() and not self.dead:
                 # The writer drops it if it is still queued, and this cancel with it.
-                self._outbox.put({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": request_id}})
+                cancel = {"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": request_id}}
+                self._outbox.put((encode_message(cancel), None, request_id))
         reply = slot.reply
         if "_dead" in reply:
             raise LspError("dead", reply["_dead"])
@@ -393,32 +413,39 @@ class LspClient:
         message = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             message["params"] = params
-        self._outbox.put(message)
+        self._put(_encode(message))
+
+    def _put(self, data, request_id=None):
+        if self._outbox.qsize() >= MAX_QUEUED:
+            self._die("the server stopped reading its input" + self.tail())
+            raise LspError("dead", self.dead)
+        self._outbox.put((data, request_id, None))
 
     def _write(self):
-        unsent = set()  # requests given up on while queued: their cancels stay unsent too
+        """Writes queued (bytes, request id, id a cancel is for); skips requests given up on while queued."""
+        unsent = set()  # those requests: their cancels stay unsent too
         while True:
-            message = self._outbox.get()
-            if message is None:
+            item = self._outbox.get()
+            if item is None:
                 try:
                     self.proc.stdin.close()
                 except (OSError, ValueError):
                     pass
                 return
-            method = message.get("method")
-            if method == "$/cancelRequest" and message["params"]["id"] in unsent:
-                unsent.discard(message["params"]["id"])
+            data, request_id, cancels = item
+            if cancels in unsent:
+                unsent.discard(cancels)
                 continue
-            if method is not None and "id" in message:
+            if request_id is not None:
                 with self._lock:
-                    given_up = message["id"] not in self._pending
+                    given_up = request_id not in self._pending
                 if given_up:
-                    unsent.add(message["id"])
+                    unsent.add(request_id)
                     continue
             try:
-                self.proc.stdin.write(encode_message(message))
+                self.proc.stdin.write(data)
                 self.proc.stdin.flush()
-            except (OSError, ValueError) as e:
+            except Exception as e:  # noqa: BLE001 - any failure here means the pipe is unusable
                 self._die(f"cannot write to the server: {e}" + self.tail())
                 return
 
@@ -455,6 +482,9 @@ class LspClient:
                 if message is None:
                     break
                 self._route(message)
+        except FramingError as e:
+            self._die(f"bad framing from the server: {e}" + self.tail())
+            self.kill_tree()
         except (OSError, ValueError):  # a closed pipe
             pass
         finally:
@@ -473,7 +503,12 @@ class LspClient:
             method = message.get("method")
             if isinstance(method, str):
                 if "id" in message:
-                    self._outbox.put({"jsonrpc": "2.0", "id": message["id"], **self._answer(method, message)})
+                    try:
+                        data = encode_message({"jsonrpc": "2.0", "id": message["id"], **self._answer(method, message)})
+                    except Exception:  # noqa: BLE001 - malformed params: answer, or the server waits forever
+                        data = encode_message({"jsonrpc": "2.0", "id": message["id"],
+                                               "error": {"code": -32602, "message": "Invalid params"}})
+                    self._outbox.put((data, None, None))
                 else:
                     self._notification(method, message.get("params") or {})
                 return
@@ -487,6 +522,8 @@ class LspClient:
 
     def _answer(self, method, message):
         params = message.get("params") or {}
+        if not isinstance(params, dict):
+            raise ValueError("params is not an object")
         if method == "workspace/configuration":
             return {"result": [self._setting(item.get("section")) for item in params.get("items", [])]}
         if method == "client/registerCapability":
