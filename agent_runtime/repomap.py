@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import time
+import warnings
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
@@ -86,11 +87,15 @@ def _py_class_signature(node):
 
 def _parse_py(text):
     try:
-        tree = ast.parse(text)
-    except SyntaxError as e:
-        return (), Counter(), f"syntax error (line {e.lineno})"
-    except (ValueError, RecursionError, MemoryError) as e:
-        return (), Counter(), f"could not parse ({type(e).__name__})"
+        # parsing runs on one thread only, so catch_warnings is safe here
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", DeprecationWarning)
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # Python 2, a stray BOM, a huge expression: the line patterns still find the defs
+        defs, refs, _ = _parse_pattern("py", text)
+        return defs, refs, "syntax error"
     defs = []
 
     def add(node, depth, parent):
@@ -245,7 +250,15 @@ def _swift_rules():
     ]
 
 
+def _py_rules():
+    return [
+        (rf"^{_SP}*class{_SP}+(?P<name>[A-Za-z_]\w*)", True, None),
+        (rf"^{_SP}*(?:async{_SP}+)?def{_SP}+(?P<name>[A-Za-z_]\w*)", True, None),
+    ]
+
+
 _RULESETS = {
+    "py": (_py_rules, 0),
     "ts": (_ts_rules, 0), "cs": (_cs_rules, 0), "java": (_java_rules, 0), "go": (_go_rules, 0),
     "rs": (_rust_rules, 0), "ps": (_ps_rules, re.I), "gd": (_gd_rules, 0), "c": (_c_rules, 0),
     "rb": (_rb_rules, 0), "php": (_php_rules, 0), "swift": (_swift_rules, 0)}
@@ -564,7 +577,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
                     minified += 1
                     continue
                 if hit[2]:
-                    errors.append(f"{rel}: {hit[2]}")
+                    errors.append(rel)
                 rows.append(rel)
                 defs_of.append(hit[0])
                 refs_of.append(hit[1])
@@ -584,7 +597,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     if vendored + minified:
         notes.append(f"{vendored + minified} vendored or minified files left out")
     if errors:
-        notes.append(f"skipped {len(errors)} unparsable files: " + "; ".join(errors[:5]) + (f"; +{len(errors) - 5} more" if len(errors) > 5 else ""))
+        notes.append(f"{len(errors)} Python files read by patterns (syntax error): " + ", ".join(errors[:3]) + (f", +{len(errors) - 3} more" if len(errors) > 3 else ""))
 
     # who defines what
     definers_all = defaultdict(list)

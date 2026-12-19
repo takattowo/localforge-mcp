@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import textwrap
 import time
+import warnings
 
 import pytest
 from agent_runtime.repomap import build_map
@@ -310,11 +311,28 @@ def test_python_signatures_elide_defaults_keep_return_annotation(tmp_path):
     assert not any("inner" in line for line in out)
 
 
-def test_python_syntax_error_is_skipped_with_a_note(tmp_path):
-    write(tmp_path, {"bad.py": "def broken(:\n", "good.py": "def fine(): pass\n"})
+def test_python_that_ast_cannot_read_falls_back_to_patterns(tmp_path):
+    write(tmp_path, {"old.py": """
+        print "hello"
+        def old(x):
+            print x
+        class Legacy:
+            def method(self): pass
+    """, "good.py": "def fine(): pass\n"})
     res = build_map(tmp_path)
-    assert paths(res) == ["good.py"]
-    assert any("bad.py" in n and "syntax" in n for n in res["notes"])
+    out = lines(res)
+    assert "│def old(x):" in out and "│class Legacy:" in out and "│    def method(self): pass" in out
+    assert any(n.startswith("1 Python files read by patterns (syntax error)") and "old.py" in n for n in res["notes"])
+    assert not any("skipped" in n for n in res["notes"])
+
+
+def test_python_parse_warnings_stay_quiet(tmp_path, capsys):
+    write(tmp_path, {"w.py": 'PATTERN = "\\d+"\ndef fine(): pass\n'})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = build_map(tmp_path)
+    assert "│def fine():" in lines(res)
+    assert not caught and not capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name,source,expected", [
