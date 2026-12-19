@@ -506,7 +506,10 @@ def _glob_tokens(glob):
         elif c == "\\" and i + 1 < len(glob):
             i += 1
             tokens.append(("sep" if glob[i] == "/" else "lit", re.escape(glob[i])))
-        elif c == "[" and (end := glob.find("]", i + (3 if glob[i + 1:i + 2] in ("!", "^") else 2))) != -1:
+        elif c == "[" and (end := glob.find("]", i + (3 if glob[i + 1:i + 2] in ("!", "^") else 2))) == -1:
+            # ripgrep refuses an unclosed class too.
+            raise RuntimeFault("invalid_arguments", f"Invalid glob {glob!r}: unclosed character class; missing ']'")
+        elif c == "[":
             # A ] right after [ or [! is part of the class.
             body = glob[i + 1:end]
             negate = body[0] in "!^"
@@ -638,6 +641,12 @@ def _compile_failed(result):
     be read, and any output means the search ran."""
     return (result.returncode == 2 and not (result.stdout or "").strip()
             and any(mark in (result.stderr or "") for mark in RG_REGEX_ERRORS))
+
+
+def _rg_stopped(result, events):
+    """True when a --json run exited 2 without its closing summary: ripgrep gave up part way, not just on
+    files it could not read."""
+    return result.returncode == 2 and not any(event.get("type") == "summary" for event in events)
 # difflib grows worse than quadratically on big repetitive files,
 # so edits above this many characters (before + after) skip the diff.
 EDIT_DIFF_MAX_INPUT = 128_000
@@ -2301,9 +2310,10 @@ class Capabilities:
             out.update(results=found[start:start + maximum], truncated=len(found) > start + maximum)
         elif offset is not None:
             out["results"] = out["results"][start:]
-        if out.get("exit_code") not in (None, 0, 1, 2):
+        if out.get("incomplete") or out.get("exit_code") not in (None, 0, 1, 2):
             # ripgrep stopped early (see error): matches may be missing, so no next page. Exit 2 (files it
-            # could not read, see error) skips the same files on every page, so paging still holds.
+            # could not read, see error) skips the same files on every page, so paging still holds, unless
+            # it came without the closing summary.
             out["incomplete"] = True
         elif offset is not None and out.get("truncated"):
             out["next_offset"] = start + maximum
@@ -2497,11 +2507,15 @@ class Capabilities:
 
     def _run_rg(self, command, cwd=None):
         try:
-            return subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=RG_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL,
-                                  env=safe_environment(self.cfg))
+            result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=RG_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL,
+                                    env=safe_environment(self.cfg))
         except subprocess.TimeoutExpired:
             raise _search_timed_out() from None
+        # A bad -g glob stops ripgrep before it searches anything: an argument error, as a bad regex is.
+        if result.returncode == 2 and "error parsing glob" in (result.stderr or ""):
+            raise RuntimeFault("invalid_arguments", f"Invalid glob: {self._rg_error(result)}")
+        return result
 
     def _run_rg_regex(self, command, out_note, cwd=None):
         """Run a content search; a regex ripgrep's default engine rejects
@@ -2615,6 +2629,8 @@ class Capabilities:
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "more_in_file": sorted(cut), "exit_code": result.returncode,
                "applied_excludes": excludes}
+        if _rg_stopped(result, events):
+            out["incomplete"] = True
         if notes:
             out["note"] = notes[0]
         err = self._rg_error(result)
@@ -2638,6 +2654,8 @@ class Capabilities:
             if path and number.isdigit():
                 counts[path] = int(number)
         out = {"engine": "ripgrep", "counts": counts, "exit_code": result.returncode, "applied_excludes": excludes}
+        if events is not None and _rg_stopped(result, events):
+            out["incomplete"] = True
         if notes:
             out["note"] = notes[0]
         err = Capabilities._rg_error(result)
@@ -2707,6 +2725,8 @@ class Capabilities:
         total = sum(1 for event in events if event.get("type") == "match")
         out = {"engine": "ripgrep", **_spread_page(matches, maximum, total), "more_in_file": sorted(cut), "exit_code": result.returncode,
                "applied_excludes": applied}
+        if _rg_stopped(result, events):
+            out["incomplete"] = True
         if notes:
             out["note"] = notes[0]
         err = self._rg_error(result)

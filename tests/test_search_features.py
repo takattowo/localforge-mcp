@@ -203,6 +203,34 @@ def test_multiline_match_is_a_block_of_consecutive_lines(tmp_path, request, engi
     assert server.call("search", {**args, "count": True})["total"] == 2
 
 
+@ENGINES
+def test_bad_glob_is_refused(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n")
+    for args in ({"query": "hit"}, {"files_only": True}, {"query": "hit", "count": True}):
+        with pytest.raises(RuntimeFault) as bad:
+            server.call("search", {**args, "glob": ["[a"]})
+        assert bad.value.code == "invalid_arguments" and "glob" in bad.value.message, args
+
+
+def test_ripgrep_that_stops_before_its_summary_marks_the_page_incomplete(tmp_path, monkeypatch):
+    if not find_rg():
+        pytest.skip("ripgrep unavailable")
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\nhit\n")
+    real = Capabilities._run_rg
+
+    def stopped(self, command, cwd=None):
+        result = real(self, command, cwd=cwd)
+        result.returncode = 2
+        result.stdout = "\n".join(line for line in result.stdout.splitlines() if '"summary"' not in line)
+        return result
+    monkeypatch.setattr(Capabilities, "_run_rg", stopped)
+    out = server.call("search", {"query": "hit", "offset": 0, "max_results": 1})
+    assert out["incomplete"] is True and "next_offset" not in out, out
+
+
 def test_ranges_key_files_by_their_real_path(tmp_path):
     # require_absolute_paths is off here, so each entry's paths are relative to its own cwd.
     server = make(tmp_path)
