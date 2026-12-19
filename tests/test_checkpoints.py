@@ -6,6 +6,7 @@ import shutil
 import stat
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 from agent_runtime import checkpoints
@@ -776,3 +777,52 @@ def test_settle_reports_a_file_it_cannot_read_instead_of_raising(store, work, mo
     result = store.settle(entry["id"])
     assert result["skipped"] == "error" and "PermissionError" in result["error"]
 
+
+def test_a_big_group_restore_reads_the_index_once_not_once_per_file(tmp_path, work, monkeypatch):
+    root = tmp_path / "ck"
+    (root / "blobs").mkdir(parents=True)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    lines = []
+    for n in range(50_000):
+        path = str(work / f"f{n}")
+        lines.append(json.dumps({"entry": {
+            "id": f"{n:013d}", "group": "big" if n < 400 else f"g{n}", "time": stamp, "path": path, "key": path,
+            "action": "write", "existed": False, "size": None, "sha256": None, "mode": None,
+            "after_sha256": None, "settled": True, "undone": None}}))
+    (root / "index.jsonl").write_text("\n".join(lines) + "\n")
+    store = CheckpointStore(root)
+    monkeypatch.setattr(store, "_restore_one", lambda entry, last, undo_group, own=None: {
+        "path": entry["path"], "entry_id": entry["id"], "result": "deleted"})
+    started = time.perf_counter()
+    assert len(store.restore(group="big")["restored"]) == 400
+    assert time.perf_counter() - started < 2  # about 13 s when each file rescans the index
+    store.close()
+
+
+def test_a_save_in_another_thread_does_not_wait_for_a_group_restore(store, work, monkeypatch):
+    files = [work / f"f{i}" for i in range(3)]
+    group = store.begin()
+    for f in files:
+        f.write_bytes(b"old")
+        edit(store, f, b"new", group)
+    other = work / "other.txt"
+    other.write_bytes(b"o")
+    saved, held_up = threading.Event(), []
+
+    def do_save():
+        store.save(other, group=store.begin(), action="write")
+        saved.set()
+
+    thread = threading.Thread(target=do_save)
+    real = store._restore_one
+
+    def slow(entry, last, undo_group, own=None):
+        if not held_up:  # the first file: the save has to get through while the restore is still going
+            thread.start()
+            held_up.append(not saved.wait(2))
+        return real(entry, last, undo_group, own)
+
+    monkeypatch.setattr(store, "_restore_one", slow)
+    assert len(store.restore(group=group)["restored"]) == 3
+    thread.join(5)
+    assert held_up == [False]
