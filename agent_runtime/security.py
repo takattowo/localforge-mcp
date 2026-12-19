@@ -339,6 +339,7 @@ def _env_denied(cfg, key):
     return any(fnmatch.fnmatch(key.upper(), pattern.upper()) for pattern in cfg.deny_environment)
 
 def _extra_environment(cfg):
+    """The config's extra_environment as strings, minus the names deny_environment blocks."""
     return {str(k): str(v) for k, v in cfg.extra_environment.items() if not _env_denied(cfg, k)}
 
 def child_environment(cfg, own=None):
