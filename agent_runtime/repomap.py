@@ -501,7 +501,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
                 if status == "skip":
                     continue
                 if hit is None:
-                    hit = _parse(_ext(rel), data.decode("utf-8", "replace"))
+                    hit = _parse(_ext(rel), data.decode("utf-8-sig", "replace"))
                     parsed_now += 1
                     # shortcut: stale versions of a changed file stay in the cache; the caller can clear it when it grows.
                     if cache is not None:

@@ -234,6 +234,17 @@ def test_python_syntax_error_is_skipped_with_a_note(tmp_path):
     assert any("bad.py" in n and "syntax" in n for n in res["notes"])
 
 
+@pytest.mark.parametrize("name,source,expected", [
+    ("bom.py", "def fine(): pass\n", "│def fine():"),
+    ("Bom.cs", "public class Bom\n{\n    public void Go() { }\n}\n", "│public class Bom"),
+    ("bom.ps1", "function Get-Bom {\n}\n", "│function Get-Bom {"),
+])
+def test_files_with_a_bom_give_their_defs(tmp_path, name, source, expected):
+    (tmp_path / name).write_text(source, encoding="utf-8-sig")
+    res = build_map(tmp_path)
+    assert expected in lines(res) and not res["notes"]
+
+
 TS = """
 export class ApiClient extends Base {
   async fetchData(url: string): Promise<Data> {
