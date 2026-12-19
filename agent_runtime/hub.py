@@ -393,7 +393,8 @@ class Stdio(Connection):
         self.stderr = deque(maxlen=STDERR_LINES)
         self.noise = deque(maxlen=5)  # stdout lines that weren't JSON, for a failed start's error
         # One writer thread: a server that stops reading stdin blocks no caller, and close() still ends it.
-        self._outbox, self._writer = queue.SimpleQueue(), None
+        # Requests given up on while queued (a server not reading): their cancels stay unsent too.
+        self._outbox, self._writer, self._unsent = queue.SimpleQueue(), None, set()
         self.processes, self.job = processes, None
         self._exited_at = None
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -467,7 +468,7 @@ class Stdio(Connection):
         self._outbox.put((message, data))
 
     def _write(self):
-        unsent = set()  # requests given up on while queued (a server not reading): their cancels stay unsent too
+        unsent = self._unsent
         while True:
             message, data = self._outbox.get()
             try:
@@ -482,7 +483,9 @@ class Stdio(Connection):
                     with self._lock:
                         given_up = message["id"] not in self._pending
                     if given_up:
-                        unsent.add(message["id"])
+                        # No cancel is ever queued for initialize, so nothing would clear its id.
+                        if message["method"] != "initialize":
+                            unsent.add(message["id"])
                         continue
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()

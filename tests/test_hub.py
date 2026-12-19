@@ -827,6 +827,23 @@ def test_a_request_given_up_while_it_waits_to_be_written_is_never_sent_nor_cance
     assert len(cancelled) == 1 and cancelled[0] in sent
 
 
+def test_a_given_up_initialize_is_dropped_without_being_remembered_for_a_cancel(tmp_path):
+    import os
+    from agent_runtime.hub import Stdio
+    server = hub(tmp_path, {"fake": fake()})
+    conn = Stdio("fake", [sys.executable, "-u", FAKE], str(tmp_path), dict(os.environ), server.processes, False)
+    try:
+        # Nobody waits for either (neither is pending): the writer drops them. Only the call can have a cancel.
+        conn._send({"jsonrpc": "2.0", "id": 98, "method": "initialize", "params": {}})
+        conn._send({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "echo"}})
+        conn.notify("notifications/test")
+        assert until(conn._outbox.empty)
+        time.sleep(0.2)  # the last one was taken: what came before it is done
+        assert conn._unsent == {99}
+    finally:
+        conn.close()
+
+
 def test_parallel_calls_share_one_start_and_run_side_by_side(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     server = hub(tmp_path, {"fake": fake()})
