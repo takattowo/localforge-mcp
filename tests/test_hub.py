@@ -164,6 +164,18 @@ def test_bad_entries_are_refused_with_a_clear_message(tmp_path, monkeypatch):
         mcp(server, action="call", server="unset", tool="echo")
 
 
+def test_nan_and_infinite_timeouts_are_refused(tmp_path):
+    nan = float("nan")
+    # json.loads reads NaN, and every comparison with it is False.
+    server = hub(tmp_path, {"t": fake(timeout_seconds=nan), "s": fake(startup_timeout_seconds=nan),
+                            "i": fake(idle_seconds=nan), "fake": fake()})
+    for name, key in (("t", "timeout_seconds"), ("s", "startup_timeout_seconds"), ("i", "idle_seconds")):
+        assert key in entry(server, name)["last_error"]
+    for bad in (nan, float("inf")):
+        with pytest.raises(RuntimeFault, match="timeout_seconds must be a positive number"):
+            mcp(server, action="call", server="fake", tool="echo", timeout_seconds=bad)
+
+
 @pytest.mark.parametrize("kind", [["stdio"], {"a": 1}])
 def test_a_malformed_type_is_reported_and_does_not_stop_startup(tmp_path, kind):
     server = hub(tmp_path, {"bad": {"type": kind, "command": "x"}, "fake": fake()})

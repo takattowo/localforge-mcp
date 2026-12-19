@@ -11,6 +11,7 @@ import difflib
 import hashlib
 import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -77,7 +78,8 @@ def _strings(name, key, value, kind):
 def _number(name, key, value, default, low, high, zero=False):
     if value is None:
         return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value > high or value < low or (
+    # not low <= value <= high, so NaN fails too: every comparison with it is False.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high or (
             value == low and not zero):
         raise _bad(name, f"{key} must be a number of seconds, {'0 to' if zero else 'above ' + str(low) + ', up to'} "
                          f"{high}")
@@ -1099,7 +1101,8 @@ class Hub:
         if not isinstance(arguments, dict):
             raise RuntimeFault("invalid_arguments", "arguments must be an object (or a JSON string of one)")
         if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or
-                                            not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0):
+                                            not isinstance(timeout_seconds, (int, float)) or
+                                            not 0 < timeout_seconds < math.inf):  # NaN and inf fail too
             raise RuntimeFault("invalid_arguments", "timeout_seconds must be a positive number")
         limit = min(float(timeout_seconds or spec["timeout_seconds"]), MAX_CALL_SECONDS)
         deadline = time.monotonic() + limit
