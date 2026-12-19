@@ -1193,6 +1193,22 @@ def test_writes_retry_a_file_another_program_holds_for_a_moment(tmp_path, monkey
     server.cap.filesystem("write", "a.txt", "one")
     assert len(calls) == 3 and target.read_text() == "one"
 
+def test_writes_retry_a_lock_violation_too(tmp_path, monkeypatch):
+    # WinError 33 (lock violation) is as passing as a sharing violation: antivirus scanners cause both.
+    server = make(tmp_path)
+    target, real, calls = (tmp_path / "a.txt").resolve(), os.replace, []
+
+    def locked_once(src, dst):
+        if Path(dst).resolve() != target:
+            return real(src, dst)
+        calls.append(src)
+        if len(calls) == 1:
+            raise PermissionError(errno.EACCES, "Lock violation", None, 33)
+        return real(src, dst)
+    monkeypatch.setattr(os, "replace", locked_once)
+    server.cap.filesystem("write", "a.txt", "one")
+    assert len(calls) == 2 and target.read_text() == "one"
+
 def test_writes_onto_a_file_locked_for_good_fail_fast(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("old")
@@ -1230,6 +1246,18 @@ def test_delete_and_move_refuse_a_junction_and_leave_its_folder_alone(tmp_path):
     # A plain folder still goes.
     server.cap.filesystem("delete", "real", recursive=True)
     assert not (tmp_path / "real").exists()
+
+def test_a_folder_lstat_cannot_read_is_not_taken_for_a_link(tmp_path, monkeypatch):
+    from agent_runtime.capabilities import _refuse_link
+    (tmp_path / "plain").mkdir()
+    real = os.lstat
+
+    def denied(path, *args, **kwargs):
+        if os.path.basename(path) == "plain":
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(os, "lstat", denied)
+    assert _refuse_link("plain", str(tmp_path)) is None
 
 def test_a_failed_patch_write_still_tells_the_servers_about_the_files_written(tmp_path, monkeypatch):
     server = make(tmp_path)

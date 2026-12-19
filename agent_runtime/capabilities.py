@@ -111,25 +111,28 @@ def _discard(path, error):
                                        f"removed ({e.strerror or e}): delete it by hand.") from error
 
 
-def _replace_retrying(src, dest, seconds=None):
-    """os.replace, retried on PermissionError (on Windows only access denied and sharing violation)
-    for seconds, default REPLACE_RETRY_SECONDS."""
+def _replace_retrying(src, dest, seconds=None, pause=0.25):
+    """os.replace, retried on PermissionError every pause seconds for seconds, default REPLACE_RETRY_SECONDS."""
     deadline = time.monotonic() + (REPLACE_RETRY_SECONDS if seconds is None else seconds)
     while True:
         try:
             return os.replace(src, dest)
-        except PermissionError as e:
-            if getattr(e, "winerror", None) not in (None, 5, 32) or time.monotonic() >= deadline:
+        except PermissionError:
+            if time.monotonic() >= deadline:
                 raise
-            time.sleep(0.1)
+            time.sleep(pause)
 
 
 def _refuse_link(path, work_dir):
-    """Refuse a symlink or junction as the path to delete or move: resolving it would act on the folder it points to."""
+    """Refuse a symlink or junction as the path to delete or move: resolving it would act on what it points to."""
     raw = os.path.abspath(os.path.join(work_dir, os.path.expandvars(os.path.expanduser(str(path)))))
-    if os.path.lexists(raw) and repomap._is_link(raw):
+    try:
+        st = os.lstat(raw)
+    except OSError:
+        return  # missing or unreadable: the action itself says so
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1):
         raise RuntimeFault("invalid_arguments", f"{raw} is a link (symlink or junction); delete or move the folder "
-                                                "it points to by its real path, or remove the link with execute")
+                                                "or file it points to by its real path, or remove the link with execute")
 
 
 def _first_link(folder):
@@ -2751,7 +2754,7 @@ class Capabilities:
         try:
             Path(temp).write_bytes(raw)
             # Antivirus or another program may hold the file for a moment; a real lock still fails fast.
-            _replace_retrying(temp, target, WRITE_RETRY_SECONDS)
+            _replace_retrying(temp, target, WRITE_RETRY_SECONDS, 0.1)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
