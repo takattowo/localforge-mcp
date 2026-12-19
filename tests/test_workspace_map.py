@@ -268,6 +268,45 @@ def test_a_folder_git_ignores_is_not_mapped_and_says_so(tmp_path):
     assert "this folder is ignored by git; nothing to map" in result["notes"]
 
 
+def _ignored_build(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])
+    (repo / ".gitignore").write_text("build/\n")
+    (repo / "build").mkdir()
+    (repo / "build" / "out.py").write_text("def built_function():\n    pass\n")
+    return repo / "build"
+
+
+@needs_git
+def test_the_ignored_folder_check_walks_no_more_than_repo_map_max_files(tmp_path, monkeypatch):
+    build = _ignored_build(tmp_path)
+
+    def endless(root):
+        for n in range(5):
+            yield f"n{n}.txt"
+        raise AssertionError("walked past repo_map_max_files")
+    monkeypatch.setattr(repomap, "iter_files", endless)
+    result = _map(make(tmp_path, repo_map_max_files=5), build)
+    # No source file among the first 5, so no note.
+    assert "this folder is ignored by git; nothing to map" not in result["notes"]
+
+
+@needs_git
+def test_no_ignored_note_when_check_ignore_fails(tmp_path, monkeypatch):
+    build = _ignored_build(tmp_path)
+    server = make(tmp_path)
+    real = server.cap._repo_map_git
+
+    def failing(root, *args):
+        if args[:1] == ("check-ignore",):
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: not a git repository")
+        return real(root, *args)
+    monkeypatch.setattr(server.cap, "_repo_map_git", failing)
+    result = _map(server, build)
+    assert result["files_total"] == 0
+    assert "this folder is ignored by git; nothing to map" not in result["notes"]
+
+
 @needs_git
 def test_a_folder_git_does_not_ignore_gets_no_ignored_note_when_its_files_are_ignored(tmp_path):
     repo = _repo(tmp_path / "repo")

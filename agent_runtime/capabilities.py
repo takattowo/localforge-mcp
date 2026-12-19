@@ -11,6 +11,7 @@ from pathlib import Path
 import fnmatch
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -70,7 +71,6 @@ def _remove_read_only(func, path, exc):
         raise
 
 _RMTREE_HOOK = "onexc" if sys.version_info >= (3, 12) else "onerror"
-_JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 # How long a cross-drive move retries putting a file's copy in place: antivirus or the search
 # indexer can hold a file for a moment after it is written (npm retries the same way).
 REPLACE_RETRY_SECONDS = 2
@@ -136,12 +136,13 @@ def _first_link(folder):
     """The first symlink or junction inside folder, else None: copying a folder follows them."""
     for root, dirs, files in os.walk(folder):
         for name in dirs + files:
-            try:
-                info = os.lstat(os.path.join(root, name))
-            except FileNotFoundError:
-                continue  # deleted since the listing, e.g. a build's temp file
-            if stat.S_ISLNK(info.st_mode) or (_JUNCTION and getattr(info, "st_reparse_tag", 0) == _JUNCTION):
-                return os.path.join(root, name)
+            path = os.path.join(root, name)
+            if repomap._is_link(path):
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    continue  # deleted since the listing, e.g. a build's temp file
+                return path
     return None
 
 
@@ -1273,7 +1274,7 @@ class Capabilities:
             ignored = self._repo_map_git(root, "check-ignore", "-q", "--", str(root))
             if (ignored is not None and ignored.returncode == 0 and
                     any(os.path.splitext(name)[1].lower() in repomap.SOURCE_EXTS
-                        for name in repomap.iter_files(str(root)))):
+                        for name in itertools.islice(repomap.iter_files(str(root)), int(self.cfg.repo_map_max_files)))):
                 notes.append("this folder is ignored by git; nothing to map")
         # Only the files a map would read go on, so the rest cost nothing below.
         names, vendored = repomap.list_files(str(root), names)
@@ -1304,7 +1305,7 @@ class Capabilities:
         return kept, notes
 
     def _repo_map_git(self, root, *args):
-        """The hardened git call workspace get uses, run in root; None where the mode forbids git or it fails."""
+        """The hardened git call workspace get uses, run in root; None where the mode forbids git or git can't run."""
         if not self._may_run_git(root):
             return None
         env = {**safe_environment(self.cfg), **git_environment(self.cfg, True)}
