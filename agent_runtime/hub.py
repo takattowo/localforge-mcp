@@ -457,15 +457,27 @@ class Stdio(Connection):
         return ("; " + "; ".join(parts)) if parts else ""
 
     def _send(self, message):
-        self._outbox.put((json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self._outbox.put((message, data))
 
     def _write(self):
+        unsent = set()  # requests given up on while queued (a server not reading): their cancels stay unsent too
         while True:
-            data = self._outbox.get()
+            message, data = self._outbox.get()
             try:
-                if data is None:
+                if message is None:
                     self.proc.stdin.close()
                     return
+                if message.get("method") == "notifications/cancelled":
+                    if message["params"]["requestId"] in unsent:
+                        unsent.discard(message["params"]["requestId"])
+                        continue
+                elif "method" in message and "id" in message:
+                    with self._lock:
+                        given_up = message["id"] not in self._pending
+                    if given_up:
+                        unsent.add(message["id"])
+                        continue
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()
             except (OSError, ValueError) as e:
@@ -476,7 +488,7 @@ class Stdio(Connection):
         with self._lock:
             self.dead = self.dead or "stopped"
         # The writer closes stdin once what is queued is out; a server that doesn't read gets 2 s in all.
-        self._outbox.put(None)
+        self._outbox.put((None, None))
         deadline = time.monotonic() + 2
         if self._writer is not None:
             self._writer.join(2)

@@ -2,7 +2,8 @@
 
 Writes one non-JSON line to stdout first, as some real servers do. Lists its
 tools three to a page. FAKE_LOG, when set, names a file that gets one line per
-message received (its method, or "reply" for a reply to one of its own requests).
+message received: its method, then a request's id and tool name or a cancel's
+params ("reply" for a reply to one of its own requests).
 FAKE_LINGER keeps it running for 30 s after its stdin ends.
 """
 import base64
@@ -157,10 +158,13 @@ def main():
                 replies[message.get("id")] = message.get("result", message.get("error"))
                 replies_lock.notify_all()
             continue
-        log(message["method"] + (" " + json.dumps(message.get("params"), sort_keys=True)
-                                  if message["method"] == "notifications/cancelled" else ""))
-        threading.Thread(target=handle, args=(message,), daemon=True).start()
         params = message.get("params") or {}
+        if message["method"] == "notifications/cancelled":
+            log(message["method"] + " " + json.dumps(params, sort_keys=True))
+        else:
+            parts = (message["method"], message.get("id"), params.get("name"))
+            log(" ".join(str(part) for part in parts if part is not None))
+        threading.Thread(target=handle, args=(message,), daemon=True).start()
         if message["method"] == "tools/call" and params.get("name") == "deaf":
             time.sleep(float((params.get("arguments") or {}).get("seconds", 8)))
     if os.environ.get("FAKE_LINGER"):

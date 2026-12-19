@@ -626,6 +626,27 @@ def test_a_server_that_stops_reading_blocks_neither_the_call_nor_the_stop(tmp_pa
     assert time.monotonic() - started < 5
 
 
+def test_a_request_given_up_while_it_waits_to_be_written_is_never_sent_nor_cancelled(tmp_path):
+    log = tmp_path / "fake.log"
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
+    mcp(server, action="call", server="fake", tool="deaf", arguments={"seconds": 5})
+    # More than a pipe holds keeps the writer busy, so whoami waits behind it until it times out.
+    big = mcp(server, action="call", server="fake", tool="echo", arguments={"message": "x" * 3_000_000},
+              timeout_seconds=1)
+    late = mcp(server, action="call", server="fake", tool="whoami", timeout_seconds=1)
+    assert big["error_type"] == late["error_type"] == "timeout"
+    # Answered once the server reads again, so all that was queued before it is out (or dropped).
+    after = mcp(server, action="call", server="fake", tool="echo", arguments={"message": "after"}, timeout_seconds=30)
+    assert after["content"] == ["after"]
+    lines = log.read_text().splitlines()
+    sent = {line.split()[1] for line in lines if line.startswith("tools/call ")}
+    cancelled = [str(json.loads(line.split(" ", 1)[1])["requestId"]) for line in lines
+                 if line.startswith("notifications/cancelled ")]
+    assert not any(line.endswith(" whoami") for line in lines)
+    # The big one was on its way: its cancel still goes, and no other.
+    assert len(cancelled) == 1 and cancelled[0] in sent
+
+
 def test_parallel_calls_share_one_start_and_run_side_by_side(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     server = hub(tmp_path, {"fake": fake()})
