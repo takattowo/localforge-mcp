@@ -949,6 +949,11 @@ def _line_map(old_lines, new_lines):
     for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=True).get_opcodes():
         if tag == "equal":
             out.update((pre + i1 + k + 1, pre + j1 + k + 1) for k in range(i2 - i1))
+    # a junked line (`}`, `return None`) with every neighbour changed matches nothing: pair it by index when equal
+    taken = set(out.values())
+    for i in range(pre, min(len(old_lines) - suf, len(new_lines))):
+        if i + 1 not in out and i + 1 not in taken and old_lines[i] == new_lines[i]:
+            out[i + 1] = i + 1
     return out
 
 

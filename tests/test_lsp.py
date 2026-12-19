@@ -1995,6 +1995,14 @@ def test_line_map_of_a_long_old_middle_against_a_short_new_one_is_fast():
     assert time.monotonic() - started < 0.5
 
 
+def test_line_map_keeps_a_repeated_line_whose_neighbours_all_changed():
+    old = ["head"] + [x for k in range(150) for x in ("}", f"old{k}")] + ["tail"]
+    new = ["head"] + [x for k in range(150) for x in ("}", f"new{k}")] + ["tail"]
+    moved = lsp._line_map(old, new)  # "}" is junk in a 300-line middle: difflib alone leaves it unmapped
+    assert all(moved[i] == i for i in range(2, 301, 2))  # every "}" is paired
+    assert 3 not in moved  # a changed line stays unmapped
+
+
 def test_a_clean_check_never_maps_lines(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path)})
