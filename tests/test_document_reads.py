@@ -82,6 +82,16 @@ def test_max_read_chars_caps_document_reads(tmp_path):
     assert len(read(make(tmp_path, max_read_chars=64), docx)["content"]) == 100
 
 
+def test_max_chars_under_100_is_refused(tmp_path):
+    server = make(tmp_path)
+    docx = make_docx(tmp_path, wp("x" * 300))
+    for n in (0, 99):
+        with pytest.raises(RuntimeFault) as e:
+            read(server, docx, max_chars=n)
+        assert e.value.code == "invalid_arguments" and "max_chars must be at least 100" in e.value.message
+    assert len(read(server, docx, max_chars=100)["content"]) == 100
+
+
 def test_document_os_errors_are_the_usual_read_errors(tmp_path, monkeypatch):
     server = make(tmp_path)
     docx = make_docx(tmp_path, wp("x"))

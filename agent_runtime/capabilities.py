@@ -2004,6 +2004,8 @@ class Capabilities:
         """filesystem read of a PDF, .docx or .pptx (kind from documents.detect): its text by page."""
         if line_start is not None or line_end is not None:
             raise RuntimeFault("invalid_arguments", "line_start and line_end are for text files; use pages for documents")
+        if max_chars is not None and int(max_chars) < documents.MIN_CHARS:  # 0 too, not the default
+            raise RuntimeFault("invalid_arguments", f"max_chars must be at least {documents.MIN_CHARS}")
         try:
             size = target.stat().st_size
             if kind == "pdf" and size > MAX_PDF_BYTES:
@@ -2013,7 +2015,7 @@ class Capabilities:
             # max_read_chars may be as low as 64; a document needs room for a page marker.
             cap = max(documents.MIN_CHARS, int(self.cfg.max_read_chars))
             r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0),
-                                  max_chars=min(int(max_chars), cap) if max_chars else cap)
+                                  max_chars=min(int(max_chars), cap) if max_chars is not None else cap)
         except OSError as e:
             _fs_error("read", target, e)
         result = {"path": str(target), "content": r["text"], "format": r["format"], "pages": r["pages"],
