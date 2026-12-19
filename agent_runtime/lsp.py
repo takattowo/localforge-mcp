@@ -380,6 +380,7 @@ class LspClient:
         self.registrations = {}  # registration id -> {"method", "registerOptions"}
         self.diagnostics = {}  # uri_key -> {"uri", "version", "diagnostics", "seq"}
         self.diagnostics_seq = 0  # bumped on every publishDiagnostics
+        self.diagnostics_refreshed = 0  # bumped on every workspace/diagnostic/refresh
         self.progress = {}  # token -> {"title", "message", "percentage", "done"}
         self.logs = deque(maxlen=LOG_LINES)  # window/logMessage and showMessage
         self.stderr = deque(maxlen=LOG_LINES)
@@ -576,6 +577,12 @@ class LspClient:
                     self.registrations.pop(reg.get("id"), None)
             return {"result": None}
         if method in ("window/workDoneProgress/create", "window/showMessageRequest"):
+            return {"result": None}
+        if method.startswith("workspace/") and method.endswith("/refresh"):
+            if method == "workspace/diagnostic/refresh":  # pulled diagnostics are stale: pull again
+                with self._lock:
+                    self.diagnostics_refreshed += 1
+                    self.changed.notify_all()
             return {"result": None}
         if method == "workspace/workspaceFolders":
             return {"result": self.folders()}
@@ -983,7 +990,14 @@ class LspManager:
     def _check_crash(self, s):
         """Under the lock: a running client that died restarts once; a second death is failed until restart()."""
         client = s.client
-        if client is None or not client.dead or s.state != "running":
+        if client is None or s.state != "running":
+            return
+        code = client.proc.poll() if client.proc is not None else None
+        if not client.dead and code is not None:
+            # shortcut: a child can keep the pipes open after the root exits, so EOF never comes; an op
+            # already waiting then times out instead of failing at once.
+            client._die(f"the server exited (exit code {code})" + client.tail())
+        if not client.dead:
             return
         s.crashes += 1
         self._detach(s, "failed" if s.crashes > 1 else "stopped")

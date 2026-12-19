@@ -476,6 +476,15 @@ def test_answers_server_requests(make, tmp_path):
     assert client.registrations == {} and not client.pull_diagnostics
 
 
+def test_refresh_requests_are_acknowledged(make, tmp_path):
+    # basedpyright's node process dies on an error reply to workspace/diagnostic/refresh
+    client = make(after_initialized=[{"id": 1, "method": "workspace/diagnostic/refresh"},
+                                     {"id": 2, "method": "workspace/semanticTokens/refresh"}])
+    wait_until(lambda: len([e for e in read_log(tmp_path) if "reply_to" in e]) == 2)
+    assert [(e["result"], e["error"]) for e in read_log(tmp_path) if "reply_to" in e] == [(None, None)] * 2
+    assert client.diagnostics_refreshed == 1
+
+
 def test_pull_registration_is_recorded(make):
     client = make(pull=True)
     assert client.wait_for(lambda: client.pull_diagnostics, 5)
@@ -1128,6 +1137,34 @@ def test_one_restart_after_a_crash_then_failed_until_restart(manager, tmp_path):
     m.restart(language="python")
     assert m.ensure(a)["status"] == "starting"
     wait_until(lambda: len(logged(tmp_path, "initialize")) == 3)
+
+
+class RootExited:
+    """A server process whose root can be marked exited while its pipes stay open, as when a child holds them."""
+
+    def __init__(self, proc):
+        self.proc, self.exited = proc, False
+
+    def __getattr__(self, name):
+        return getattr(self.proc, name)
+
+    def poll(self):
+        return 1 if self.exited else self.proc.poll()
+
+
+def test_an_exited_root_counts_as_a_crash(manager, tmp_path):
+    procs = []
+
+    def spawn(argv, cwd, env):
+        proc, kill_tree = lsp.default_spawn(argv, cwd, env)
+        procs.append(RootExited(proc))
+        return procs[-1], kill_tree
+    m = manager({"python": fake_spec(tmp_path)}, spawn=spawn)
+    f = touch(tmp_path / "a.py")
+    ok(m, f)
+    procs[0].exited = True
+    assert m.ensure(f)["status"] == "starting"  # restarted once
+    wait_until(lambda: len(procs) == 2)
 
 
 def test_status_fields(manager, tmp_path):
