@@ -434,6 +434,9 @@ def _pptx(path, stack):
 
 # ---- pdf ----
 
+_AES_MESSAGE = "this PDF is AES-encrypted: install cryptography (pip install cryptography), or the pdf extra"
+
+
 def _pdf(path, stack):
     try:
         import pypdf
@@ -449,8 +452,8 @@ def _pdf(path, stack):
         total = len(reader.pages)
     except DocumentError:
         raise
-    except errors.DependencyError as e:
-        raise DocumentError("missing_extra", f"This PDF's encryption needs another package: {e}") from None
+    except errors.DependencyError:  # AES-256 fails in decrypt
+        raise DocumentError("missing_extra", _AES_MESSAGE) from None
     except Exception as e:
         raise DocumentError("corrupt", f"Cannot read the PDF: {e}") from None
 
@@ -458,6 +461,8 @@ def _pdf(path, stack):
         marker = f"--- page {n} ---"
         try:
             text = (reader.pages[n - 1].extract_text() or "").strip()
+        except errors.DependencyError:  # AES-128 decrypts without it, then fails here
+            raise DocumentError("missing_extra", _AES_MESSAGE) from None
         except Exception as e:
             return marker, "", f"page {n} could not be read: {e}"
         return marker, text, None if text else f"page {n} has no text layer (scanned image?)"

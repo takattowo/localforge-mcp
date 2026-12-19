@@ -575,12 +575,12 @@ def test_pdf_without_pypdf_is_missing_extra(tmp_path, monkeypatch):
     assert e.value.code == "missing_extra" and "pypdf" in e.value.message
 
 
-def encrypted_copy(src, dest, user_password):
+def encrypted_copy(src, dest, user_password, algorithm=None):
     from pypdf import PdfReader, PdfWriter
     w = PdfWriter()
     for page in PdfReader(src).pages:
         w.add_page(page)
-    w.encrypt(user_password, owner_password="owner-secret")
+    w.encrypt(user_password, owner_password="owner", algorithm=algorithm)
     with open(dest, "wb") as f:
         w.write(f)
     return str(dest)
@@ -596,6 +596,29 @@ def test_pdf_encrypted_needs_password(tmp_path, pypdf_mod):
 def test_pdf_encrypted_with_empty_user_password_opens(tmp_path, pypdf_mod):
     src = pdf_of(tmp_path, 2)
     assert "Text of page 2" in extract(encrypted_copy(src, tmp_path / "e.pdf", ""))["text"]
+
+
+@pytest.mark.parametrize("algorithm", ["AES-128", "AES-256"])
+def test_pdf_aes_with_empty_user_password_reads(tmp_path, pypdf_mod, algorithm):
+    pytest.importorskip("cryptography")
+    r = extract(encrypted_copy(pdf_of(tmp_path, 2), tmp_path / "aes.pdf", "", algorithm))
+    assert "Text of page 2" in r["text"] and r["notes"] == []
+
+
+def test_pdf_aes_without_cryptography_is_missing_extra(tmp_path, pypdf_mod, monkeypatch):
+    from pypdf.errors import DependencyError
+
+    def no_crypto(*a, **k):
+        raise DependencyError("AES needs a library")
+    locked = encrypted_copy(pdf_of(tmp_path, 2), tmp_path / "e.pdf", "")
+    plain = make_pdf(tmp_path / "p.pdf", ["x"])
+    for cls, name, path in ((pypdf_mod.PdfReader, "decrypt", locked),       # AES-256 fails here
+                            (pypdf_mod.PageObject, "extract_text", plain)):  # AES-128 fails here
+        with monkeypatch.context() as m:
+            m.setattr(cls, name, no_crypto)
+            with pytest.raises(DocumentError) as e:
+                extract(path)
+        assert e.value.code == "missing_extra" and "pip install cryptography" in e.value.message
 
 
 def test_pdf_garbage_is_corrupt(tmp_path, pypdf_mod):
