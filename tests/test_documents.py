@@ -162,6 +162,19 @@ def test_extract_unsupported_file(tmp_path):
     assert e.value.code == "unsupported"
 
 
+def test_io_errors_are_not_called_corrupt(tmp_path, monkeypatch):
+    path = make_docx(tmp_path, wp("x"))
+
+    def locked(*a, **k):
+        raise PermissionError("locked")
+    monkeypatch.setitem(documents._FORMATS, "docx", locked)
+    with pytest.raises(PermissionError):
+        extract(path)
+    monkeypatch.setattr(documents.zipfile, "ZipFile", locked)
+    with pytest.raises(PermissionError):
+        detect(path)
+
+
 def test_corrupt_xml_is_corrupt(tmp_path):
     path = zipped(tmp_path / "bad.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": "<w:document"})
     with pytest.raises(DocumentError) as e:

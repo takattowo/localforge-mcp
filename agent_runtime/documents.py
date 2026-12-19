@@ -66,7 +66,7 @@ def detect(path):
     try:
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
-    except (zipfile.BadZipFile, OSError, ValueError, EOFError):
+    except (zipfile.BadZipFile, ValueError, EOFError):
         first = head[30:30 + int.from_bytes(head[26:28], "little")]  # the first local header's name
         if head.startswith(b"PK\x03\x04") and (
                 first in (b"[Content_Types].xml", b"_rels/.rels")
@@ -689,7 +689,7 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
             if not nums:
                 raise _bad(f"Pages {pages!r} are past the end: the file has {total} {unit}")
             result = _assemble(nums, get, max_chars, offset)
-        except DocumentError:
+        except (DocumentError, OSError):  # OSError: the caller's usual file error, not damage
             raise
         except Exception as e:  # RecursionError, ValueError, zlib.error, ET.ParseError...: a damaged file
             raise DocumentError("corrupt", f"can't read this {kind}: {type(e).__name__}: {e}") from None
