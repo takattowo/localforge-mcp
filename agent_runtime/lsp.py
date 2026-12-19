@@ -953,6 +953,9 @@ class LspManager:
             return None, None, {"status": "unavailable", **base, "state": "unavailable",
                                 "reason": f"{spec.language} is opt-in: add this repo to the lsp opt_in list for it"}
         with self._lock:
+            if self._closed.is_set():
+                return None, None, {"status": "unavailable", **base, "state": "unavailable",
+                                    "reason": "the language servers are shut down"}
             s = self._servers.setdefault((spec.language, _key(root)), _Server(spec, root))
             self._check_crash(s)
             if s.state == "stopped":
@@ -991,8 +994,8 @@ class LspManager:
         except Exception as e:  # noqa: BLE001 - e.g. an unreadable root: the server must not stay starting
             reason = f"{type(e).__name__}: {e}"
         with self._lock:
-            if s.state != "starting" or s.launches != launch:
-                return  # stopped meanwhile
+            if s.state != "starting" or s.launches != launch or self._closed.is_set():
+                return  # stopped or shut down meanwhile
             if reason:
                 s.state, s.reason = "unavailable", reason
                 return
@@ -1089,7 +1092,7 @@ class LspManager:
     def stop(self, language=None, root=None):
         with self._lock:
             for s in self._matching(language, root):
-                if s.client is not None:
+                if s.client is not None or s.state == "starting":  # a launch in flight sees stopped and gives up
                     self._detach(s, "stopped")
 
     def restart(self, language=None, root=None):

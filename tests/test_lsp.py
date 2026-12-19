@@ -860,6 +860,56 @@ def test_start_errors_are_failed_with_a_reason_and_close_the_client(manager, tmp
     wait_until(lambda: procs and procs[0].poll() is not None, 10)  # closed, not left running
 
 
+def test_ensure_after_close_all_is_unavailable(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)})
+    m.close_all()
+    r = m.ensure(touch(tmp_path / "a.py"))
+    assert (r["status"], r["reason"]) == ("unavailable", "the language servers are shut down")
+    time.sleep(0.3)
+    assert not logged(tmp_path, "initialize")
+
+
+def test_stop_during_a_slow_launch_wins(manager, tmp_path):
+    spec, repo, f = csharp_repo(tmp_path)
+
+    def slow_run(argv):
+        time.sleep(0.5)
+        return "10.0.102 [sdk]\n"
+    m = manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=slow_run)
+    assert m.ensure(f)["status"] == "starting"
+    m.stop()
+    time.sleep(1.5)
+    assert m.status()[0]["state"] == "stopped" and not logged(tmp_path, "initialize")
+
+
+def test_close_all_waits_for_a_client_still_booting(manager, tmp_path):
+    procs = []
+
+    def spawn(argv, cwd, env):
+        proc, kill_tree = lsp.default_spawn(argv, cwd, env)
+        procs.append(proc)
+        return proc, kill_tree
+    m = manager({"python": fake_spec(tmp_path, start_delay=5)}, spawn=spawn)
+    m.ensure(touch(tmp_path / "a.py"))
+    wait_until(lambda: procs)
+    started = time.monotonic()
+    m.close_all(timeout=6)
+    assert time.monotonic() - started < 5.5 and procs[0].poll() is not None
+
+
+def test_stop_by_language_and_root(manager, tmp_path):
+    a, b = touch(tmp_path / "one" / "a.py"), touch(tmp_path / "two" / "b.py")
+    for folder in ("one", "two"):
+        touch(tmp_path / folder / "marker", "")
+    m = manager({"python": fake_spec(tmp_path, root_markers=["marker"])})
+    ok(m, a)
+    ok(m, b)
+    m.stop(language="typescript")
+    m.stop(language="python", root=tmp_path / "one")
+    assert {st["root"]: st["state"] for st in m.status()} == {real(tmp_path / "one"): "stopped",
+                                                              real(tmp_path / "two"): "ready"}
+
+
 def test_loading_while_a_token_is_open_then_ready_after_ready_timeout(manager, tmp_path):
     clock = Clock()
     spec = fake_spec(tmp_path, after_initialized=[progress("t", {"kind": "begin", "title": "Indexing", "message": "3/9"})])
