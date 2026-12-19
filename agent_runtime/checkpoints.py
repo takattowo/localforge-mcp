@@ -176,6 +176,7 @@ class CheckpointStore:
         self._closed = False
         self._prune_paused = 0  # restores running: an auto-prune due then waits until they end
         self._prune_due = False
+        self._prune_at = None  # when to prune again after a prune that left the store over its limits
         self._ready()  # never blocks; another process's store only makes this one wait
 
     def _load(self):
@@ -385,7 +386,7 @@ class CheckpointStore:
                 mode = stat.S_IMODE(info.st_mode)
             with self._lock:
                 self._saves += 1
-                if self._saves >= PRUNE_EVERY:
+                if self._saves >= PRUNE_EVERY or (self._prune_at is not None and self.clock() >= self._prune_at):
                     # Before this save's blob is placed, so it is never taken for an orphan.
                     self._saves = 0
                     self._auto_prune()
@@ -597,6 +598,8 @@ class CheckpointStore:
                 sha256 = self._hash_now(entry["path"]) if entry["id"] in sizes else None
                 if sha256 not in (None, entry["sha256"]):  # an unchanged file is not backed up
                     stored[sha256] = sizes[entry["id"]]  # the same content is stored once
+                    if sum(stored.values()) > self.max_bytes:
+                        break  # already refused: hash no more files
             total = sum(stored.values())
             if total > self.max_bytes:  # save would refuse part way through
                 raise CheckpointError("restore_failed", "nothing was restored: backing up the current files "
@@ -796,11 +799,13 @@ class CheckpointStore:
                         refs[e["sha256"]] = refs.get(e["sha256"], 0) + 1
                         sizes[e["sha256"]] = e["size"] or 0
             total, count, drop = sum(sizes.values()), sum(len(members[g]) for g in kept), set()
-            busy = self.clock() - 60
+            now = self.clock()
+            busy, held = now - 60, False
             for g in kept:
                 if total <= self.max_bytes and count <= MAX_ENTRIES:
                     break
-                if max(e["_ts"] for e in members[g]) > busy:
+                if busy < max(e["_ts"] for e in members[g]) <= now:  # not one stamped ahead: the clock stepped back
+                    held = True
                     continue
                 for e in members[g]:
                     count -= 1
@@ -809,6 +814,9 @@ class CheckpointStore:
                         if not refs[e["sha256"]]:
                             total -= sizes.pop(e["sha256"])
                 drop.add(g)
+            # Busy groups kept the store over its limits: prune again once they stop being busy.
+            over = total > self.max_bytes or count > MAX_ENTRIES
+            self._prune_at = now + 60 if held and over else None
             keep = set(kept) - drop
             self._tally = {g: t for g, t in self._tally.items() if g in keep}
             kept = [e for e in self._entries.values() if e["group"] in keep]

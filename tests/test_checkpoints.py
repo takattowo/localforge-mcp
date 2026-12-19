@@ -1319,3 +1319,50 @@ def test_a_restore_retries_a_delete_windows_briefly_refuses(store, work, monkeyp
     monkeypatch.setattr(os, "unlink", flaky)
     assert store.restore(entry_id=entry["id"])["restored"][0]["result"] == "deleted"
     assert not f.exists() and calls
+
+
+def test_restore_size_check_stops_hashing_once_it_is_over_the_limit(tmp_path, work, monkeypatch):
+    store = CheckpointStore(tmp_path / "ck", max_bytes=100)
+    group = store.begin()
+    files = [work / f"f{i}" for i in range(10)]
+    for i, f in enumerate(files):
+        f.write_bytes(b"old%02d" % i)
+        edit(store, f, (b"new%02d" % i) * 6, group)  # 30 bytes each now: 300 over the 100
+    hashed = []
+    real = CheckpointStore._hash_now
+    monkeypatch.setattr(CheckpointStore, "_hash_now", staticmethod(lambda p: hashed.append(p) or real(p)))
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(group=group)
+    assert caught.value.code == "restore_failed"
+    assert len(hashed) <= 4  # the fourth file takes the total over 100
+    store.close()
+
+
+def test_prune_drops_groups_stamped_in_the_future(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    for name in ("a", "b"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.now += 1
+    clock.now -= 1000  # the clock stepped back: both groups are stamped ahead, not saving now
+    assert store.prune()["entries_removed"] == 1
+    store.close()
+
+
+def test_a_prune_skipped_for_busy_groups_runs_at_the_first_save_after_a_minute(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock)
+    for name in ("a", "b", "c"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.now += 1
+    assert store.prune()["entries_removed"] == 0  # every group saved to a moment ago
+    (work / "d").write_bytes(b"d" * 6)
+    store.save(work / "d", group=store.begin(), action="write")  # still within the minute
+    assert len(store.list()) == 4
+    clock.now += 61
+    (work / "e").write_bytes(b"e" * 6)
+    store.save(work / "e", group=store.begin(), action="write")
+    assert len(store.list()) == 2  # the newest group of the prune, and the save after it
+    store.close()
