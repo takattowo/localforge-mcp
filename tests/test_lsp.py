@@ -1209,6 +1209,32 @@ def test_calls_share_one_deadline_across_both_requests_and_the_retry(manager, tm
     assert len(logged(tmp_path, "callHierarchy/incomingCalls")) == 2  # retried within it
 
 
+def test_calls_give_up_the_content_modified_retry_once_the_budget_is_spent(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "foo\n")
+    item = {"name": "foo", "kind": 12, "uri": lsp.path_to_uri(a), "range": span(0, 0), "selectionRange": rng(0, 0)}
+    modified = {"$error": {"code": -32801, "message": "content modified"}}
+    spec = fake_spec(tmp_path, responses={"textDocument/prepareCallHierarchy": [item]},
+                     sequences={"callHierarchy/incomingCalls": [modified, []]})
+    spec.query_timeout = 1.8  # two requests of 0.9 s on the fake clock spend it all
+    clock = Clock()
+    m = manager({"python": spec}, clock=clock)
+    ok(m, a)
+    client, budgets = server_of(m).client, []
+    real_request = client.request
+
+    def request(method, params, timeout):
+        budgets.append((clock(), timeout))
+        try:
+            return real_request(method, params, timeout)
+        finally:
+            clock.now += 0.9
+    monkeypatch.setattr(client, "request", request)
+    r = m.calls(a, 1, symbol="foo")
+    assert len(budgets) == 2  # no third request: the retry would start past the deadline
+    assert r["status"] == "error" and "content modified" in r["message"]
+    assert len(logged(tmp_path, "callHierarchy/incomingCalls")) == 1
+
+
 def test_no_content_modified_retry_when_the_pause_would_pass_the_deadline(manager, tmp_path):
     modified = {"$error": {"code": -32801, "message": "content modified"}}
     a = touch(tmp_path / "a.py", "foo\n")
@@ -1988,13 +2014,15 @@ def test_line_map_of_a_middle_of_repeated_lines_is_fast():
     assert time.monotonic() - started < 1
 
 
-def test_line_map_of_a_long_old_middle_against_a_short_new_one_is_fast():
+def test_line_map_of_a_long_old_middle_against_a_short_new_one_is_capped(monkeypatch):
     old = [f"l{k % 7}" for k in range(1_000)]  # a short new middle never autojunks, so the cost cap bounds it
     new = [f"l{k % 7}" for k in range(199)]
     new[0] = "changed"
-    started = time.monotonic()
+
+    def boom(*args, **kwargs):
+        raise AssertionError("diffed")
+    monkeypatch.setattr(lsp.difflib, "SequenceMatcher", boom)  # the cap returns before any diff work
     assert lsp._line_map(["a"] + old, ["a"] + new) == {}  # 1000 x 199 is over the cost cap
-    assert time.monotonic() - started < 0.5
 
 
 def test_line_map_keeps_a_repeated_line_whose_neighbours_all_changed():
