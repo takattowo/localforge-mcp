@@ -661,6 +661,7 @@ class Hub:
         self.read_error, self._misses = None, 0
         self._stamp = _NONE
         self._reaper = None
+        self._stoppers = set()  # threads stopping the instances a call replaced
         self.cache = self._load_cache()
         self.reload()
         # Fixed until restart: Quick reads tool descriptions once.
@@ -803,8 +804,11 @@ class Hub:
                 self._reaper = threading.Thread(target=self._reap, name="localforge-hub-idle", daemon=True)
                 self._reaper.start()
         if replaced is not None:
-            # Out of instances now, so neither the reaper nor close_all would ever stop it.
-            threading.Thread(target=self._stop, args=(replaced,), daemon=True).start()
+            # Out of instances now, so neither the reaper nor close_all would ever stop it: close_all waits for this.
+            stopper = threading.Thread(target=self._stop_replaced, args=(replaced,), daemon=True)
+            with self._lock:
+                self._stoppers.add(stopper)
+            stopper.start()
         threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
         return inst
 
@@ -867,6 +871,13 @@ class Hub:
         if inst.conn is not None:
             inst.conn.close()
 
+    def _stop_replaced(self, inst):
+        try:
+            self._stop(inst)
+        finally:
+            with self._lock:
+                self._stoppers.discard(threading.current_thread())
+
     def _reap(self):
         while True:
             time.sleep(REAP_SECONDS)
@@ -880,12 +891,16 @@ class Hub:
 
     def close_all(self):
         with self._lock:
-            every = list(self.instances.values())
+            every, stoppers = list(self.instances.values()), list(self._stoppers)
         for inst in every:
             try:
                 self._stop(inst)
             except Exception:
                 pass
+        # A server a call replaced is being stopped in a thread: it must be gone when LocalForge is.
+        deadline = time.monotonic() + 3
+        for stopper in stoppers:
+            stopper.join(max(0.0, deadline - time.monotonic()))
 
     def _ready(self, inst, timeout, cancel=None):
         deadline = time.monotonic() + timeout

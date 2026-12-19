@@ -750,6 +750,49 @@ def test_a_call_that_read_its_entry_just_before_a_reload_leaves_no_process_behin
     assert pids and until(lambda: not any(alive(pid) for pid in pids))
 
 
+def test_a_call_after_the_entry_changed_stops_the_old_instance_and_registers_the_new_one(tmp_path):
+    from agent_runtime.hub import key_of
+    server = hub(tmp_path, {"fake": fake()})
+    old_pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
+    old = server.hub.instances[("fake", "default")]
+    # The entry changes without a reload (a reload would stop the old one itself).
+    spec = server.hub.specs["fake"]
+    server.hub.specs = {**server.hub.specs, "fake": {**spec, "timeout_seconds": spec["timeout_seconds"] + 1}}
+    new_pid = int(mcp(server, action="call", server="fake", tool="whoami")["content"][0])
+    new = server.hub.instances[("fake", "default")]
+    assert new is not old and new.key == key_of(server.hub.specs["fake"]) and new_pid != old_pid
+    assert until(lambda: not alive(old_pid)) and old.state == "stopped"
+
+
+def test_a_call_that_retries_a_failed_instance_stops_it_and_registers_the_new_one(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    mcp(server, action="call", server="fake", tool="crash", timeout_seconds=10)
+    old = server.hub.instances[("fake", "default")]
+    assert until(lambda: old.state == "failed")
+    again = mcp(server, action="call", server="fake", tool="echo", arguments={"message": "again"})
+    assert again["content"] == ["again"]
+    assert server.hub.instances[("fake", "default")] is not old and until(lambda: old.state == "stopped")
+
+
+def test_close_all_waits_for_the_stop_of_an_instance_a_call_replaced(tmp_path, monkeypatch):
+    server = hub(tmp_path, {"fake": fake()})
+    mcp(server, action="call", server="fake", tool="whoami")
+    old = server.hub.instances[("fake", "default")]
+    spec = server.hub.specs["fake"]
+    server.hub.specs = {**server.hub.specs, "fake": {**spec, "timeout_seconds": spec["timeout_seconds"] + 1}}
+    stop, stopped = server.hub._stop, []
+
+    def slow_stop(inst, idle=False):
+        if inst is old:
+            time.sleep(1)
+        stop(inst, idle)
+        stopped.append(inst)
+    monkeypatch.setattr(server.hub, "_stop", slow_stop)
+    assert server.hub._instance("fake") is not old  # its old one is being stopped in the background
+    server.hub.close_all()
+    assert old in stopped
+
+
 def test_a_server_stopped_before_its_start_runs_starts_no_process(tmp_path, monkeypatch):
     import agent_runtime.hub as hub_module
     pids = []
