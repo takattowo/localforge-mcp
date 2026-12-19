@@ -1564,11 +1564,16 @@ class Capabilities:
         self._noted(out, f"No checkpoint: {why}; this edit can't be undone with filesystem undo.")
 
     @staticmethod
-    def _partial_note(unsaved, saved, group):
-        """The one note for a call whose group saved some files: unsaved holds (name, why) pairs."""
+    def _partial_note(unsaved, saved, group=None):
+        """The one note for a call that saved some files but not unsaved, (name, why) pairs: with its group, how
+        to restore the rest; without one (a folder move's source rule), that an undo of the rest leaves them."""
         many, more = len(unsaved) > 1, f" +{len(unsaved) - 5} more" if len(unsaved) > 5 else ""
+        head = f"{len(unsaved)} file{'s' if many else ''} not backed up ("
+        if group is None:
+            names = ", ".join(name for name, _ in unsaved[:5]) + more
+            return f"{head}{names}); an undo of the rest leaves {'them' if many else 'it'} behind."
         names = "; ".join(f"{name}: {why}" for name, why in unsaved[:5]) + more
-        return (f"{len(unsaved)} file{'s' if many else ''} not backed up ({names}); {'they' if many else 'it'} "
+        return (f"{head}{names}); {'they' if many else 'it'} "
                 f"can't be undone. The other {saved} {'were' if saved > 1 else 'was'} saved: filesystem restore "
                 f"group={group} puts {'them' if saved > 1 else 'it'} back.")
 
@@ -1667,13 +1672,8 @@ class Capabilities:
                 unsaved.append((f.relative_to(folder).as_posix(), next((w for w in whys[at:at + len(p)] if w), "not saved")))
             at += len(p)
         out["checkpoint_files"] = len(files) - len(unsaved)
-        if unsaved and "checkpoint_group" in out:
-            self._noted(out, self._partial_note(unsaved, out["checkpoint_files"], out["checkpoint_group"]))
-        elif unsaved and out["checkpoint_files"]:
-            many = len(unsaved) > 1
-            names = ", ".join(name for name, _ in unsaved[:5]) + (f" +{len(unsaved) - 5} more" if len(unsaved) > 5 else "")
-            self._noted(out, f"{len(unsaved)} file{'s' if many else ''} not backed up ({names}); "
-                             f"an undo of the rest leaves {'them' if many else 'it'} behind.")
+        if unsaved and ("checkpoint_group" in out or out["checkpoint_files"]):
+            self._noted(out, self._partial_note(unsaved, out["checkpoint_files"], out.get("checkpoint_group")))
         return ids
 
     def _checkpoint_call(self, action, path, checkpoint, group, limit, cwd):
