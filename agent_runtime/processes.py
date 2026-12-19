@@ -66,8 +66,9 @@ class Managed:
     ended: str | None = None
     # Any non-blank stderr came, even if the buffer dropped it since.
     stderr_seen: bool = False
-    # Why stopping it at its idle timeout failed, if it did.
+    # Why stopping it at its idle timeout failed, if it did, and whether a stop has worked since.
     stop_error: str | None = None
+    stopped_ok: bool = False
 
     def __post_init__(self):
         self.chunk_cond = threading.Condition(self.lock)
@@ -300,7 +301,11 @@ class ProcessManager:
                 # Tried once more (a hung taskkill included): a watcher that died here would leave the tree
                 # running unseen.
                 error = e
-        item.stop_error = f"{type(error).__name__}: {error}"
+        with item.lock:
+            # Only news while it may still run: a stop can raise after the tree is gone, and a process stop
+            # that worked meanwhile has the last word.
+            if not item.stopped_ok and (item.proc.poll() is None or held(item)):
+                item.stop_error = f"{type(error).__name__}: {error}"
 
     def active(self):
         """Running processes plus exited ones whose output is still held,
@@ -725,7 +730,8 @@ class ProcessManager:
         item = self._get(process_id)
         self._stop(item, force)
         # This stop worked: an idle stop's earlier failure is no longer news.
-        item.stop_error = None
+        with item.lock:
+            item.stopped_ok, item.stop_error = True, None
         return self.status(process_id)
 
     def _stop(self, item, force):

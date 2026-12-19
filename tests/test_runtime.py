@@ -5172,7 +5172,8 @@ def test_execute_kills_a_grandchild_holding_the_pipes_on_kill_on_timeout(tmp_pat
 def _fake_entry(code, pumps=(), job=None, started=None):
     import types
     return types.SimpleNamespace(proc=types.SimpleNamespace(pid=4242, poll=lambda: code), pumps=list(pumps),
-                                 job=job, started=time.time() if started is None else started, ended=None)
+                                 job=job, started=time.time() if started is None else started, ended=None,
+                                 lock=threading.RLock())
 
 
 def _held_pump():
@@ -6246,6 +6247,23 @@ def test_execute_whose_idle_stop_failed_keeps_the_command_as_a_process(tmp_path,
     finally:
         if "process_id" in out:
             server.processes.stop(out["process_id"], True)
+
+
+def test_an_idle_stop_that_raises_after_the_process_exited_sets_no_stop_error(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    real, items = server.processes._stop, []
+
+    def raises_after(item, force):
+        # The stop worked, then something after it failed (a job.terminate on a gone job, say).
+        items.append(item)
+        real(item, force)
+        raise OSError("job already closed")
+    monkeypatch.setattr(server.processes, "_stop", raises_after)
+    out = server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
+    for watcher in [t for t in threading.enumerate() if "_watch_idle" in t.name]:
+        watcher.join(30)
+    assert items and items[0].proc.poll() is not None and items[0].stop_error is None, items[0].stop_error
+    assert out["error_type"] == "idle_timeout" and "stop_error" not in out, out
 
 
 def test_execute_whose_idle_stop_is_still_running_keeps_the_command_as_a_process(tmp_path, monkeypatch):
