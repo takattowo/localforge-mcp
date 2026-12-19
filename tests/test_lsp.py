@@ -1120,6 +1120,26 @@ def test_slow_reply_is_a_timeout_status(manager, tmp_path):
     assert r["status"] == "timeout" and "definition" in r["message"]
 
 
+def test_only_the_kept_locations_are_read(manager, tmp_path, monkeypatch):
+    targets = [{"uri": lsp.path_to_uri(tmp_path / "t" / f"f{n % 300}.py"), "range": rng(n, 0)} for n in range(500)]
+    m = manager({"python": fake_spec(tmp_path, responses={"textDocument/references": targets})})
+    f = touch(tmp_path / "a.py", "foo\n")
+    ok(m, f)
+    read, real_reader = set(), lsp._line_reader
+
+    def counting_reader():
+        line = real_reader()
+
+        def counted(path, n):
+            read.add(path)
+            return line(path, n)
+        return counted
+    monkeypatch.setattr(lsp, "_line_reader", counting_reader)
+    r = m.references(f, 1, symbol="foo")
+    assert (r["total"], len(r["locations"]), r["truncated"]) == (500, 100, True)
+    assert read == {p["path"] for p in r["locations"]}
+
+
 def test_a_malformed_reply_is_an_error_status(manager, tmp_path):
     m = manager({"python": fake_spec(tmp_path, responses={"textDocument/definition": [None]})})
     f = touch(tmp_path / "a.py", "foo\n")
@@ -1226,10 +1246,11 @@ def test_calls_incoming_and_outgoing(manager, tmp_path):
     r = m.calls(a, 1, symbol="foo")
     assert (r["status"], r["item"]) == ("ok", "foo")
     assert r["calls"] == [{"name": "bar", "kind": "function", "path": real(b), "line": 1, "column": 5,
-                           "preview": "def bar():", "call_lines": [2]}]
+                           "preview": "def bar():", "call_path": real(b), "call_lines": [2]}]
     assert logged(tmp_path, "callHierarchy/incomingCalls")[0]["params"] == {"item": item}
     out = m.calls(a, 1, symbol="foo", direction="outgoing")
     assert out["calls"][0]["name"] == "bar" and out["calls"][0]["call_lines"] == [1]
+    assert out["calls"][0]["call_path"] == real(a)  # outgoing call lines are in the queried file
     assert logged(tmp_path, "callHierarchy/outgoingCalls")
     with pytest.raises(lsp.LspInputError, match="direction"):
         m.calls(a, 1, symbol="foo", direction="sideways")

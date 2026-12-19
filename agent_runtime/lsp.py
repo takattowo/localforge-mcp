@@ -796,17 +796,18 @@ def _place(uri, position, line_of):
 
 
 def _locations(result, line_of):
-    """Location, Location[] or LocationLink[] as places: deduplicated, sorted, at most MAX_LOCATIONS."""
+    """Location, Location[] or LocationLink[] as places: deduplicated and sorted on the raw position, at most
+    MAX_LOCATIONS; only the kept ones are placed, since each place reads its file."""
     items = result if isinstance(result, list) else [result] if result else []
-    seen = {}
+    raw = {}
     for item in items:
         uri = item.get("targetUri") or item.get("uri")
         where = item.get("targetSelectionRange") or item.get("targetRange") or item.get("range") or {}
-        if uri:
-            place = _place(uri, where.get("start") or {}, line_of)
-            seen.setdefault((place["path"], place["line"], place["column"]), place)
-    places = sorted(seen.values(), key=lambda p: (p["path"], p["line"], p["column"]))
-    return {"locations": places[:MAX_LOCATIONS], "total": len(places), "truncated": len(places) > MAX_LOCATIONS}
+        start = where.get("start") or {}
+        if uri:  # uri_key folds case on Windows, so one file is one key
+            raw.setdefault((uri_key(uri), start.get("line", 0), start.get("character", 0)), (uri, start))
+    places = [_place(uri, start, line_of) for uri, start in (raw[k] for k in sorted(raw)[:MAX_LOCATIONS])]
+    return {"locations": places, "total": len(raw), "truncated": len(raw) > MAX_LOCATIONS}
 
 
 SYMBOL_KINDS = ("file module namespace package class method property field constructor enum interface function "
@@ -1478,13 +1479,14 @@ class LspManager:
                 self._push(s, client, path, self._read(path), True)
             line_of = _line_reader()
             found = []
-            for sym in self._request(s, client, "workspace/symbol", {"query": query}, deadline) or []:
+            syms = self._request(s, client, "workspace/symbol", {"query": query}, deadline) or []
+            for sym in syms[:MAX_LOCATIONS]:  # server order is its ranking; only kept ones read their file
                 where = sym.get("location") or {}
                 # shortcut: a WorkspaceSymbol without a range shows line 1; resolve it if that matters.
                 found.append({"name": sym.get("name"), "kind": _kind(sym.get("kind")),
                               "container": sym.get("containerName") or "",
                               **_place(where.get("uri", ""), (where.get("range") or {}).get("start") or {}, line_of)})
-            return {"symbols": found[:MAX_LOCATIONS], "total": len(found), "truncated": len(found) > MAX_LOCATIONS}
+            return {"symbols": found, "total": len(syms), "truncated": len(syms) > MAX_LOCATIONS}
         return self._run(path, wait, work, target)
 
     def calls(self, path, line, *, symbol=None, column=None, occurrence=1, direction="incoming", wait=0):
@@ -1504,12 +1506,16 @@ class LspManager:
                 return {"item": None, "calls": [], "total": 0, "truncated": False}
             line_of = _line_reader()
             found = []
-            for call in self._request(s, client, f"callHierarchy/{direction}Calls", {"item": items[0]}, deadline) or []:
+            calls = self._request(s, client, f"callHierarchy/{direction}Calls", {"item": items[0]}, deadline) or []
+            here = uri_to_path(path_to_uri(path))
+            for call in calls[:MAX_LOCATIONS]:
                 other = call.get("from" if direction == "incoming" else "to") or {}
                 where = other.get("selectionRange") or other.get("range") or {}
-                found.append({"name": other.get("name"), "kind": _kind(other.get("kind")),
-                              **_place(other.get("uri", ""), where.get("start") or {}, line_of),
+                place = _place(other.get("uri", ""), where.get("start") or {}, line_of)
+                found.append({"name": other.get("name"), "kind": _kind(other.get("kind")), **place,
+                              # call lines are in the caller: the entry for incoming, the queried file for outgoing
+                              "call_path": place["path"] if direction == "incoming" else here,
                               "call_lines": sorted({r["start"]["line"] + 1 for r in call.get("fromRanges") or []})})
-            return {"item": items[0].get("name"), "calls": found[:MAX_LOCATIONS], "total": len(found),
-                    "truncated": len(found) > MAX_LOCATIONS}
+            return {"item": items[0].get("name"), "calls": found, "total": len(calls),
+                    "truncated": len(calls) > MAX_LOCATIONS}
         return self._run(path, wait, work)
