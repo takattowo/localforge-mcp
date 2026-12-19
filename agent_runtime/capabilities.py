@@ -415,9 +415,9 @@ def _file_lines(path, windows, budget=None):
     """{line number: text} for the lines inside windows, sorted (first, last) pairs (1-based), LF only like
     the search engines, without a UTF-8 byte order mark; keeps no other line and reads no further than the
     last window. Each line is kept cut by _cap_line; a window whose lines would take the kept ones past
-    budget characters (a newline each) keeps none, its first line maps to None, and reading goes on for
-    the windows after it. None when the file can't be read or is binary (a NUL in its first 8 KB, as the
-    engines see it)."""
+    budget characters (each with its N<TAB> prefix and a newline) keeps none, its first line maps to None,
+    and reading goes on for the windows after it. None when the file can't be read or is binary (a NUL in
+    its first 8 KB, as the engines see it)."""
     lines, windows = {}, iter(windows)
     first, last = next(windows, (1, 0))
     left = budget  # the budget as the current window starts
@@ -438,7 +438,7 @@ def _file_lines(path, windows, budget=None):
                 line = raw.rstrip(b"\n").decode("utf-8", "replace")
                 lines[number] = line = _cap_line(line[:-1] if line.endswith("\r") else line)
                 if budget is not None:
-                    budget -= len(line) + 1
+                    budget -= len(line) + len(str(number)) + 2  # the caller's "N<TAB>" prefix and newline
                     if budget < 0:
                         # Over the budget: drop the window, mark it bare, and read on for a smaller one after it.
                         for n in range(first, number + 1):

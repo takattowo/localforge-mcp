@@ -335,6 +335,19 @@ def test_range_text_skips_a_range_that_does_not_fit(tmp_path, monkeypatch):
     assert [r["end"] for r in server.call("multi_search", args)["ranges"]] == [4, 4]
 
 
+def test_range_text_budget_counts_the_line_number_prefix(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    # Line 1 is 98 characters: 99 with its newline fits a 99 budget, but "1\t" makes its text 100.
+    (tmp_path / "a.txt").write_text("hit" + "y" * 95 + "\nx\nhit\n")
+    monkeypatch.setattr("agent_runtime.capabilities.RANGE_TEXT_CHARS", 99)
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
+                                       "range_pad": 0, "range_gap": 0})
+    texts = {r["start"]: r.get("text") for r in out["ranges"]}
+    # The first range doesn't fit, so it must not use up the budget of the smaller one after it.
+    assert texts == {1: None, 3: "3\thit"}, out
+    assert "1 of the ranges came back without text" in out["note"]
+
+
 def test_range_text_reads_each_file_once(tmp_path, monkeypatch):
     import agent_runtime.capabilities as capabilities
     server = make(tmp_path)
