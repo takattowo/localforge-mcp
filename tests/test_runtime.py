@@ -3332,8 +3332,11 @@ def test_search_globs_follow_ripgrep_rules(tmp_path, request, engine):
     assert files(glob=["//"]) == []
     assert files(exclude=["/"]) == defaults
     # A class never matches "/" (ripgrep 16), even when its range covers it; ripgrep 15 (Quick's 15.1.0) lets it.
-    version = subprocess.run([find_rg(), "--version"], capture_output=True, text=True).stdout if engine == "ripgrep" else ""
-    if engine == "python" or int(re.search(r"ripgrep (\d+)", version).group(1)) >= 16:
+    version = subprocess.run([find_rg(), "--version"], capture_output=True, text=True,
+                             timeout=30).stdout if engine == "ripgrep" else ""
+    major = re.search(r"ripgrep (\d+)", version)
+    # An unknown version skips only this assertion.
+    if engine == "python" or (major and int(major.group(1)) >= 16):
         assert files(glob=["*/*[ -~]*"]) == ["scripts/build", "src/a.py"]
     # A range followed by -X is extended: [a-c-z] is a to z, so y.cs matches.
     assert files(glob=["[a-c-z]*.cs"]) == ["src/deep/er/y.cs"]
