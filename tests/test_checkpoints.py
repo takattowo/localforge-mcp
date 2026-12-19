@@ -875,3 +875,17 @@ def test_undoing_a_restore_is_one_index_record_and_a_reload_agrees(tmp_path, wor
     again = CheckpointStore(tmp_path / "ck")
     assert [(e["id"], e["undone"]) for e in again.list(limit=100)] == state
     again.close()
+
+
+def test_undo_reports_a_file_it_cannot_read_instead_of_raising(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    edit(store, f, b"v1")
+
+    def denied(path):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(checkpoints, "_hash_file", denied)
+    with pytest.raises(CheckpointError) as caught:
+        store.undo(f)
+    assert caught.value.code == "restore_failed" and str(f) in caught.value.message

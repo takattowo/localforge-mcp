@@ -543,11 +543,18 @@ class CheckpointStore:
             raise CheckpointError("restore_failed", f"{parent} is a file, not a folder, so {path} can't be "
                                   "put back; nothing was restored")
 
+    @staticmethod
+    def _hash_now(path):
+        try:
+            return _hash_file(path)
+        except OSError as e:
+            raise CheckpointError("restore_failed", f"{path}: {_one_line(e)}") from e
+
     def _unchanged(self, target, current):
         """True if restoring target would change nothing: its file already matches (both None
         means no file either way). A move touches two files, so every one of them must match."""
         if target["action"] in MOVES:
-            return all(_hash_file(e["path"]) == e["sha256"] for e in self._firsts(target["group"]).values())
+            return all(self._hash_now(e["path"]) == e["sha256"] for e in self._firsts(target["group"]).values())
         return target["sha256"] == current
 
     def undo(self, path):
@@ -560,7 +567,7 @@ class CheckpointStore:
             if not queue:
                 raise CheckpointError("not_found", f"No edit of {path} left to undo")
             pos = {i: n for n, i in enumerate(self._entries)}
-            current = _hash_file(queue[0]["path"])
+            current = self._hash_now(queue[0]["path"])
             skipped, revived, i = [], [], 0
             while i < len(queue):
                 target = queue[i]
