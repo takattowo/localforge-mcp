@@ -1629,24 +1629,43 @@ class Capabilities:
             if action == "restore":
                 if (checkpoint is None) == (group is None):
                     raise RuntimeFault("invalid_arguments", "restore takes checkpoint or group, not both or neither")
-                paths = store.group_paths(group) if group is not None else [store.get(checkpoint)["path"]]
-                run = lambda: store.restore(entry_id=checkpoint, group=group)  # noqa: E731
+
+                def find():
+                    return store.group_paths(group) if group is not None else [store.get(checkpoint)["path"]]
+
+                def run():
+                    return store.restore(entry_id=checkpoint, group=group)
             else:
                 if path is None:
                     raise RuntimeFault("invalid_arguments", "undo requires path")
                 target = self.paths.resolve(path, cwd=work_dir, access="write", must_exist=False)
-                paths = store.undo_paths(target)  # a move is undone whole: both its ends
-                run = lambda: store.undo(target)  # noqa: E731
-            # The write policy as it is now, not as it was at the edit; the locks keep an edit in flight out.
-            targets = [self.paths.resolve(p, access="write", must_exist=False) for p in paths]
-            with self._locked_paths(targets):
-                result = run()
+
+                def find():
+                    return store.undo_paths(target)  # a move is undone whole: both its ends
+
+                def run():
+                    return store.undo(target)
+            result = self._run_locked(find, run)
         except CheckpointError as e:
             data = {"restored": e.restored, "undo_group": e.undo_group} if e.undo_group else None
             raise RuntimeFault(e.code, e.message, data) from e
         for item in result["restored"]:
             self._remember(item["path"])
         return result
+
+    def _run_locked(self, find, run):
+        """run() under the locks of every file find() names, each checked against the write policy
+        as it is now, not as it was at the edit; the locks keep an edit in flight out. find runs
+        again under the locks: an edit that ended meanwhile (a new move) may name more files, so
+        lock the union and look again, at most 3 times."""
+        paths = []
+        for _ in range(3):
+            paths = list(dict.fromkeys([*paths, *find()]))
+            targets = [self.paths.resolve(p, access="write", must_exist=False) for p in paths]
+            with self._locked_paths(targets):
+                if set(find()) <= set(paths):
+                    return run()
+        raise RuntimeFault("in_use", "The files to put back kept changing while LocalForge locked them; try again")
 
     def _settle(self, entry_id):
         """Record the file's state after a finished edit. The edit is done either way: a lost

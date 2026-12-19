@@ -357,6 +357,25 @@ def test_undo_of_either_end_of_a_move_puts_it_back_with_both_ends_locked(tmp_pat
     assert (tmp_path / "a.txt").read_bytes() == b"a" and not (tmp_path / "b.txt").exists()
 
 
+def test_undo_locks_again_when_the_files_it_needs_change_while_it_waits(tmp_path):
+    server = make(tmp_path)
+    a, b = (tmp_path / "a.txt").resolve(), (tmp_path / "b.txt").resolve()
+    answers, held = [[str(a)], [str(a), str(b)]], []  # a move of a.txt finished while undo waited
+
+    def find():
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    def run():
+        held.append([server.cap._path_lock(p).locked() for p in (a, b)])
+        return "done"
+
+    assert server.cap._run_locked(find, run) == "done" and held == [[True, True]] and answers == [[str(a), str(b)]]
+    names = iter(range(10))
+    with pytest.raises(RuntimeFault) as caught:
+        server.cap._run_locked(lambda: [str(tmp_path / f"f{next(names)}")], run)
+    assert caught.value.code == "in_use" and len(held) == 1
+
+
 def test_restore_holds_the_lock_of_every_file_it_writes(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_bytes(b"one\n")
