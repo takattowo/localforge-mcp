@@ -218,7 +218,7 @@ PREVIEW_CUT_NOTE = "; full result in result_path]"
 PREVIEW_MARKER_ROOM = 80
 # Cursors and counts that describe the uncut result: following them
 # from a cut preview would skip what was cut, so they are dropped.
-PREVIEW_STALE_KEYS = ("next_line", "next_offset", "next_after", "line_end", "bytes_returned")
+PREVIEW_STALE_KEYS = ("next_line", "next_offset", "next_page", "next_after", "line_end", "bytes_returned")
 
 def _safe_text(text):
     # Lone surrogates (Windows file names) cannot be sent as UTF-8.

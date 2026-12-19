@@ -1,4 +1,5 @@
 """filesystem read on PDF, .docx and .pptx files, through the server."""
+import json
 import logging
 import os
 
@@ -130,6 +131,16 @@ def test_plain_zip_is_not_parsed_and_stays_binary(tmp_path, monkeypatch):
     with pytest.raises(RuntimeFault) as e:
         read(server, path)
     assert e.value.code == "binary_file"
+
+
+def test_cut_preview_of_a_document_read_has_no_next_page(tmp_path):
+    server = make(tmp_path, max_result_bytes=20000)
+    docx = make_docx(tmp_path, wp("\U0001F600" * 50000) + "".join(wp(f"p{i}", before=True) for i in range(2, 26)))
+    value = server.cap.filesystem("read", docx)
+    assert value["next_page"] == 21
+    fitted, _ = server._fit_result("filesystem", value, json.dumps(value))
+    assert fitted["result_too_large"] and "[cut:" in fitted["content"]
+    assert "next_page" not in fitted and fitted["truncated"] is True
 
 
 def test_big_pdf_is_refused_and_pypdf_warnings_are_quiet(tmp_path, monkeypatch):
