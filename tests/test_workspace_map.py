@@ -234,6 +234,24 @@ def test_map_does_not_follow_a_junction_out_of_the_read_roots(tmp_path):
     assert "far_function" not in result["text"]
 
 
+def _junction(link, target):
+    try:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("cannot make a directory junction here")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_map_lists_each_file_once_past_a_junction_loop_inside_the_root(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    _junction(repo / "loop", repo)
+    result = _map(make(tmp_path), repo)
+    assert sorted(f["path"] for f in result["files"]) == ["app.py", "core/engine.py"]
+    assert result["files_total"] == 2
+    assert any(note.startswith("left out ") and note.endswith(" files reached through links")
+               for note in result["notes"])
+
+
 def _parsed(server, repo, calls):
     return [_map(server, repo)["files_parsed"] for _ in range(calls)]
 

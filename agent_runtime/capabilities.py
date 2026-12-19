@@ -1196,7 +1196,7 @@ class Capabilities:
         if not root.is_dir():
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         budget = max(100, min(8000, int(1000 if budget_tokens is None else budget_tokens)))
-        files, refused = self._repo_map_files(root)
+        files, listing_notes = self._repo_map_files(root)
         limit = int(self.cfg.repo_map_cache_files)
         with self._repomap_lock:
             # Stale versions of changed files stay in the cache, so it is emptied once past the cap.
@@ -1208,17 +1208,17 @@ class Capabilities:
                                        time_budget_seconds=int(self.cfg.repo_map_time_budget_seconds),
                                        cache=self._repomap_cache if limit else None)
         result["root"] = str(root)
-        if refused:
-            result["notes"].append(f"left out {refused} files the read policy refuses")
+        result["notes"].extend(listing_notes)
         return result
 
     def _repo_map_files(self, root):
-        """The source files under root to map, as / paths, and how many the read policy refuses.
+        """The source files under root to map, as / paths, and notes on what was left out.
 
         git lists them (tracked plus untracked, not ignored) with the hardened call workspace get uses;
         where the mode forbids git, or git fails, the folder is walked. Each folder goes through the read
-        policy once, so a junction or link out of the read roots is dropped; each file is checked against
-        denied_paths. Resolving every file would cost seconds on a big repo.
+        policy once, so a junction or link out of the read roots is dropped, and one inside them too (else a
+        loop would list the same files again and again); each file is checked against denied_paths.
+        Resolving every file would cost seconds on a big repo.
         """
         names = None
         if self._may_run_git(root):
@@ -1234,7 +1234,7 @@ class Capabilities:
                 pass
         if names is None:
             names = [name.replace(os.sep, "/") for name in repomap._walk_files(str(root))]
-        folders, kept, refused = {}, [], 0
+        folders, kept, refused, linked = {}, [], 0, 0
         for name in names:
             if os.path.splitext(name)[1].lower() not in repomap.SOURCE_EXTS:
                 continue
@@ -1244,12 +1244,22 @@ class Capabilities:
                     folders[parent] = self.paths.resolve(root / parent, access="read")
                 except RuntimeFault:
                     folders[parent] = None
+                else:
+                    if os.path.normcase(str(folders[parent])) != os.path.normcase(str(root / parent)):
+                        folders[parent] = False  # reached through a link inside the roots
             folder = folders[parent]
-            if folder is None or any((folder / base).is_relative_to(denied) for denied in self.paths.denied):
+            if folder is False:
+                linked += 1
+            elif folder is None or any((folder / base).is_relative_to(denied) for denied in self.paths.denied):
                 refused += 1
             else:
                 kept.append(name)
-        return kept, refused
+        notes = []
+        if refused:
+            notes.append(f"left out {refused} files the read policy refuses")
+        if linked:
+            notes.append(f"left out {linked} files reached through links")
+        return kept, notes
 
     def _workspace_info(self):
         # One read: a parallel set_cwd must not mix two folders.
