@@ -312,6 +312,51 @@ def test_map_lists_each_file_once_past_a_junction_loop_inside_the_root(tmp_path)
                for note in result["notes"])
 
 
+def _paths(result):
+    return sorted(f["path"] for f in result["files"])
+
+
+@needs_git
+def test_a_git_listing_leaves_out_files_the_read_policy_refuses(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / "secret").mkdir()
+    (repo / "secret" / "keys.py").write_text("def hidden_function():\n    pass\n")
+    (repo / "token.py").write_text("def hidden_token():\n    pass\n")
+    _git_repo(repo, ["one"])("add", "-A")
+    result = _map(make(tmp_path, denied_paths=[str(repo / "secret"), str(repo / "token.py")]), repo)
+    assert "hidden_" not in result["text"] and _paths(result) == ["app.py", "core/engine.py"]
+    assert "left out 2 files the read policy refuses" in result["notes"]
+
+
+@needs_git
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_git_listing_does_not_follow_junctions(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "far.py").write_text("def far_function():\n    pass\n")
+    repo = _repo(tmp_path / "roots" / "repo")
+    _git_repo(repo, ["one"])("add", "-A")
+    _junction(repo / "link", outside)
+    _junction(repo / "loop", repo)
+    result = _map(make(tmp_path / "roots"), repo)
+    assert "far_function" not in result["text"] and _paths(result) == ["app.py", "core/engine.py"]
+
+
+@needs_git
+def test_a_git_listing_that_times_out_falls_back_to_a_walk(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])
+    real = subprocess.run
+
+    def stuck_git(args, *rest, **kwargs):
+        if "ls-files" in args:
+            raise subprocess.TimeoutExpired(args, 10)
+        return real(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", stuck_git)
+    assert _paths(_map(make(tmp_path), repo)) == ["app.py", "core/engine.py"]
+
+
 def _parsed(server, repo, calls):
     return [_map(server, repo)["files_parsed"] for _ in range(calls)]
 
