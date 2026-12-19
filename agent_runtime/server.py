@@ -575,8 +575,9 @@ DESCRIPTIONS = {
         "basedpyright; TypeScript/JavaScript: typescript-language-server (needs a TypeScript 5 tsserver); C#: "
         "csharp-ls in opted-in repos (also list csharp in lsp_languages). path is absolute; lines and columns are "
         "1-based; pass symbol (the name on the line), not a column. starting: the server is booting, call again "
-        "shortly or pass wait (seconds, max 120). unavailable: reason says what to install. timeout with busy: "
-        "another call holds the file, retry. status, restart and stop return {status, servers}. Servers see only "
+        "shortly or pass wait (seconds, max 120). unavailable: reason says what to install. timeout: retry; with busy, "
+        "another call holds the file. error: message says why. status, restart and stop return {status, servers}. "
+        "Servers see only "
         "LocalForge's own edits: after git checkout/pull, an execute that rewrites files or another editor, call "
         "restart (optional language, root) before relying on results. Edits of served files report new errors in "
         "their lsp block."),
