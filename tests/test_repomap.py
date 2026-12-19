@@ -1,5 +1,6 @@
 """The repo map: a ranked, token-budgeted outline of a repo's files and their definitions."""
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -22,7 +23,13 @@ def paths(res):
 
 
 def lines(res):
-    return res["text"].splitlines()
+    """Map lines without their source line numbers (`12│def f():` -> `│def f():`)."""
+    return [re.sub(r"^\d+│", "│", line) for line in res["text"].splitlines()]
+
+
+def cost(text):
+    # what the budget counts: a non-ASCII character is 2
+    return len(text) + sum(ord(c) > 127 for c in text)
 
 
 MIXED = {
@@ -244,6 +251,34 @@ def test_render_shape_has_path_header_bars_and_gaps(tmp_path):
     # A tight budget drops symbols and marks the gap.
     tight = lines(build_map(tmp_path, budget_tokens=8))
     assert tight[0] == "m.py:" and "⋮" in tight
+
+
+def test_each_definition_shows_its_source_line(tmp_path):
+    write(tmp_path, {
+        "m.py": "import os\n\ndef a():\n    pass\nclass B:\n\n    def c(self): pass\n",
+        "w.ts": "// x\n\nexport class W {\n  run(): void {\n  }\n}\nexport function go() {}\n",
+    })
+    text = build_map(tmp_path, budget_tokens=5000)["text"].splitlines()
+    assert text[text.index("m.py:") + 1:text.index("m.py:") + 4] == ["3│def a():", "5│class B:", "7│    def c(self):"]
+    assert text[text.index("w.ts:") + 1:text.index("w.ts:") + 4] == [
+        "3│export class W {", "4│    run(): void {", "7│export function go() {}"]
+
+
+def test_a_footer_says_what_was_left_out(tmp_path):
+    big_repo(tmp_path)
+    cut = build_map(tmp_path, budget_tokens=1000)["text"].splitlines()
+    assert re.fullmatch(r"… \+\d+ files and \d+ symbols not shown \(budget\)", cut[-1])
+    assert sum(line.startswith("… ") for line in cut) == 1
+    full = build_map(tmp_path, budget_tokens=20000)
+    assert not full["truncated"] and not any(line.startswith("… ") for line in full["text"].splitlines())
+    capped = build_map(tmp_path, budget_tokens=20000, max_files=5)["text"].splitlines()
+    assert re.fullmatch(r"… \+35 files and 0 symbols not shown \(file cap\)", capped[-1])
+
+
+@pytest.mark.parametrize("budget", [60, 1000, 4000])
+def test_the_map_fits_the_budget_counting_non_ascii_as_two(tmp_path, budget):
+    big_repo(tmp_path)
+    assert cost(build_map(tmp_path, budget_tokens=budget)["text"]) <= budget * 4
 
 
 # --- file list -----------------------------------------------------------

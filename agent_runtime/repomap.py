@@ -104,13 +104,13 @@ def _parse_py(text):
     def add(node, depth, parent):
         if isinstance(node, ast.ClassDef):
             idx = len(defs)
-            defs.append((node.name, _py_class_signature(node), depth, parent))
+            defs.append((node.name, _py_class_signature(node), depth, parent, node.lineno))
             for sub in _py_stmts(node.body):
                 add(sub, depth + 1, idx)
         elif isinstance(node, ast.FunctionDef):
-            defs.append((node.name, _py_signature(node, "def"), depth, parent))
+            defs.append((node.name, _py_signature(node, "def"), depth, parent, node.lineno))
         elif isinstance(node, ast.AsyncFunctionDef):
-            defs.append((node.name, _py_signature(node, "async def"), depth, parent))
+            defs.append((node.name, _py_signature(node, "async def"), depth, parent, node.lineno))
 
     for node in _py_stmts(tree.body):
         add(node, 0, -1)
@@ -316,7 +316,10 @@ def _parse_pattern(kind, text):
             for m in _GO_MEMBER.finditer(text, g.start(1), g.end(1)):
                 hits.setdefault(m.start(), (-1, m.group("name")))
     defs, stack = [], []  # stack of (indent, index, is_interface) for open containers
+    pos, lineno = 0, 1
     for start in sorted(hits):
+        lineno += text.count("\n", pos, start)
+        pos = start
         r, name = hits[start]
         _, container, needs = rules[r] if r >= 0 else (None, False, None)
         end = text.find("\n", start)
@@ -333,7 +336,7 @@ def _parse_pattern(kind, text):
         if len(sig) > MAX_SIG:
             sig = sig[:MAX_SIG - 1] + "…"
         idx = len(defs)
-        defs.append((name, sig, len(stack), parent[1] if parent else -1))
+        defs.append((name, sig, len(stack), parent[1] if parent else -1, lineno))
         if container:
             stack.append((indent, idx, bool(_IFACE.search(sig))))
     refs = Counter((_PS_TOKEN if kind == "ps" else _TOKEN).findall(text))
@@ -341,7 +344,7 @@ def _parse_pattern(kind, text):
 
 
 def _parse(ext, text):
-    """Returns (defs, refs, error). A def is (name, signature, depth, parent index or -1)."""
+    """Returns (defs, refs, error). A def is (name, signature, depth, parent index or -1, line)."""
     if ext == ".py":
         return _parse_py(text)
     return _parse_pattern(_EXT_KIND[ext], text)
@@ -515,11 +518,13 @@ def _norm_focus(root, entry):
 
 
 def _render(rows, defs_of, score, top, count):
+    """Returns (text, shown file indexes, number of defs printed)."""
     chosen = defaultdict(set)
     for _, i, k in top[:count]:
         chosen[i].add(k)
-    out = []
-    for i in sorted(chosen, key=lambda i: (-score[i], i)):
+    out, printed = [], 0
+    shown = sorted(chosen, key=lambda i: (-score[i], i))
+    for i in shown:
         defs = defs_of[i]
         keep = set(chosen[i])
         for k in chosen[i]:  # a member brings its enclosing classes along
@@ -532,11 +537,17 @@ def _render(rows, defs_of, score, top, count):
         for k in sorted(keep):
             if k != last + 1:
                 out.append("⋮")
-            out.append("│" + "    " * defs[k][2] + defs[k][1])
+            out.append(f"{defs[k][4]}│" + "    " * defs[k][2] + defs[k][1])
             last = k
+        printed += len(keep)
         if last < len(defs) - 1:
             out.append("⋮")
-    return "\n".join(out), [i for i in sorted(chosen, key=lambda i: (-score[i], i))]
+    return "\n".join(out), shown, printed
+
+
+def _cost(text):
+    """Budget cost: a non-ASCII character (│, ⋮, …) costs about two characters' worth of tokens."""
+    return 2 * len(text) - len(text.encode("ascii", "ignore"))
 
 
 def _top(rel):
@@ -697,15 +708,30 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
             ranked.append((-score[i] / (1 + rank), i, k))
     # no line is shorter than 3 characters, so only limit/3 symbols can ever fit
     top = heapq.nsmallest(limit // 3 + 1, ranked) if len(ranked) > limit // 3 + 1 else sorted(ranked)
-    lo, hi = 0, len(top)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if len(_render(rows, defs_of, score, top, mid)[0]) <= limit:
-            lo = mid
-        else:
-            hi = mid - 1
-    text, shown = _render(rows, defs_of, score, top, lo) if lo else ("", [])
-    if lo < len(ranked):
+    with_defs = len({i for _, i, _ in ranked})
+    unscanned = files_total - done
+    reason = "time budget" if time_cut or rank_cut or cut else "file cap" if unscanned else "budget"
+
+    def compose(count, footer):
+        text, shown, printed = _render(rows, defs_of, score, top, count)
+        files_left, symbols_left = with_defs - len(shown) + unscanned, symbols_total - printed
+        if footer and (files_left or symbols_left):
+            text += f"\n… +{files_left} files and {symbols_left} symbols not shown ({reason})"
+        return text, shown
+
+    # with the footer if anything at all fits next to it, else without
+    for footer in (True, False):
+        lo, hi = 0, len(top)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _cost(compose(mid, footer)[0]) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo:
+            break
+    text, shown = compose(lo, footer) if lo else ("", [])
+    if lo < len(ranked) or unscanned:
         truncated = True
     return {
         "text": text,
