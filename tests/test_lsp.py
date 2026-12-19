@@ -1045,6 +1045,18 @@ def test_symbols_flatten_tree_and_symbol_information(manager, tmp_path):
         {"depth": 0, "name": "x", "kind": "constant", "detail": "A", "line": 3, "end_line": 3}]
 
 
+def test_symbols_cap_keeps_depth_first_order(manager, tmp_path):
+    a = touch(tmp_path / "a.py")
+    leaf = {"kind": 13, "range": span(0, 0), "selectionRange": rng(0, 0)}
+    tree = [{**leaf, "name": f"s{i}", "children": [{**leaf, "name": f"c{i}"}]} for i in range(3)]
+    m = manager({"python": fake_spec(tmp_path, responses={"textDocument/documentSymbol": tree})})
+    ok(m, a)
+    r = m.symbols(a, max_results=3)
+    assert [s["name"] for s in r["symbols"]] == ["s0", "c0", "s1"] and (r["total"], r["truncated"]) == (6, True)
+    r = m.symbols(a)
+    assert (len(r["symbols"]), r["total"], r["truncated"]) == (6, 6, False)
+
+
 def test_workspace_symbols_by_file_or_root(manager, tmp_path):
     a = touch(tmp_path / "a.py", "foo\n")
     b = touch(tmp_path / "b.py", "x\ndef foo(): pass\n")

@@ -1206,9 +1206,11 @@ class LspManager:
         return self._at("textDocument/hover", path, line, symbol, column, occurrence, wait,
                         lambda reply: {"text": _hover_text((reply or {}).get("contents"))})
 
-    def symbols(self, path, wait=0):
-        return self._query(path, wait, self._read(path), "textDocument/documentSymbol", {},
-                           lambda reply: {"symbols": _flatten(reply)})
+    def symbols(self, path, wait=0, max_results=200):
+        def shape(reply):
+            found = _flatten(reply)
+            return {"symbols": found[:max_results], "total": len(found), "truncated": len(found) > max_results}
+        return self._query(path, wait, self._read(path), "textDocument/documentSymbol", {}, shape)
 
     def workspace_symbols(self, query, *, path=None, root=None, language=None, wait=0):
         """workspace/symbol on path's server, or on language's server for root."""
