@@ -1135,7 +1135,10 @@ class Server:
                                   json.dumps(value, ensure_ascii=False, indent=1), ".json")
         except OSError:
             path = None
-        narrow = ("narrow the call (max_results, line ranges, fewer batch entries)." if self.cfg.advanced_features
+        # A document read refuses line ranges and limit_bytes: it narrows by pages and max_chars.
+        document = isinstance(value, dict) and "pages_total" in value
+        narrow = ("narrow the call (pages, max_chars)." if document
+                  else "narrow the call (max_results, line ranges, fewer batch entries)." if self.cfg.advanced_features
                   else "narrow the call (max_results, line ranges).")
         meta = {"result_too_large": True, "bytes": size, "result_path": path,
                 "hint": ("Read result_path with filesystem read line_start/line_end or search it, or " + narrow)
@@ -1162,7 +1165,8 @@ class Server:
                 if dropped and path:
                     names = ", ".join(key for key in PREVIEW_STALE_KEYS if key in dropped)
                     preview["hint"] += (f" The cursors cut from this preview ({names}) are in result_path; "
-                                        "or pass a smaller limit_bytes or line range.")
+                                        + ("or pass a smaller max_chars or fewer pages." if document
+                                           else "or pass a smaller limit_bytes or line range."))
                 if own:
                     preview["hint"] += " " + own
                 out = json.dumps(preview, ensure_ascii=False, separators=(",", ":"))

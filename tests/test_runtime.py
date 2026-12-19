@@ -3731,6 +3731,15 @@ def test_oversized_preview_trims_long_lists_and_falls_back(tmp_path):
     assert fitted["preview"].startswith('["zzz') and len(text.encode("utf-8")) <= 40000
 
 
+def test_a_cut_document_preview_suggests_what_documents_take(tmp_path):
+    server = make(tmp_path, max_result_bytes=40000, spill_dir=str(tmp_path / "spill"))
+    value = {"path": "a.pdf", "format": "pdf", "content": "word " * 20000, "pages": "1-9", "pages_total": 9,
+             "truncated": True, "next_page": 10}
+    fitted, _ = server._fit_result("filesystem", value, json.dumps(value))
+    assert "line range" not in fitted["hint"] and "limit_bytes" not in fitted["hint"], fitted["hint"]
+    assert "max_chars" in fitted["hint"] and "pages" in fitted["hint"]
+
+
 def test_process_read_pages_default_to_inline_cap(tmp_path):
     server = make(tmp_path, max_inline_output_bytes=1000)
     code = [sys.executable, "-c", "import sys\nfor _ in range(200): print('y' * 99, flush=True)"]
