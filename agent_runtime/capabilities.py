@@ -2440,9 +2440,14 @@ class Capabilities:
                "results": [{key: entry[key] for key in ("index", "label", "match_count", "error", "truncated")
                             if key in entry and (key != "truncated" or entry[key])} for entry in results]}
         if with_text:
+            # One read per file, up to the furthest end any of its ranges asks for.
+            ends = {}
+            for r in out["ranges"]:
+                ends[r["file"]] = max(ends.get(r["file"], 0), r["end"])
+            read = {file: _read_lines(file, 1, end) for file, end in ends.items()}
             left, bare = RANGE_TEXT_CHARS, 0
             for r in out["ranges"]:
-                lines = _read_lines(r["file"], r["start"], r["end"])
+                lines = read[r["file"]][r["start"] - 1:r["end"]]
                 text = "\n".join(f"{n}\t{_cap_line(line)}" for n, line in enumerate(lines, r["start"]))
                 if len(text) > left:
                     # Too long for what is left: a smaller range after it may still fit.

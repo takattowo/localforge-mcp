@@ -181,7 +181,7 @@ def test_ranges_key_files_by_their_real_path(tmp_path):
 
 
 @ENGINES
-def test_sort_mtime_breaks_ties_in_path_order(tmp_path, request, engine):
+def test_sort_mtime_breaks_ties_in_path_order(tmp_path, request, engine, monkeypatch):
     # Equal mtimes must not swap places between offset pages.
     pick(request, engine)
     server = make(tmp_path)
@@ -190,6 +190,21 @@ def test_sort_mtime_breaks_ties_in_path_order(tmp_path, request, engine):
     for name in ("b.txt", "a/z.txt", "c.txt"):
         (tmp_path / name).write_text("hit\n")
         os.utime(tmp_path / name, (stamp, stamp))
+    # Both engines list the files in reverse path order, so only the tie-break can put them right.
+    run_rg, walk = Capabilities._run_rg, os.walk
+
+    def reversed_rg(self, command, cwd=None):
+        result = run_rg(self, command, cwd=cwd)
+        if "--files" in command:
+            result.stdout = "\n".join(sorted(result.stdout.splitlines(), key=lambda p: Path(p).parts, reverse=True))
+        return result
+
+    def reversed_walk(top, *args, **kwargs):
+        for folder, dirs, files in walk(top, *args, **kwargs):
+            dirs.sort(reverse=True)
+            yield folder, dirs, sorted(files, reverse=True)
+    monkeypatch.setattr(Capabilities, "_run_rg", reversed_rg)
+    monkeypatch.setattr(os, "walk", reversed_walk)
     out = server.call("search", {"files_only": True, "sort": "mtime"})
     assert [Path(e["path"]).as_posix() for e in out["results"]] == ["a/z.txt", "b.txt", "c.txt"]
 
@@ -225,6 +240,21 @@ def test_range_text_skips_a_range_that_does_not_fit(tmp_path, monkeypatch):
     assert "1 of the ranges came back without text" in out["note"]
     # Without range_text, end stays where range_pad put it.
     assert [r["end"] for r in server.call("multi_search", args)["ranges"]] == [4, 4]
+
+
+def test_range_text_reads_each_file_once(tmp_path, monkeypatch):
+    import agent_runtime.capabilities as capabilities
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("".join("hit\n" if n in (1, 20, 40) else f"x{n}\n" for n in range(1, 43)))
+    (tmp_path / "b.txt").write_text("hit\n")
+    read, reads = capabilities._read_lines, []
+    monkeypatch.setattr(capabilities, "_read_lines", lambda path, *a: reads.append(Path(path).name) or read(path, *a))
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
+                                       "range_pad": 1, "range_gap": 0})
+    got = {(Path(r["path"]).as_posix(), r["start"], r["end"], r["text"]) for r in out["ranges"]}
+    assert got == {("a.txt", 1, 2, "1\thit\n2\tx2"), ("a.txt", 19, 21, "19\tx19\n20\thit\n21\tx21"),
+                   ("a.txt", 39, 41, "39\tx39\n40\thit\n41\tx41"), ("b.txt", 1, 1, "1\thit")}
+    assert sorted(reads) == ["a.txt", "b.txt"]
 
 
 @ENGINES
@@ -380,8 +410,16 @@ def test_new_search_arguments_work_through_program(tmp_path):
     assert body["value"] == 2
 
 
-def test_over_the_cap_note_names_the_page_order(tmp_path):
+def test_over_the_cap_note_names_the_page_order(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("hit\n" * 5001)
     paged = server.call("search", {"query": "hit", "max_results": 6000, "offset": 0})
     assert "the first ones in path order" in paged["note"] and paged["next_offset"] == 5000
+    # A cap of 2 stands in for 5000 files.
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_SEARCH_RESULTS", 2)
+    for name in ("b.txt", "c.txt"):
+        (tmp_path / name).write_text("hit\n")
+    newest = server.call("search", {"files_only": True, "sort": "mtime", "max_results": 3})
+    assert "the newest files" in newest["note"] and len(newest["results"]) == 2
+    counted = server.call("search", {"query": "hit", "count": True, "max_results": 3})
+    assert "the files with the most matches" in counted["note"] and len(counted["counts"]) == 2
