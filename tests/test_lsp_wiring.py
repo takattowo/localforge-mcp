@@ -217,6 +217,7 @@ def test_calls_are_screened_by_the_entry_path_and_keep_their_call_path(lsp_serve
     assert (kept["name"], Path(kept["path"]).name, kept["call_path"]) == ("caller", "a.py", kept["path"])
     assert kept["preview"] == "def foo():" and kept["call_lines"] == [2]
     assert r["omitted"] == 1 and "1 result in denied paths left out" in r["note"] and "PASSWORD" not in json.dumps(r)
+    assert r["total"] == 1  # the denied entry is not counted
     r = server.call("lsp", {**args, "direction": "outgoing"})
     [kept] = r["calls"]  # the callee outside the read roots keeps its place, not its preview; call_path is the queried file
     assert (kept["name"], Path(kept["path"]).name, kept["preview"]) == ("helper", "lib.py", None)
@@ -242,7 +243,16 @@ def test_location_links_and_workspace_symbols_are_screened_too(lsp_server, tmp_p
     r = server.call("lsp", {"action": "workspace_symbols", "query": "foo", "path": str(f)})
     [sym] = r["symbols"]
     assert (sym["name"], sym["container"], sym["line"], sym["column"]) == ("foo", "mod", 1, 1)  # no range: line 1
-    assert r["omitted"] == 1 and "vault" not in json.dumps(r)
+    assert r["omitted"] == 1 and "vault" not in json.dumps(r) and r["total"] == 1
+
+
+@pytest.mark.lsp
+def test_screen_covers_any_result_list_of_places(lsp_server, tmp_path):
+    ws = tmp_path / "ws"
+    f, secret = tl.touch(ws / "a.py"), tl.touch(ws / "secrets" / "s.py")
+    server, _ = lsp_server(denied_paths=[str(ws / "secrets")])
+    r = server.cap.lsp._screen({"things": [{"path": str(secret), "preview": "PASSWORD"}, {"path": str(f)}], "total": 2})
+    assert r["things"] == [{"path": str(f)}] and (r["omitted"], r["total"]) == (1, 1)
 
 
 @pytest.mark.parametrize("raw, text", [(b"x = 1\n", True), (b"x = 1\x00\n", False), (b"\xff\xfex\x00", False),
@@ -405,7 +415,7 @@ def test_apply_patch_checks_within_one_budget_then_skips_the_rest(lsp_server, tm
     blocks = [f["lsp"] for f in r["files"]]
     assert len(asked) == 1  # the server never answered the first: the other 7 were not asked, not 8 x the wait
     assert blocks[0]["status"] == "timeout" and blocks[1:] == [{"status": "skipped"}] * 7
-    assert "edit checks skipped for 7 files (time budget); call lsp diagnostics for them" in r["note"]
+    assert "edit checks skipped for 7 files (server not answering); call lsp diagnostics for them" in r["note"]
 
 
 @pytest.mark.lsp

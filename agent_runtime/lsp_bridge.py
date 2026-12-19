@@ -19,7 +19,7 @@ MAX_WAIT = 120
 MAX_FOLDER_FILES = 1000  # files of a folder delete, move or copy told to the servers; past it they may be stale
 MAX_FOLDER_WALK = 20_000  # entries (folders and files) walked looking for them
 WALK_SECONDS = 2  # and the time that walk may take
-SLOW = ("starting", "pending", "timeout", "busy")  # lsp block statuses after which an apply_patch checks no more
+NO_ANSWER = ("starting", "pending", "timeout", "busy")  # lsp block statuses after which an apply_patch checks no more
 # Modes that run no programs run no language servers either: a server runs repo code (see SECURITY.md).
 NO_PROGRAM_MODES = ("READ_ONLY", "WORKSPACE")
 
@@ -230,12 +230,13 @@ class LspBridge:
         for path, before in items:
             if before is None or not (stop or time.monotonic() >= deadline):
                 block = self.after_edit(path, before)
-                stop = stop or isinstance(block, dict) and block.get("status") in SLOW
+                stop = stop or isinstance(block, dict) and block.get("status") in NO_ANSWER
             else:
                 block = self.after_edit(path, before, check=False)
                 skipped += isinstance(block, dict) and block.get("status") == "skipped"
             blocks.append(block)
-        note = (f"edit checks skipped for {skipped} file{'s' if skipped > 1 else ''} (time budget); "
+        cause = "server not answering" if stop else "time budget"
+        note = (f"edit checks skipped for {skipped} file{'s' if skipped > 1 else ''} ({cause}); "
                 "call lsp diagnostics for them") if skipped else None
         return blocks, note
 
@@ -305,14 +306,16 @@ class LspBridge:
             raise RuntimeFault("invalid_arguments", str(e)) from None
 
     def _screen(self, r):
-        """Drop result entries in denied paths (counted in omitted, with a note): the servers read the whole
-        project. Entries outside the read roots (site-packages, typeshed) keep path and line, not the preview."""
+        """Drop result entries in denied paths (counted in omitted, with a note, and out of total): the servers read
+        the whole project. Entries outside the read roots (site-packages, typeshed) keep path and line, not the
+        preview. Any list of entries with a path or call_path is screened, whatever its key."""
         omitted = 0
-        for key in ("locations", "symbols", "calls"):
-            if key not in r:
+        for key, entries in r.items():
+            if not (isinstance(entries, list) and entries and isinstance(entries[0], dict)
+                    and ("path" in entries[0] or "call_path" in entries[0])):
                 continue
             kept = []
-            for entry in r[key]:
+            for entry in entries:
                 refused = {self._refusal(entry[k]) for k in ("path", "call_path") if entry.get(k)} - {None}
                 if "path_denied" in refused:
                     omitted += 1
@@ -323,6 +326,8 @@ class LspBridge:
             r[key] = kept
         if omitted:
             r["omitted"] = omitted
+            if isinstance(r.get("total"), int):
+                r["total"] = max(0, r["total"] - omitted)
             note = f"{omitted} result{'s' if omitted > 1 else ''} in denied paths left out"
             r["note"] = f"{r['note']} {note}" if r.get("note") else note
         return r
