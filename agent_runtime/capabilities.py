@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,12 +23,16 @@ import tempfile
 import threading
 import time
 import uuid
+from . import documents
 from .errors import RuntimeFault
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography
 from .processes import harmless_exit, held
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
+
+# pypdf reads pages on demand, but a PDF this big is still too slow to page through.
+MAX_PDF_BYTES = 200 * 1024 * 1024
 
 def _fs_error(action, target, exc):
     if isinstance(exc, FileNotFoundError):
@@ -1444,7 +1449,8 @@ class Capabilities:
     def filesystem(self, action, path=".", content=None, destination=None, recursive=False,
                    encoding="utf-8", offset=0, max_bytes=None, expected_occurrences=None,
                    old_text=None, new_text=None, edits=None, line_start=None, line_end=None,
-                   limit=200, glob=None, include_hidden=False, patch=None, overwrite=False, replace_all=False, cwd=None):
+                   limit=200, glob=None, include_hidden=False, patch=None, overwrite=False, replace_all=False, cwd=None,
+                   pages=None, max_chars=None):
         work_dir = self._call_cwd(cwd)
         if action == "copy":
             if not destination:
@@ -1500,11 +1506,19 @@ class Capabilities:
                 # Taken first: a change made while the read runs (an image shrink takes seconds) is not seen.
                 seen = os.stat(target)
                 image = self._read_image(target)
+                kind = None if image else documents.detect(target)  # may raise DocumentError("corrupt")
             except OSError as e:
                 _fs_error("read", target, e)
             if image:
                 self._remember(target, seen)
                 return self._noted(image, note)
+            if kind:
+                result = self._read_document(target, kind, pages, max_chars, offset, line_start, line_end)
+                self._remember(target, seen)
+                return self._noted(result, note)
+            if pages is not None or max_chars is not None:
+                raise RuntimeFault("invalid_arguments", f"pages and max_chars are for PDF, .docx and .pptx files, "
+                                                        f"and {target.name} is not one")
             if line_start is not None or line_end is not None:
                 result = self._read_lines(target, encoding, line_start, line_end)
                 self._remember(target, seen)
@@ -1985,6 +1999,29 @@ class Capabilities:
         for key in ("stdout_path", "stderr_path"):
             if key in run:
                 result["check"][key] = run[key]
+
+    def _read_document(self, target, kind, pages, max_chars, offset, line_start, line_end):
+        """filesystem read of a PDF, .docx or .pptx (kind from documents.detect): its text by page."""
+        if line_start is not None or line_end is not None:
+            raise RuntimeFault("invalid_arguments", "line_start and line_end are for text files; use pages for documents")
+        try:
+            size = target.stat().st_size
+            if kind == "pdf" and size > MAX_PDF_BYTES:
+                raise documents.DocumentError("unsupported", f"{target} is over {MAX_PDF_BYTES // 2**20} MB, "
+                                                             "too big to read as a PDF")
+            logging.getLogger("pypdf").setLevel(logging.ERROR)  # fontTools and the like warn on many PDFs
+            # max_read_chars may be as low as 64; a document needs room for a page marker.
+            cap = max(documents.MIN_CHARS, int(self.cfg.max_read_chars))
+            r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0),
+                                  max_chars=min(int(max_chars), cap) if max_chars else cap)
+        except OSError as e:
+            _fs_error("read", target, e)
+        result = {"path": str(target), "content": r["text"], "format": r["format"], "pages": r["pages"],
+                  "pages_total": r["pages_total"], "truncated": r["truncated"], "size": size}
+        result.update({key: r[key] for key in ("next_page", "next_offset") if key in r})
+        if r["notes"]:
+            result["note"] = " ".join(r["notes"])
+        return result
 
     def _read_image(self, target):
         """A PNG, JPEG, GIF or WebP file as path, mime_type and size, with its
