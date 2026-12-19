@@ -382,16 +382,18 @@ def _is_link(path):
         getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
 
 
-def walk_files(root):
+def iter_files(root):
     """Every file under root, relative (os.sep), pruning SKIP_DIRS and links to folders."""
-    out = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames
                              if d.lower() not in SKIP_DIRS and not _is_link(os.path.join(dirpath, d)))
         base = os.path.relpath(dirpath, root)
         for name in sorted(filenames):
-            out.append(name if base == "." else base + os.sep + name)
-    return out
+            yield name if base == "." else base + os.sep + name
+
+
+def walk_files(root):
+    return list(iter_files(root))
 
 
 def _fetch(root, cache, max_file_bytes, rel):

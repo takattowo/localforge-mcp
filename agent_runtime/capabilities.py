@@ -1228,21 +1228,17 @@ class Capabilities:
         Resolving every file would cost seconds on a big repo.
         """
         names = None
-        if self._may_run_git(root):
-            env = {**safe_environment(self.cfg), **git_environment(self.cfg, True)}
-            try:
-                listed = subprocess.run(
-                    [_git_program(), "-c", "core.fsmonitor=false", "-C", str(root),
-                     "ls-files", "-z", "-c", "-o", "--exclude-standard"],
-                    capture_output=True, timeout=REPO_MAP_GIT_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL, env=env)
-                if listed.returncode == 0:
-                    names = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
-            except (OSError, subprocess.TimeoutExpired, RuntimeFault):
-                pass
+        listed = self._repo_map_git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+        if listed is not None and listed.returncode == 0:
+            names = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
         notes = []
-        if names == [] and any(os.path.splitext(name)[1].lower() in repomap.SOURCE_EXTS
-                               for _, _, found in os.walk(root) for name in found):
-            notes.append("this folder is ignored by git; nothing to map")
+        if names == []:
+            # Only when git ignores the folder itself, not when it merely ignores the files in it.
+            ignored = self._repo_map_git(root, "check-ignore", "-q", "--", str(root))
+            if (ignored is not None and ignored.returncode == 0 and
+                    any(os.path.splitext(name)[1].lower() in repomap.SOURCE_EXTS
+                        for name in repomap.iter_files(str(root)))):
+                notes.append("this folder is ignored by git; nothing to map")
         # Only the files a map would read go on, so the rest cost nothing below.
         names, vendored = repomap.list_files(str(root), names)
         folders, kept, refused, linked = {}, [], 0, 0
@@ -1270,6 +1266,18 @@ class Capabilities:
         if linked:
             notes.append(f"left out {linked} files reached through links")
         return kept, notes
+
+    def _repo_map_git(self, root, *args):
+        """The hardened git call workspace get uses, run in root; None where the mode forbids git or it fails."""
+        if not self._may_run_git(root):
+            return None
+        env = {**safe_environment(self.cfg), **git_environment(self.cfg, True)}
+        try:
+            return subprocess.run([_git_program(), "-c", "core.fsmonitor=false", "-C", str(root), *args],
+                                  capture_output=True, timeout=REPO_MAP_GIT_TIMEOUT_SECONDS,
+                                  stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.TimeoutExpired, RuntimeFault):
+            return None
 
     def _workspace_info(self):
         # One read: a parallel set_cwd must not mix two folders.

@@ -253,6 +253,18 @@ def test_a_folder_git_ignores_is_not_mapped_and_says_so(tmp_path):
     assert "this folder is ignored by git; nothing to map" in result["notes"]
 
 
+@needs_git
+def test_a_folder_git_does_not_ignore_gets_no_ignored_note_when_its_files_are_ignored(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])
+    (repo / ".gitignore").write_text("*.py\n")
+    (repo / "gen").mkdir()
+    (repo / "gen" / "out.py").write_text("def built_function():\n    pass\n")
+    result = _map(make(tmp_path), repo / "gen")
+    assert result["files_total"] == 0
+    assert "this folder is ignored by git; nothing to map" not in result["notes"]
+
+
 def test_map_leaves_out_files_the_read_policy_refuses(tmp_path):
     repo = _repo(tmp_path / "repo")
     (repo / "secret").mkdir()
