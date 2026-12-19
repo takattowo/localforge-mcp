@@ -1540,17 +1540,25 @@ class Capabilities:
     def _checkpoint_files(self, out, items, label):
         """Back up several (path, action) files as one group: a move's two ends, a folder's
         files. out gets checkpoint_group, plus checkpoint_skipped and a note when a file has
-        no backup. Returns each file's entry id (None where skipped), to settle."""
+        no backup. Returns each file's entry id (None where skipped), to settle. A move's ends
+        come as (move_source, move_destination) pairs: a source with no backup gets no
+        destination entry either (its undo would delete the only copy), and no checkpoint_group."""
         if self.checkpoints is None:
             return []
-        group, ids = self.checkpoints.begin(label), []
+        group, ids, whole, lost = self.checkpoints.begin(label), [], True, False
         for path, action in items:
+            if lost and action == "move_destination":
+                ids.append(None)
+                lost = False
+                continue
             one = {}
             ids.append(self._checkpoint(one, path, action, group))
+            lost = action == "move_source" and "checkpoint_skipped" in one
+            whole = whole and not lost
             if "checkpoint_skipped" in one and "checkpoint_skipped" not in out:
                 out["checkpoint_skipped"] = one["checkpoint_skipped"]
                 self._noted(out, one["note"])
-        if any(ids):
+        if any(ids) and whole:
             out["checkpoint_group"] = group
         return ids
 

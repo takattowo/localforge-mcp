@@ -209,6 +209,43 @@ def test_a_move_across_drives_is_backed_up_and_settled_too(tmp_path, monkeypatch
     assert server.cap.checkpoints.get(done["checkpoint"]["destination"])["after_sha256"] == sha(b"a")
 
 
+def fail_backup_of(monkeypatch, store, path):
+    """Make the store's backup of path (only) fail, as a full disk or a held file would."""
+    real, bad = store._stage_blob, str(Path(path).resolve())
+
+    def stage(p):
+        if str(Path(p).resolve()) == bad:
+            raise OSError(28, "No space left on device")
+        return real(p)
+
+    monkeypatch.setattr(store, "_stage_blob", stage)
+
+
+def test_a_move_whose_source_has_no_backup_offers_no_undo_that_deletes_it(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"only copy")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "a.txt")
+    done = server.call("filesystem", {"action": "move", "path": "a.txt", "destination": "b.txt"})
+    assert done["checkpoint_skipped"] == "error" and "checkpoint_group" not in done and "checkpoint" not in done
+    assert "can't be undone" in done["note"]
+    with pytest.raises(RuntimeFault):
+        server.call("filesystem", {"action": "undo", "path": "b.txt"})
+    assert (tmp_path / "b.txt").read_bytes() == b"only copy" and server.cap.checkpoints.list() == []
+
+
+def test_a_folder_move_with_a_file_not_backed_up_never_deletes_that_file(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "d" / "a.txt")
+    done = server.call("filesystem", {"action": "move", "path": "d", "destination": "m"})
+    assert done["checkpoint_skipped"] == "error" and "checkpoint_group" not in done
+    with pytest.raises(RuntimeFault):
+        server.call("filesystem", {"action": "undo", "path": "m/a.txt"})
+    server.call("filesystem", {"action": "undo", "path": "m/sub/b.txt"})  # the file that was backed up goes back
+    assert (tmp_path / "m" / "a.txt").read_bytes() == b"a" and (tmp_path / "d" / "sub" / "b.txt").read_bytes() == b"bb"
+    assert str((tmp_path / "m" / "a.txt").resolve()) not in {e["path"] for e in server.cap.checkpoints.list()}
+
+
 def tree(root):
     (root / "sub").mkdir(parents=True)
     (root / "a.txt").write_bytes(b"a")
