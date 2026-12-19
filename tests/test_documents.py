@@ -110,6 +110,50 @@ def test_corrupt_xml_is_corrupt(tmp_path):
     assert e.value.code == "corrupt"
 
 
+def local_header(path, name):
+    """Offsets of a zip member's local header and of its data."""
+    with zipfile.ZipFile(path) as z:
+        h = z.getinfo(name).header_offset
+    raw = open(path, "rb").read()
+    n, e = int.from_bytes(raw[h + 26:h + 28], "little"), int.from_bytes(raw[h + 28:h + 30], "little")
+    return h, h + 30 + n + e
+
+
+def set_bytes(path, at, new):
+    data = bytearray(open(path, "rb").read())
+    data[at:at + len(new)] = new
+    open(path, "wb").write(bytes(data))
+
+
+def test_damaged_member_is_corrupt(tmp_path):
+    path = make_docx(tmp_path, wp("hello " * 50))
+    _, data_at = local_header(path, "word/document.xml")
+    set_bytes(path, data_at, b"\x07")  # a deflate block of the reserved type
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "corrupt"
+
+
+def test_encrypted_member_is_unsupported(tmp_path):
+    path = make_docx(tmp_path, wp("x"))
+    h, _ = local_header(path, "word/document.xml")
+    raw = open(path, "rb").read()
+    central = raw.rfind(b"word/document.xml") - 46
+    assert raw[central:central + 4] == b"PK\x01\x02"
+    for at in (h + 6, central + 8):  # general purpose flags: bit 0 is "encrypted"
+        set_bytes(path, at, bytes([raw[at] | 1]))
+    with pytest.raises(DocumentError) as e:
+        extract(path)
+    assert e.value.code == "unsupported" and "encrypted part" in e.value.message
+
+
+def test_deep_docx_nesting_is_corrupt(tmp_path):
+    body = "<w:sdt><w:sdtContent>" * 3000 + wp("deep") + "</w:sdtContent></w:sdt>" * 3000
+    with pytest.raises(DocumentError) as e:
+        extract(make_docx(tmp_path, body))
+    assert e.value.code == "corrupt" and "can't read this docx: RecursionError" in e.value.message
+
+
 # ---- page selectors (through docx with three pages) ----
 
 @pytest.fixture
@@ -122,14 +166,15 @@ def test_valid_selectors(three_pages, spec, expected):
     assert extract(three_pages, pages=spec)["pages"] == expected
 
 
-@pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "1-", "1.5", "4", "2-9"])
+@pytest.mark.parametrize("spec", ["", "0", "a", "3-1", "1,,2", "-3", "1-", "1.5", "4", "2-9",
+                                  "9" * 5000, "12345678", "1," * 150])
 def test_invalid_selectors(three_pages, spec):
     with pytest.raises(DocumentError) as e:
         extract(three_pages, pages=spec)
     assert e.value.code == "invalid_arguments"
 
 
-@pytest.mark.parametrize("spec", ["1-21", "1-10,11-21", "1-1000000000"])
+@pytest.mark.parametrize("spec", ["1-21", "1-10,11-21", "1-1000000"])
 def test_more_than_20_pages_refused(three_pages, spec):
     with pytest.raises(DocumentError) as e:
         extract(three_pages, pages=spec)
@@ -332,6 +377,13 @@ def test_pptx_slide_past_the_end(tmp_path):
     with pytest.raises(DocumentError) as e:
         extract(make_pptx(tmp_path, [{"shapes": sp("a")}]), pages="2")
     assert e.value.code == "invalid_arguments" and "slides" in e.value.message
+
+def test_deep_pptx_group_nesting_is_corrupt(tmp_path):
+    shapes = "<p:grpSp>" * 1500 + sp("deep") + "</p:grpSp>" * 1500
+    with pytest.raises(DocumentError) as e:
+        extract(make_pptx(tmp_path, [{"shapes": shapes}]))
+    assert e.value.code == "corrupt" and "RecursionError" in e.value.message
+
 
 def test_pptx_slide_without_text_gets_a_note(tmp_path):
     r = extract(make_pptx(tmp_path, [{"shapes": ""}, {"shapes": sp("words")}]))

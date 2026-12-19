@@ -19,6 +19,7 @@ missing_extra, encrypted, invalid_arguments or corrupt.
 import posixpath
 import re
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 
@@ -64,11 +65,14 @@ def detect(path):
 def _parse_pages(spec):
     """"3", "1-5" or "2,4,7-9" as a sorted list of 1-based numbers, at most MAX_PAGES."""
     spec = str(spec)
+    if len(spec) > 200:
+        raise _bad(f"Bad pages: {len(spec)} characters is too long; ask for at most {MAX_PAGES} pages per call")
     out = set()
     for part in spec.split(","):
-        m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", part)
+        m = re.fullmatch(r"\s*(\d{1,7})\s*(?:-\s*(\d{1,7})\s*)?", part)
         if not m:
-            raise _bad(f"Bad pages {spec!r}: use a number, a range or a list, such as 3, 1-5 or 2,4,7-9")
+            raise _bad(f"Bad pages {spec!r}: use a number (at most 7 digits), a range or a list, "
+                       "such as 3, 1-5 or 2,4,7-9")
         first = int(m[1])
         last = int(m[2]) if m[2] else first
         if first < 1 or last < first:
@@ -90,8 +94,10 @@ def _member(zf, name):
             data = f.read(MAX_MEMBER_BYTES + 1)
     except KeyError:
         raise DocumentError("corrupt", f"The file has no {name}") from None
-    except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError) as e:
+    except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError, zlib.error) as e:
         raise DocumentError("corrupt", f"Cannot read {name}: {e}") from None
+    except RuntimeError:  # zipfile's "password required"
+        raise DocumentError("unsupported", f"{name} is an encrypted part, which this reader can't open") from None
     if len(data) > MAX_MEMBER_BYTES:
         raise DocumentError("unsupported", f"{name} is over 50 MB uncompressed, too big to read")
     return data
@@ -450,12 +456,17 @@ def extract(path, *, pages=None, max_chars=100_000, offset=0):
         raise _bad("offset must be an integer of 0 or more")
     wanted = _parse_pages(pages) if pages is not None else None
     with ExitStack() as stack:
-        total, get = _FORMATS[kind](path, stack)
-        if wanted is not None and wanted[-1] > total:
-            raise _bad(f"Page {wanted[-1]} is past the end: the file has {total} "
-                       f"{'slides' if kind == 'pptx' else 'pages'}")
-        nums = wanted if wanted is not None else list(range(1, min(total, MAX_PAGES) + 1))
-        result = _assemble(nums, get, max_chars, offset)
+        try:
+            total, get = _FORMATS[kind](path, stack)
+            if wanted is not None and wanted[-1] > total:
+                raise _bad(f"Page {wanted[-1]} is past the end: the file has {total} "
+                           f"{'slides' if kind == 'pptx' else 'pages'}")
+            nums = wanted if wanted is not None else list(range(1, min(total, MAX_PAGES) + 1))
+            result = _assemble(nums, get, max_chars, offset)
+        except DocumentError:
+            raise
+        except Exception as e:  # RecursionError, ValueError, zlib.error, ET.ParseError...: a damaged file
+            raise DocumentError("corrupt", f"can't read this {kind}: {type(e).__name__}: {e}") from None
     if wanted is None and nums[-1] < total and "next_page" not in result:
         result["next_page"] = nums[-1] + 1
     return {"format": kind, "pages_total": total, **result}
