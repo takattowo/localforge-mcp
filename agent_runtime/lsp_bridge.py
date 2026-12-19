@@ -139,48 +139,42 @@ class LspBridge:
         except Exception as e:  # noqa: BLE001 - reported by notify; the call goes on
             return [], False, e
 
-    def notify(self, out, snap, gone=None, added=None, overwrote=False):
+    def notify(self, snap, gone=None, added=None, overwrote=False):
         """After a delete, move or copy: one files_changed batch (gone kind 3; added kind 1, or 2 when it overwrote a
-        file), then sync each added file open on a server. Returns a note when the folder had too many files to
-        tell; a failure goes in out as a status error block and never fails the call."""
+        file), then sync each added file open on a server. Returns (lsp block, note): a status error block on a
+        failure, which never fails the call, and a note when the folder had too many files to tell."""
         if snap is None:
-            return None
+            return None, None
         files, cut, error = snap
-        try:
-            if error is not None:
-                raise error
+        if error is None:
             changes = [(Path(gone) / rel, 3) for rel in files] if gone else []
-            news = [Path(added) / rel for rel in files] if added else []
-            changes += [(p, 2 if overwrote else 1) for p in news]
-            changes = [(p, kind) for p, kind in changes if self.wants(p)]
-            m = self._manager
+            changes += [(Path(added) / rel, 2 if overwrote else 1) for rel in files] if added else []
+            error = self._tell((p, kind) for p, kind in changes if self.wants(p))
+        block = None if error is None else {"status": "error", "message": f"{type(error).__name__}: {error}"}
+        return block, f"language servers may be stale for {added or gone}; call lsp restart." if cut else None
+
+    def restored(self, paths, existed):
+        """After a checkpoint restore or undo wrote paths: files_changed with each kind from the file's existence
+        before (existed: str(path) -> bool) and after, then sync the open ones. No block; never raises: a later
+        call or restart catches the servers up."""
+        if self._manager is not None:
+            self._tell((Path(p), (2 if existed.get(str(p), True) else 1) if Path(p).exists() else 3)
+                       for p in paths if self.wants(p))
+
+    def _tell(self, changes):
+        """files_changed for changes [(path, kind)], read here, then sync each open file not deleted.
+        Returns the exception, or None."""
+        m = self._manager
+        try:
+            changes = list(changes)
             if changes and m is not None:
                 m.files_changed(changes)
                 for p, kind in changes:
                     if kind != 3 and m.document(p) is not None:
                         m.sync(p)
-        except Exception as e:  # noqa: BLE001 - the delete, move or copy itself stands
-            out["lsp"] = {"status": "error", "message": f"{type(e).__name__}: {e}"}
-        if cut:
-            return f"language servers may be stale for {added or gone}; call lsp restart."
+        except Exception as e:  # noqa: BLE001 - the change on disk stands
+            return e
         return None
-
-    def restored(self, paths, existed):
-        """After a checkpoint restore or undo wrote paths: files_changed with each kind from the file's existence
-        before (existed: str(path) -> bool) and after, then sync the open ones. No block; never raises."""
-        m = self._manager
-        if m is None:
-            return
-        try:
-            changes = [(Path(p), (2 if existed.get(str(p), True) else 1) if Path(p).exists() else 3)
-                       for p in paths if self.wants(p)]
-            if changes:
-                m.files_changed(changes)
-                for p, kind in changes:
-                    if kind != 3 and m.document(p) is not None:
-                        m.sync(p)
-        except Exception:  # noqa: BLE001 - the restore stands; a later call or restart catches the servers up
-            pass
 
     def before(self, path):
         """Just before a write of path: what after_edit needs, or None when no server serves path."""

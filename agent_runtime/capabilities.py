@@ -1819,7 +1819,7 @@ class Capabilities:
                         self._remember(dest)
                         self._settle(entry_id)
                         done = {"source": str(src), "destination": str(dest), "bytes": dest.stat().st_size, **saved}
-                        return self._noted(done, self.lsp.notify(done, lsp_snap, added=dest, overwrote=replaced))
+                        return self._told(done, self.lsp.notify(lsp_snap, added=dest, overwrote=replaced))
                     if src.is_dir():
                         if not recursive:
                             raise RuntimeFault("invalid_arguments", "copying a directory requires recursive=true")
@@ -1834,7 +1834,7 @@ class Capabilities:
                         for entry_id in ids:
                             self._settle(entry_id)
                         done = {"source": str(src), "destination": str(dest), "copied_items": count, **saved}
-                        return self._noted(done, self.lsp.notify(done, lsp_snap, added=dest))
+                        return self._told(done, self.lsp.notify(lsp_snap, added=dest))
                 except OSError as e:
                     _fs_error("copy", src, e)
             raise RuntimeFault("not_file", f"Not a file or directory: {src}")
@@ -2194,7 +2194,7 @@ class Capabilities:
                 for entry_id in ids:
                     self._settle(entry_id)
             done = {"path": str(target), "deleted_items": count, **saved}
-            return self._noted(done, self.lsp.notify(done, lsp_snap, gone=target))
+            return self._told(done, self.lsp.notify(lsp_snap, gone=target))
         if action == "move":
             if not destination:
                 raise RuntimeFault("invalid_arguments", "move requires destination")
@@ -2250,7 +2250,7 @@ class Capabilities:
                             for entry_id in ids:
                                 self._settle(entry_id)
                             done = {**done, **saved}
-                            self._noted(done, self.lsp.notify(done, lsp_snap, gone=target, added=dest, overwrote=replaced))
+                            self._told(done, self.lsp.notify(lsp_snap, gone=target, added=dest, overwrote=replaced))
                             return self._noted(done, skip_note)
                 except OSError as e:
                     _fs_error("move", target, e)
@@ -2258,7 +2258,7 @@ class Capabilities:
                 for entry_id in ids:
                     self._settle(entry_id)
             done = {"source": str(target), "destination": str(dest), **saved}
-            self._noted(done, self.lsp.notify(done, lsp_snap, gone=target, added=dest, overwrote=replaced))
+            self._told(done, self.lsp.notify(lsp_snap, gone=target, added=dest, overwrote=replaced))
             return self._noted(done, skip_note)
         raise RuntimeFault("invalid_action", f"Unknown filesystem action: {action}")
 
@@ -2397,6 +2397,13 @@ class Capabilities:
             result["diff"] = diff
             if cut:
                 result["diff_truncated"] = True
+
+    def _told(self, done, told):
+        """LspBridge.notify's (lsp block, note) on a delete, move or copy result."""
+        block, note = told
+        if block is not None:
+            done["lsp"] = block
+        return self._noted(done, note)
 
     @staticmethod
     def _add_lsp(result, block):
