@@ -253,13 +253,15 @@ class CheckpointStore:
         return self._blobs / sha256[:2] / sha256
 
     def _append(self, record):
+        lead = "\n" if self._needs_newline else ""
+        self._needs_newline = True  # until the write is known whole: a failed one can leave a partial line
         with open(self._index, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(("\n" if self._needs_newline else "") + json.dumps(record, separators=(",", ":")) + "\n")
+            handle.write(lead + json.dumps(record, separators=(",", ":")) + "\n")
         self._needs_newline = False
 
     def _mark(self, entry, by):
-        entry["undone"] = by
         self._append({"undone": entry["id"], "by": by})
+        entry["undone"] = by
 
     def save(self, path, *, group, action):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
@@ -473,8 +475,8 @@ class CheckpointStore:
             entry = self._get(entry_id)
         after = _hash_file(entry["path"])
         with self._lock:
-            entry["after_sha256"], entry["settled"] = after, True
             self._append({"settle": entry_id, "after_sha256": after})
+            entry["after_sha256"], entry["settled"] = after, True
             return self._public(entry)
 
     # pruning ---------------------------------------------------------

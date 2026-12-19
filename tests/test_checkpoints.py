@@ -1,4 +1,5 @@
 """File checkpoints: backups taken before LocalForge changes a file, undo and restore."""
+import contextlib
 import hashlib
 import os
 import shutil
@@ -6,6 +7,7 @@ import threading
 import time
 
 import pytest
+from agent_runtime import checkpoints
 from agent_runtime.checkpoints import CheckpointError, CheckpointStore
 
 
@@ -418,4 +420,48 @@ def test_prune_keeps_an_unreferenced_blob_younger_than_an_hour(tmp_path):
     old = time.time() - 3700
     os.utime(stray, (old, old))
     assert store.prune()["blobs_removed"] == 1 and not stray.exists()
+
+
+def test_a_failed_append_does_not_glue_the_next_record_to_its_partial_line(tmp_path, work, monkeypatch):
+    store = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    first = store.save(f, group=store.begin(), action="write")
+    real_open, failed = open, []
+
+    def half_writing_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        if mode == "a" and not failed:
+            failed.append(file)
+            write = handle.write
+
+            def half(text):
+                write(text[: len(text) // 2])
+                raise OSError(28, "No space left on device")
+            handle.write = half
+        return handle
+
+    monkeypatch.setattr(checkpoints, "open", half_writing_open, raising=False)
+    assert store.save(f, group=store.begin(), action="write")["skipped"] == "error"
+    later = store.save(f, group=store.begin(), action="write")
+    store.close()
+    again = CheckpointStore(tmp_path / "ck")
+    assert [e["id"] for e in again.list()] == [later["id"], first["id"]]
+    assert again.stats()["bad_lines"] == 1
+    again.close()
+
+
+def test_a_settle_whose_append_fails_leaves_the_entry_unsettled(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = store.save(f, group=store.begin(), action="write")
+    f.write_bytes(b"v1")
+
+    def fail(record):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_append", fail)
+    with contextlib.suppress(OSError):
+        store.settle(entry["id"])
+    assert store.list()[0]["after_sha256"] is None
 
