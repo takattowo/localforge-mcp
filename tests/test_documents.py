@@ -904,6 +904,35 @@ def test_pptx_notes_and_hidden_slide(tmp_path):
     assert extract(make_pptx(tmp_path, slides), pages="2")["pages"] == [2]
 
 
+def test_pptx_damaged_notes_part_costs_a_note_not_the_slide(tmp_path):
+    slides = [{"shapes": sp("shown"), "notes": "say this aloud"}]
+    path = make_pptx(tmp_path, slides, extra={"ppt/notesSlides/notesSlide1.xml": "<p:notes"})
+    r = extract(path)
+    assert body_of(r) == "shown" and r["notes"] == ["slide 1 has a notes part that couldn't be read"]
+
+
+@pytest.mark.parametrize("error, kept", [(RecursionError, False), (PermissionError, True)])
+def test_pptx_side_part_errors_follow_the_docx_rule(tmp_path, monkeypatch, error, kept):
+    ids = f'<c:chart xmlns:c="{CHART}" r:id="rId5"/>'
+    slides = [{"shapes": sp("shown") + frame(CHART, ids, y=100), "notes": "n",
+               "rels": rel("rId5", "chart", "../charts/chart1.xml")}]
+    path = make_pptx(tmp_path, slides, extra={"ppt/charts/chart1.xml": "<c:chartSpace/>"})
+    real = documents._xml
+
+    def failing(zf, name):
+        if name in ("ppt/charts/chart1.xml", "ppt/notesSlides/notesSlide1.xml"):
+            raise error("x")
+        return real(zf, name)
+    monkeypatch.setattr(documents, "_xml", failing)
+    if kept:  # an I/O error is the caller's to see
+        with pytest.raises(PermissionError):
+            extract(path)
+    else:
+        r = extract(path)
+        assert body_of(r) == "shown" and r["notes"] == [
+            "slide 1 has a chart that couldn't be read; slide 1 has a notes part that couldn't be read"]
+
+
 def test_pptx_slide_past_the_end(tmp_path):
     with pytest.raises(DocumentError) as e:
         extract(make_pptx(tmp_path, [{"shapes": sp("a")}]), pages="2")

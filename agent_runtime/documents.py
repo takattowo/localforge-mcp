@@ -595,7 +595,9 @@ def _frame_lines(frame, zf, rels, bad):
     rel = rels.get(_attr(ref, "dm" if kind == "SmartArt" else "id")) if ref is not None else None
     try:
         root = _xml(zf, rel[1]) if rel is not None else None
-    except DocumentError:
+    except OSError:
+        raise
+    except Exception:  # a side part: damage (RecursionError too) costs a note, not the slide
         root = None
     if root is None:
         bad.append(kind)
@@ -652,9 +654,15 @@ def _slide_text(zf, part):
     body = "\n".join(lines)
     notes_part = next((t for kind, t in rels.values() if kind == "notesSlide"), None)
     if notes_part and notes_part in zf.namelist():
-        notes_tree = next((c for c in _xml(zf, notes_part).iter() if _local(c) == "spTree"), [])
-        notes = [line for sp in notes_tree if _local(sp) == "sp" and _placeholder(sp) == "body"
-                 for tb in sp if _local(tb) == "txBody" for line in _paragraph_lines(tb)]
+        try:
+            notes_tree = next((c for c in _xml(zf, notes_part).iter() if _local(c) == "spTree"), [])
+            notes = [line for sp in notes_tree if _local(sp) == "sp" and _placeholder(sp) == "body"
+                     for tb in sp if _local(tb) == "txBody" for line in _paragraph_lines(tb)]
+        except OSError:
+            raise
+        except Exception:  # the same rule as a docx side part: a note, and the slide stays
+            notes = []
+            bad.append("notes part")
         if notes:
             body = (body + "\n\n" if body else "") + "Notes:\n" + "\n".join(notes)
     pics = tree is not None and any(_local(e) == "pic" for e in tree.iter())
