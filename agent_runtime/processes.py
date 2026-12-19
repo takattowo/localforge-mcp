@@ -295,9 +295,16 @@ class ProcessManager:
             if self.items.get(item.id) is item:
                 del self.items[item.id]
 
-    def read(self, process_id, after=0, limit_bytes=None, wait_ms=0, fmt="text"):
+    def read(self, process_id, after=0, limit_bytes=None, wait_ms=0, fmt="text", grep=None, max_lines=None):
         if fmt not in {"text", "chunks"}:
             raise RuntimeFault("invalid_arguments", "format must be 'text' or 'chunks'")
+        lines_mode = grep is not None or max_lines is not None
+        try:
+            regex = re.compile(grep) if grep is not None else None
+        except re.error as e:
+            raise RuntimeFault("invalid_arguments", f"Invalid grep: {e}") from e
+        if max_lines is not None and (isinstance(max_lines, bool) or int(max_lines) < 1):
+            raise RuntimeFault("invalid_arguments", "max_lines must be a positive number of lines")
         item = self._get(process_id)
         if limit_bytes is None:
             # Small pages by default: the agent keeps reading from
@@ -319,6 +326,10 @@ class ProcessManager:
             output, used, truncated = [], 0, False
             oldest = item.chunks[0].seq if item.chunks else item.next_seq
             lost = bool(after and after < oldest - 1)
+            if lines_mode:
+                lines, more, cursor = self._read_lines(item, int(after), regex, max_lines, limit_bytes)
+                return {**self.status(process_id), "oldest_sequence": oldest, "cursor_lost": lost,
+                        "lines": lines, "more": more, "next_after": cursor}
             for chunk in item.chunks:
                 if chunk.seq <= after:
                     continue
@@ -344,6 +355,71 @@ class ProcessManager:
             for stream in ("stdout", "stderr"):
                 result[stream] = "".join(c["text"] for c in output if c["stream"] == stream)
         return result
+
+    def _read_lines(self, item, after, regex, max_lines, limit_bytes):
+        """read with grep or max_lines (caller holds item.lock): the finished lines
+        after the cursor, either stream, oldest first, those regex matches, at most
+        max_lines (and about limit_bytes). A stream's unfinished last line counts once
+        the stream has closed. Returns (lines, more, cursor); the cursor is a wait
+        mark (see wait), so a read or wait from it goes on after the last line returned.
+        """
+        mark = item.marks.get(after)
+        # Unfinished last lines already done, as in wait: a mark's, else those
+        # at or before a plain cursor, which a text read showed.
+        tails = mark[1] if mark is not None else frozenset(
+            {c.stream: c.seq for c in item.chunks if c.seq <= after}.values())
+        heads = self._line_heads(item, after - 1 if mark is not None else after)
+        if mark is not None and mark[0]:
+            heads.pop(next((c.stream for c in item.chunks if c.seq == after), None), None)
+        lines, used, more, cursor, finals = [], 0, False, None, set()
+
+        def take(stream, text):
+            nonlocal used, more
+            if regex is not None and not regex.search(text):
+                return True
+            size = len(text.encode("utf-8", "replace"))
+            if (max_lines is not None and len(lines) >= int(max_lines)) or (lines and used + size > limit_bytes):
+                more = True
+                return False
+            lines.append({"stream": stream, "text": text})
+            used += size
+            return True
+
+        for chunk in item.chunks:
+            if chunk.seq < after or (chunk.seq == after and mark is None):
+                continue
+            start = mark[0] if chunk.seq == after else 0
+            while not more:
+                end = chunk.text.find("\n", start)
+                if end < 0:
+                    break
+                if take(chunk.stream, (heads.pop(chunk.stream, "") + chunk.text[start:end]).rstrip("\r")):
+                    # Past this line, returned or filtered out.
+                    start = end + 1
+                    cursor = (chunk.seq, start)
+            if more:
+                break
+            heads[chunk.stream] = heads.get(chunk.stream, "") + chunk.text[start:]
+        if not more:
+            last = {c.stream: c.seq for c in item.chunks}
+            closed = {stream for stream, pump in zip(("stdout", "stderr"), item.pumps) if not pump.is_alive()}
+            for stream in sorted(closed & set(last), key=last.get):
+                seq, line = last[stream], heads.get(stream, "").rstrip("\r")
+                if line and (seq > after or (mark is not None and seq not in tails)):
+                    if not take(stream, line):
+                        break
+                    finals.add(seq)
+        if not item.chunks:
+            return lines, more, after
+        if more and cursor is not None and not finals:
+            # Cut among finished lines: on right after the last one returned.
+            self._mark(item, *cursor, tails)
+            return lines, True, cursor[0]
+        # All scanned (or cut among unfinished last lines): on at the newest
+        # chunk past its last newline, as a wait that matched nothing.
+        newest = item.chunks[-1]
+        self._mark(item, newest.seq, newest.text.rfind("\n") + 1, tails | finals)
+        return lines, more, newest.seq
 
     def wait(self, process_id, pattern=None, wait_ms=60_000, after=0, tail_lines=WAIT_TAIL_LINES):
         """Block until the process exits, an output line matches pattern,

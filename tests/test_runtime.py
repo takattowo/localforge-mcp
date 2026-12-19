@@ -6119,3 +6119,63 @@ def test_process_status_notes_a_no_match_exit(tmp_path):
     assert "no matches" in server.processes.status(pid)["note"]
     failed = server.processes.start([sys.executable, "-c", "raise SystemExit(1)"])["process_id"]
     assert "note" not in server.processes.wait(failed, wait_ms=20000)
+
+
+def _read_all_lines(server, pid, **args):
+    """Pages of a filtered process read, from 0 until more is false."""
+    pages, after = [], 0
+    while True:
+        page = server.call("process", {"action": "read", "process_id": pid, "after": after, **args})
+        pages.append(page)
+        after = page["next_after"]
+        if not page["more"]:
+            return pages
+
+
+def test_process_read_filters_lines_with_grep_and_max_lines(tmp_path):
+    server = make(tmp_path)
+    code = ("import sys\nfor n in range(10):\n    print(f'row {n}', flush=True)\n"
+            "    print(f'err {n}', file=sys.stderr, flush=True)\nsys.stdout.write('tail without newline')")
+    pid = server.processes.start([sys.executable, "-c", code])["process_id"]
+    assert server.processes.wait(pid, wait_ms=20000)["state"] == "exited"
+    pages = _read_all_lines(server, pid, grep=r"^row [2-7]$|without", max_lines=2)
+    assert [[line["text"] for line in page["lines"]] for page in pages] == [
+        ["row 2", "row 3"], ["row 4", "row 5"], ["row 6", "row 7"], ["tail without newline"]], pages
+    assert all(line["stream"] == "stdout" for page in pages for line in page["lines"])
+    assert pages[0]["more"] is True and "stdout" not in pages[0] and "chunks" not in pages[0]
+    # Read to the end, nothing is left, the unfinished last line included.
+    done = server.call("process", {"action": "read", "process_id": pid, "after": pages[-1]["next_after"], "max_lines": 50})
+    assert done["lines"] == [] and done["more"] is False, done
+    # max_lines alone pages through both streams, oldest first, each line once.
+    every = _read_all_lines(server, pid, max_lines=3)
+    texts = [line["text"] for page in every for line in page["lines"]]
+    assert sorted(texts) == sorted([f"row {n}" for n in range(10)] + [f"err {n}" for n in range(10)]
+                                   + ["tail without newline"]), texts
+    assert {line["stream"] for page in every for line in page["lines"] if line["text"].startswith("err")} == {"stderr"}
+    assert [t for t in texts if t.startswith("row")] == [f"row {n}" for n in range(10)]
+    # Without grep or max_lines, read is unchanged.
+    plain = server.call("process", {"action": "read", "process_id": pid})
+    assert "row 0" in plain["stdout"] and "err 0" in plain["stderr"] and "lines" not in plain
+    for bad in ({"grep": "(unclosed"}, {"max_lines": 0}):
+        with pytest.raises(RuntimeFault) as exc:
+            server.call("process", {"action": "read", "process_id": pid, **bad})
+        assert exc.value.code == "invalid_arguments"
+
+
+def test_process_read_lines_keeps_an_unfinished_line_until_it_ends(tmp_path):
+    server = make(tmp_path)
+    code = ("import sys, time\nsys.stdout.write('first\\nhal'); sys.stdout.flush(); time.sleep(1.5)\n"
+            "sys.stdout.write('f done\\nnext\\n'); sys.stdout.flush(); time.sleep(30)")
+    pid = server.processes.start([sys.executable, "-c", code])["process_id"]
+    try:
+        assert server.processes.wait(pid, pattern="first", wait_ms=20000)["reason"] == "matched"
+        page = server.call("process", {"action": "read", "process_id": pid, "max_lines": 10})
+        assert [line["text"] for line in page["lines"]] == ["first"] and page["more"] is False, page
+        later = server.call("process", {"action": "read", "process_id": pid, "after": page["next_after"],
+                                        "max_lines": 1, "wait_ms": 20000})
+        assert [line["text"] for line in later["lines"]] == ["half done"] and later["more"] is True, later
+        rest = server.call("process", {"action": "read", "process_id": pid, "after": later["next_after"],
+                                       "max_lines": 10})
+        assert [line["text"] for line in rest["lines"]] == ["next"] and rest["more"] is False, rest
+    finally:
+        server.processes.stop(pid, True)
