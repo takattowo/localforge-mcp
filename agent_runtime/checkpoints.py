@@ -583,8 +583,16 @@ class CheckpointStore:
         if folders:
             raise CheckpointError("restore_failed", "A folder is there now: " + ", ".join(folders)
                                   + "; nothing was restored")
+        sizes = {}
         for entry in targets:
             self._check_target(entry["path"])
+            try:
+                sizes[entry["key"]] = os.path.getsize(entry["path"])
+            except OSError:
+                pass  # no file there: nothing to back up
+        if sum(sizes.values()) > self.max_bytes:  # save would refuse part way through
+            raise CheckpointError("restore_failed", "nothing was restored: backing up the current files "
+                                  "would need more than checkpoint_max_bytes")
         undo_group = self.begin(what)
         own = undo_group if skipped is not None else None
         with self._lock:
@@ -597,9 +605,11 @@ class CheckpointStore:
                 changed = [r["path"] for r in restored if r["result"] != "unchanged"]
                 code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
                              else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
-                err = CheckpointError(code, f"{why}. Restored before it: {', '.join(changed) or 'none'}; "
-                                      f"restore group {undo_group} puts those back.")
-                err.restored, err.undo_group = changed, undo_group
+                with self._lock:
+                    kept = any(k["group"] == undo_group for k in self._entries.values())
+                err = CheckpointError(code, f"{why}. Restored before it: {', '.join(changed) or 'none'}"
+                                      + (f"; restore group {undo_group} puts those back." if kept else "."))
+                err.restored, err.undo_group = changed, undo_group if kept else None
                 raise err from e
         result = {"restored": restored, "undo_group": undo_group}
         with self._lock:
@@ -608,10 +618,6 @@ class CheckpointStore:
                 self._mark(marks, undo_group, clears)
             except OSError as e:
                 result["warning"] = f"the {what} worked but couldn't be recorded: {_one_line(e)}"
-            if self._over_limits([e for e in self._entries.values() if e["group"] == undo_group]):
-                del result["undo_group"]  # the next prune drops it
-                result["note"] = (f"too big to keep a redo: what this {what} replaced is over "
-                                  "checkpoint_max_bytes, so its backup goes at the next prune")
         return result
 
     def _check_target(self, path):

@@ -412,7 +412,7 @@ def test_a_save_that_would_put_its_group_over_max_bytes_is_skipped_so_prune_neve
     store.close()
 
 
-def test_a_restore_too_big_to_keep_its_own_backup_is_refused(tmp_path, work):
+def test_a_restore_too_big_to_keep_its_own_backup_is_refused_and_writes_nothing(tmp_path, work):
     store = CheckpointStore(tmp_path / "ck", max_bytes=10, max_file_bytes=10)
     a, b = work / "a", work / "b"
     a.write_bytes(b"a0")
@@ -422,7 +422,8 @@ def test_a_restore_too_big_to_keep_its_own_backup_is_refused(tmp_path, work):
     edit(store, b, b"b" * 6, group)
     with pytest.raises(CheckpointError) as caught:
         store.restore(group=group)  # its own backup of the two files is 12 bytes
-    assert caught.value.code == "restore_failed"
+    assert caught.value.code == "restore_failed" and caught.value.message.startswith("nothing was restored")
+    assert (a.read_bytes(), b.read_bytes()) == (b"a" * 6, b"b" * 6) and len(store.list()) == 2
     store.close()
 
 
@@ -491,6 +492,17 @@ def test_a_failed_backup_stops_a_group_restore_at_that_file(store, work, monkeyp
         store.restore(group=group)
     assert caught.value.code == "restore_failed" and f"Restored before it: {a};" in caught.value.message
     assert (a.read_bytes(), b.read_bytes()) == (b"a0", b"b1")
+
+
+def test_a_restore_that_fails_before_backing_anything_up_offers_no_undo_group(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"a0")
+    entry = edit(store, f, b"a1")
+    monkeypatch.setattr(store, "save", lambda path, **kwargs: {"skipped": "error", "error": "OSError: disk full"})
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(entry_id=entry["id"])
+    assert "puts those back" not in caught.value.message and caught.value.undo_group is None
+    assert f.read_bytes() == b"a1"
 
 
 def test_restore_writes_nothing_when_a_parent_folder_is_now_a_file(store, work):
