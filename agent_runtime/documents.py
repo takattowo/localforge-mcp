@@ -206,6 +206,8 @@ def _flow(el):
                     yield _symbol(part)
                 elif t == "noBreakHyphen":
                     yield "-"
+                elif t == "ruby":  # the base text, not the reading set above it
+                    yield from (x for b in part if _local(b) == "rubyBase" for x in _flow(b))
                 elif t == "cr" or (t == "br" and _attr(part, "type") in (None, "textWrapping", "column")):
                     yield "\n"
                 elif t == "lastRenderedPageBreak":

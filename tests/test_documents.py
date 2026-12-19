@@ -383,6 +383,11 @@ def test_docx_block_level_insertions_kept_deletions_skipped(tmp_path):
     assert body_of(extract(make_docx(tmp_path, body))) == "a\nb\nc\nde"
 
 
+def test_docx_ruby_reads_the_base_text(tmp_path):
+    ruby = "<w:r><w:ruby><w:rubyPr/><w:rt>" + wr("kan") + "</w:rt><w:rubyBase>" + wr("\u6f22") + "</w:rubyBase></w:ruby></w:r>"
+    assert body_of(extract(make_docx(tmp_path, wp("a", ruby, "b")))) == "a\u6f22b"
+
+
 def test_docx_footnotes_and_endnotes_appended(tmp_path):
     path = make_docx(tmp_path, wp("main text"), footnotes=[(1, "first foot"), (2, "second foot")], endnotes=[(1, "an end")])
     r = extract(path)
