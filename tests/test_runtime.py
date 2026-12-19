@@ -1295,6 +1295,24 @@ def test_a_patch_write_failing_with_any_error_still_tells_the_servers(tmp_path, 
     assert (tmp_path / "b.txt").read_text() == "new\n"
     assert told == [("a.txt", "before", False), ("b.txt", "before", False)]
 
+
+def test_a_patch_stopped_right_after_a_write_still_tells_the_servers(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    for name in "ab":
+        (tmp_path / f"{name}.txt").write_text("old\n")
+    patch = "".join(f"--- a/{n}.txt\n+++ b/{n}.txt\n@@ -1 +1 @@\n-old\n+new\n" for n in "ab")
+    told = []
+
+    def stopped(target):
+        raise KeyboardInterrupt  # a Ctrl+C between a's write and the bookkeeping after it
+    monkeypatch.setattr(server.cap, "_remember", stopped)
+    monkeypatch.setattr(server.cap.lsp, "before", lambda path: "before")
+    monkeypatch.setattr(server.cap.lsp, "after_edit",
+                        lambda path, before, check=True: told.append((Path(path).name, before, check)))
+    with pytest.raises(KeyboardInterrupt):
+        server.cap.filesystem("apply_patch", ".", patch=patch)
+    assert (tmp_path / "a.txt").read_text() == "new\n" and told == [("a.txt", "before", False)]
+
 def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
     import tracemalloc
     server = make(tmp_path)

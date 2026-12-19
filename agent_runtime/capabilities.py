@@ -2165,11 +2165,12 @@ class Capabilities:
                         # build_new keeps untouched lines byte-exact,
                         # so the result is written verbatim.
                         written = self._atomic_write(dest, updated, codec, bom=bom)
-                        self._remember(dest)
-                        self._settle(entry_id)
+                        # Listed before the bookkeeping: a Ctrl+C there must not leave a written file untold.
                         results.append({"path": str(dest), "created": creating, "bytes": written, **info})
                         # Like write: a new file's diff would only repeat it.
                         diffs.append(None if creating else (original, updated))
+                        self._remember(dest)
+                        self._settle(entry_id)
                 except BaseException as e:
                     # Any error, a cancel too: the servers still hear about the files already written
                     # (after_edit never raises, so the error survives).
