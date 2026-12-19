@@ -187,8 +187,8 @@ class LspBridge:
         """After a write, inside its path lock: tell the servers (files_changed), then check the edit, or sync an
         open file that gets no check (check false too). Returns the edit result's lsp block, or None; with check
         false {status: skipped} when a check would have run (no UTF-16, NUL, over-size or unread file) and path's
-        server would answer it (starting, running or stopped, or not made yet but resolvable; none is started here). Never raises: a failure is
-        a status error block."""
+        server would answer it (starting, running or stopped, or not made yet but resolvable; none is started here).
+        Never raises: a failure is a status error block."""
         if before is None:
             return None
         existed, old = before
