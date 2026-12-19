@@ -395,6 +395,32 @@ def test_docx_headers_and_footers_come_first_once(tmp_path):
     assert r["notes"] == ["a footer couldn't be read"]
 
 
+def hdr_ref(rid, kind="header"):
+    return f'<w:{kind}Reference w:type="default" r:id="{rid}"/>'
+
+
+def hdr_docx(tmp_path, body, parts, rels=None):
+    """A docx whose body names header/footer parts: parts maps an rId to (kind, part xml), or
+    (kind, None) for a missing part; rels replaces document.xml.rels."""
+    if rels is None:
+        rels = (f'<Relationships xmlns="{RELS}">'
+                + "".join(rel(rid, kind, f"{rid}.xml") for rid, (kind, _) in parts.items()) + "</Relationships>")
+    members = {"[Content_Types].xml": CONTENT_TYPES, "word/_rels/document.xml.rels": rels,
+               "word/document.xml": f'<w:document xmlns:w="{W}" xmlns:r="{R}"><w:body>{body}</w:body></w:document>'}
+    for rid, (kind, xml) in parts.items():
+        tag = "hdr" if kind == "header" else "ftr"
+        if xml is not None:
+            members[f"word/{rid}.xml"] = f'<w:{tag} xmlns:w="{W}">{xml}</w:{tag}>'
+    return zipped(tmp_path / "h.docx", members)
+
+
+@pytest.mark.parametrize("rels", ["<Relationships", '<?xml version="1.0"?><x/>'.encode("utf-16")], ids=["bad xml", "utf-16"])
+def test_docx_unreadable_rels_part_still_reads_the_body(tmp_path, rels):
+    body = wp("body text") + f"<w:sectPr>{hdr_ref('rId1')}</w:sectPr>"
+    r = extract(hdr_docx(tmp_path, body, {"rId1": ("header", wp("H"))}, rels=rels))
+    assert r["text"] == "--- page 1 ---\nbody text" and r["notes"] == ["headers couldn't be read"]
+
+
 def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     p = ("<w:p>" + wr("keep ") + "<w:ins><w:r><w:t>added</w:t></w:r></w:ins>"
          + '<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>'

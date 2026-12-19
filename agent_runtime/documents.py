@@ -412,7 +412,12 @@ def _docx_notes(zf, part, tag, heading):
 def _header_lines(zf, sects, bad):
     """"[header] ..." and "[footer] ..." lines from the parts the sectPrs name, each distinct text once.
     shortcut: every field result is dropped (PAGE and NUMPAGES, but also DATE or STYLEREF)."""
-    rels, lines = _rels(zf, "word/document.xml"), []
+    lines = []
+    try:
+        rels = _rels(zf, "word/document.xml")
+    except DocumentError:
+        bad.append("headers couldn't be read")
+        return lines
     for ref in (r for s in sects for r in s):
         kind = {"headerReference": "header", "footerReference": "footer"}.get(_local(ref))
         rel = rels.get(_attr(ref, "id")) if kind else None
