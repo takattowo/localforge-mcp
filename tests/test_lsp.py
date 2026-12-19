@@ -1566,6 +1566,15 @@ def test_a_full_pull_without_a_result_id_forgets_the_old_one(manager, tmp_path):
     assert [p.get("previousResultId") for p in pulls(tmp_path)] == [None, "r1", None]
 
 
+def test_a_record_keeps_every_error_and_200_others_with_exact_counts(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1 E2\n" + "W1\n" * 500)
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    r = m.diagnostics(a, max_results=1000)
+    assert (r["total"], r["counts"]["error"], r["counts"]["warning"], r["truncated"]) == (502, 2, 500, True)
+    assert len(r["diagnostics"]) == 202 and len(m.document(a)["diag"]["items"]) == 202
+
+
 def test_no_fresh_set_in_time_is_a_timeout_with_the_last_one(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.6)})  # no refresh, settle never comes

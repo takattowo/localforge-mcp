@@ -862,6 +862,20 @@ def _flatten(symbols, depth=0, out=None):
 
 
 SEVERITIES = ("error", "warning", "information", "hint")
+MAX_KEPT = 200  # non-error diagnostics a record keeps; every error stays, check_edit needs them
+
+
+def _severity(d):
+    severity = d.get("severity")  # LSP leaves a missing one to the client: an error, as editors do
+    return SEVERITIES[severity - 1] if severity in (1, 2, 3, 4) else "error"
+
+
+def _kept(items):
+    """A record's items, counts and total: every error and the MAX_KEPT most severe others, counted before the cut."""
+    counts = Counter(_severity(d) for d in items)
+    rest = sorted((d for d in items if _severity(d) != "error"), key=lambda d: SEVERITIES.index(_severity(d)))
+    return {"items": [d for d in items if _severity(d) == "error"] + rest[:MAX_KEPT],
+            "counts": {k: counts[k] for k in SEVERITIES}, "total": len(items)}
 
 
 def _diag_entries(items, text):
@@ -873,8 +887,7 @@ def _diag_entries(items, text):
         start, end = where.get("start") or {}, where.get("end") or {}
         n = start.get("line", 0)
         line_text = lines[n] if 0 <= n < len(lines) else ""
-        severity = d.get("severity")  # LSP leaves a missing one to the client: an error, as editors do
-        out.append({"severity": SEVERITIES[severity - 1] if severity in (1, 2, 3, 4) else "error",
+        out.append({"severity": _severity(d),
                     "line": n + 1, "column": char_index(line_text, start.get("character", 0)) + 1,
                     "end_line": end.get("line", n) + 1, "message": str(d.get("message", ""))[:500],
                     "code": d.get("code"), "source": d.get("source")})
@@ -1429,8 +1442,9 @@ class LspManager:
                     raise
                 return diag, False
             unchanged = reply.get("kind") == "unchanged"
-            items = (diag or {}).get("items", []) if unchanged else reply.get("items") or []
-            diag = {"version": want["version"], "text": want["text"], "epoch": want["epoch"], "items": items,
+            kept = ({k: diag[k] for k in ("items", "counts", "total")} if unchanged and diag
+                    else _kept(reply.get("items") or []))
+            diag = {"version": want["version"], "text": want["text"], "epoch": want["epoch"], **kept,
                     "fresh": fresh, "at": self.clock(),
                     "result_id": (reply.get("resultId") or prev) if unchanged else reply.get("resultId")}
             if fresh:
@@ -1462,7 +1476,7 @@ class LspManager:
             with client.changed:  # the reader thread writes diagnostics under this lock
                 e = client.diagnostics.get(key)
             if e and e["version"] == version:  # not fresh, but for this version: its columns fit the text
-                return {**record, "items": e["diagnostics"], "fresh": False, "at": self.clock()}, False
+                return {**record, **_kept(e["diagnostics"]), "fresh": False, "at": self.clock()}, False
             return diag, False  # the last record, with the text it was for; None when nothing is known
         first = not (diag and diag["fresh"] and diag["version"] == version and diag["epoch"] == want["epoch"])
         if first and best["seq"] > mark["seq"]:  # the first look at this version and epoch, with a new push
@@ -1475,7 +1489,7 @@ class LspManager:
                 seen = e["seq"]
                 if e["version"] in (None, version):
                     best = e
-        return {**record, "items": best["diagnostics"], "fresh": True, "at": self.clock()}, True
+        return {**record, **_kept(best["diagnostics"]), "fresh": True, "at": self.clock()}, True
 
     def diagnostics(self, path, wait=0, max_results=50):
         """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set, the
@@ -1487,12 +1501,11 @@ class LspManager:
             text = self._read(path)
             self._push(s, client, path, text, True)
             diag, fresh = self._fresh_diag(s, client, path, started + budget)  # one deadline, start included
-            entries = _diag_entries((diag or {}).get("items"), (diag or {}).get("text"))  # the text it was for
-            counts = dict.fromkeys(SEVERITIES, 0)
-            for e in entries:
-                counts[e["severity"]] += 1
-            result = {"diagnostics": entries[:max_results], "total": len(entries),
-                      "truncated": len(entries) > max_results, "counts": counts}
+            rec = diag or {}
+            entries = _diag_entries(rec.get("items"), rec.get("text"))[:max_results]  # the text it was for
+            total = rec.get("total", 0)  # counts and total are from before the record's cut
+            result = {"diagnostics": entries, "total": total, "truncated": len(entries) < total,
+                      "counts": dict(rec.get("counts") or dict.fromkeys(SEVERITIES, 0))}
             if not fresh and diag is None:
                 result.update(status="timeout", known=False, message=f"no diagnostics within {budget:g} s")
             elif not fresh:
