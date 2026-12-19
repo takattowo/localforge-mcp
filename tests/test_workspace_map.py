@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import pytest
@@ -315,6 +316,20 @@ def test_the_cache_is_cleared_past_repo_map_cache_files(tmp_path):
     assert _parsed(make(tmp_path, repo_map_cache_files=1), repo, 3) == [2, 2, 2]
     assert _parsed(make(tmp_path, repo_map_cache_files=2), repo, 3) == [2, 0, 0]
     assert _parsed(make(tmp_path, repo_map_cache_files=0), repo, 2) == [2, 2]
+
+
+def test_maps_of_two_repos_run_at_the_same_time(tmp_path, monkeypatch):
+    one, two = _repo(tmp_path / "one"), _repo(tmp_path / "two")
+    both, real = threading.Barrier(2, timeout=5), repomap.build_map
+
+    def meet(root, **kwargs):
+        both.wait()  # broken when the maps run one at a time
+        return real(root, **kwargs)
+
+    monkeypatch.setattr(repomap, "build_map", meet)
+    calls = [{"tool": "workspace", "arguments": {"action": "map", "path": str(repo)}} for repo in (one, two)]
+    results = make(tmp_path).call("batch", {"calls": calls})["results"]
+    assert all("result" in r for r in results), results
 
 
 def test_parallel_maps_of_one_repo_parse_it_once(tmp_path):

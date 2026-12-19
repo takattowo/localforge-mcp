@@ -1104,7 +1104,8 @@ class Capabilities:
         self._git_root_cache = (None, None, 0.0)
         # workspace map: parsed files by (path, mtime, size), for every chat; maps run one at a time, so a
         # parallel map of the same repo waits and reuses the parse.
-        self._repomap_cache, self._repomap_lock = {}, threading.Lock()
+        # One lock per mapped folder (guarded by _repomap_lock): maps of one repo wait and reuse the cache.
+        self._repomap_cache, self._repomap_lock, self._repomap_locks = {}, threading.Lock(), {}
         self.store = store
         # Oversized outputs are saved here so the reply can stay
         # small. The folder is added to the read roots so the agent
@@ -1200,6 +1201,8 @@ class Capabilities:
         files, listing_notes = self._repo_map_files(root)
         limit = int(self.cfg.repo_map_cache_files)
         with self._repomap_lock:
+            lock = self._repomap_locks.setdefault(os.path.normcase(str(root)), threading.Lock())
+        with lock:
             # Stale versions of changed files stay in the cache, so it is emptied once past the cap.
             if len(self._repomap_cache) > limit:
                 self._repomap_cache.clear()
