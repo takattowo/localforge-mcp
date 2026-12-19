@@ -1432,6 +1432,8 @@ class LspManager:
             if not e or e["version"] not in (None, version):
                 return None
             if e["seq"] > mark["seq"]:
+                if e["version"] is None and self.clock() < mark["at"] + settle:
+                    return None  # without a version it may be an old set replayed: only once the change settled
                 return e if e["diagnostics"] or not client.progress_active() else None  # [] while busy: not yet
             # Another file changed last. Push servers publish again only the files a change affects, so once
             # that has settled, this file's set from after its own change still holds.

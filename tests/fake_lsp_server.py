@@ -27,6 +27,7 @@ Scenario keys (all optional):
          "late_refresh": s  send workspace/diagnostic/refresh s seconds after each change,
          "cross": true      each word X1 (X, digits) in another open text is an error on line 1 here,
          "rid_by_items": true  a pull's resultId follows its items instead of the version,
+         "no_version": true  pushes carry no version,
          "stale_push": true  push the previous text's set (and version) after the current one,
          "empty_first": true  push [] for the new version first,
          "push_delay": s   the current set goes out s seconds after the change}
@@ -124,6 +125,9 @@ def main():
     count = 0
     stdin = sys.stdin.buffer
 
+    def tag(version):
+        return None if linting.get("no_version") else version
+
     def cross(uri):  # as if this file imported a name another file broke
         return [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
                  "severity": 1, "code": word, "source": "fake", "message": f"problem {word} elsewhere"}
@@ -147,8 +151,8 @@ def main():
         if linting.get("mode") != "push":
             return
         if linting.get("empty_first"):
-            publish(td["uri"], d["version"], [])
-        args = (td["uri"], d["version"], lint(d["text"]))
+            publish(td["uri"], tag(d["version"]), [])
+        args = (td["uri"], tag(d["version"]), lint(d["text"]))
         if linting.get("push_delay"):
             timer = threading.Timer(linting["push_delay"], publish, args)
             timer.daemon = True
@@ -156,7 +160,7 @@ def main():
         else:
             publish(*args)
         if linting.get("stale_push"):  # a late push for the old version
-            publish(td["uri"], d["prev_version"], lint(d["prev_text"]))
+            publish(td["uri"], tag(d["prev_version"]), lint(d["prev_text"]))
     while True:
         message = read_message(stdin)
         if message is None:

@@ -1572,6 +1572,18 @@ def test_push_collects_for_half_a_second_and_keeps_the_last(manager, tmp_path):
     assert (r["status"], r["total"]) == ("ok", 2)
 
 
+def test_a_push_without_a_version_counts_once_the_change_settled(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    # no versions: the old set is replayed at once, the real one goes out 0.8 s after the change
+    m = manager({"python": lint_spec(tmp_path, pull=False, settle=1.0, wait=3, no_version=True, stale_push=True,
+                                     push_delay=0.8)})
+    ok(m, a)
+    assert m.diagnostics(a)["total"] == 1
+    touch(a, "E1\nE2\n")
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"]) == ("ok", 2)
+
+
 def test_empty_first_push_while_busy_is_not_final(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     busy = {"textDocument/didChange": [progress("t", {"kind": "begin", "title": "Checking"})]}
