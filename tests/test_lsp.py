@@ -1070,6 +1070,29 @@ def test_slow_reply_is_a_timeout_status(manager, tmp_path):
     assert r["status"] == "timeout" and "definition" in r["message"]
 
 
+def test_a_malformed_reply_is_an_error_status(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path, responses={"textDocument/definition": [None]})})
+    f = touch(tmp_path / "a.py", "foo\n")
+    ok(m, f)
+    r = m.definition(f, 1, symbol="foo")
+    assert r["status"] == "error" and r["message"].startswith("unexpected reply: AttributeError")
+    with pytest.raises(lsp.LspInputError):  # bad input still reaches the caller
+        m.definition(f, 9, symbol="foo")
+
+
+def test_unencodable_text_is_an_error_and_keeps_the_record(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)})
+    f = touch(tmp_path / "a.py", "x = 1\n")
+    ok(m, f)
+    m.sync(f)
+    before = m.document(f)
+    for _ in range(2):
+        r = m.set_text(f, "a\ud800")
+        assert r["status"] == "error" and "cannot encode" in r["message"]
+    after = m.document(f)
+    assert (after["version"], after["hash"], after["text"]) == (before["version"], before["hash"], before["text"])
+
+
 def test_hover_shapes_as_plain_text(manager, tmp_path):
     shapes = [
         {"contents": {"kind": "markdown", "value": "```python\ndef foo() -> int\n```\n---\nDocs"}},
@@ -1496,3 +1519,60 @@ def test_check_edit_two_files_at_once(manager, tmp_path):
     for t in threads:
         t.join(10)
     assert [(out[n]["status"], out[n]["new_count"]) for n in ("a.py", "b.py")] == [("ok", 2), ("ok", 1)]
+
+
+# --- the per-document lock ---
+
+def in_thread(fn, *args):
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=fn(*args)), daemon=True)
+    t.start()
+    return t, out
+
+
+def test_an_op_waits_for_an_edit_check_on_the_same_file(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\nE3\n")  # the disk differs from new_text, so a sync in between shows
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
+    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))  # the check holds the lock now
+    assert m.hover(a, 1, column=1)["status"] == "ok"
+    t.join(10)
+    assert (out["r"]["status"], out["r"]["new_count"]) == ("ok", 1)
+    assert changes(tmp_path) == ["E1\nE2\n", "E1\nE3\n"]  # the hover's sync came after the check
+
+
+def test_other_files_do_not_wait_for_an_edit_check(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 2}})})
+    ok(m, a)
+    t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
+    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))
+    started = time.monotonic()
+    assert m.hover(b, 1, column=1)["status"] == "ok" and time.monotonic() - started < 1.5
+    t.join(10)
+
+
+def test_a_held_file_is_busy_after_twice_edit_wait(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, wait=0.2, extra={"delays": {"textDocument/diagnostic": 30}})})
+    ok(m, a)
+    t, _ = in_thread(m.diagnostics, a, 4)  # holds the lock for its 4 s wait
+    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))
+    started = time.monotonic()
+    r = m.hover(a, 1, column=1)
+    assert (r["status"], r["message"]) == ("timeout", "busy: an edit check holds this file")
+    assert 1.3 < time.monotonic() - started < 3.5  # 2 x 0.2 + 1 s
+    t.join(10)
+
+
+def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path, settle=0.6)}, max_open=1)
+    ok(m, a)
+    t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
+    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))
+    assert m.sync(b)["status"] == "ok"
+    t.join(10)
+    assert (out["r"]["status"], out["r"]["new_count"]) == ("ok", 1)
+    assert lsp.path_to_uri(a) not in [e["params"]["textDocument"]["uri"] for e in logged(tmp_path, "textDocument/didClose")]
