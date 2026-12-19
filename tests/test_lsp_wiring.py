@@ -254,6 +254,21 @@ def test_apply_patch_puts_a_block_on_each_file(lsp_server):
 
 
 @pytest.mark.lsp
+def test_apply_patch_checks_within_one_budget_then_skips_the_rest(lsp_server, tmp_path):
+    server, ws = lsp_server(tl.lint_spec(tmp_path, wait=1, extra={"delays": {"textDocument/diagnostic": 30}}))
+    files = [tl.touch(ws / f"m{n}.py", "x = 1\n") for n in range(8)]
+    started(server, files[0])
+    patch = "".join(f"--- a/{f.name}\n+++ b/{f.name}\n@@ -1 +1 @@\n-x = 1\n+x = 2\n" for f in files)
+    begun = time.monotonic()
+    r = server.call("filesystem", {"action": "apply_patch", "path": str(ws), "patch": patch})
+    took = time.monotonic() - begun
+    blocks = [f["lsp"] for f in r["files"]]
+    assert took < 2 * 1 + 1.5, took  # 2 x edit_wait plus slack, not 8 x
+    assert blocks[0]["status"] == "timeout" and blocks[1:] == [{"status": "skipped"}] * 7
+    assert "edit checks skipped for 7 files (time budget); call lsp diagnostics for them" in r["note"]
+
+
+@pytest.mark.lsp
 def test_no_block_without_a_server_for_the_file_or_with_lsp_off(lsp_server, tmp_path):
     server, ws = lsp_server()
     assert "lsp" not in edit(server, "write", ws / "notes.txt", new="E1\n")

@@ -4,6 +4,7 @@ The filesystem tool's hooks (edit checks, read warm-up, change notices) live her
 or hold up the call it serves beyond the manager's own budget.
 """
 import threading
+import time
 from pathlib import Path
 
 from . import lsp, repomap
@@ -15,6 +16,7 @@ LANGUAGES = tuple(lsp.default_specs())
 MAX_WAIT = 120
 MAX_FOLDER_FILES = 1000  # files of a folder delete, move or copy told to the servers; past it they may be stale
 MAX_FOLDER_WALK = 20_000  # entries walked looking for them
+SLOW = ("starting", "pending", "timeout", "busy")  # lsp block statuses after which an apply_patch checks no more
 # Modes that run no programs run no language servers either: a server runs repo code (see SECURITY.md).
 NO_PROGRAM_MODES = ("READ_ONLY", "WORKSPACE")
 
@@ -169,9 +171,10 @@ class LspBridge:
         except OSError:
             return True, None
 
-    def after_edit(self, path, before):
-        """After a write: tell the servers (files_changed), then check the edit, or sync an open file that gets no
-        check. Returns the edit result's lsp block, or None. Never raises: a failure is a status error block."""
+    def after_edit(self, path, before, check=True):
+        """After a write, inside its path lock: tell the servers (files_changed), then check the edit, or sync an
+        open file that gets no check (check false too). Returns the edit result's lsp block, or None. Never
+        raises: a failure is a status error block."""
         if before is None:
             return None
         existed, old = before
@@ -181,7 +184,7 @@ class LspBridge:
                 return None
             m.files_changed([(path, 2 if existed else 1)])
             new = None
-            if self.cfg.lsp_check_edits and old is not None and Path(path).stat().st_size <= lsp.MAX_FILE_BYTES:
+            if check and self.cfg.lsp_check_edits and old is not None and Path(path).stat().st_size <= lsp.MAX_FILE_BYTES:
                 new = Path(path).read_bytes()
             if new is None:
                 if m.document(path) is not None:
@@ -193,6 +196,27 @@ class LspBridge:
         except Exception as e:  # noqa: BLE001 - the edit itself stands
             text = str(e) if isinstance(e, lsp.LspInputError) else f"{type(e).__name__}: {e}"
             return {"status": "error", "message": text}
+
+    def after_patch(self, items):
+        """after_edit for each (path, before) of one apply_patch, inside its path locks, within one deadline: 2 x
+        the largest edit_wait among their languages. After a starting, pending, timeout or busy block, or past
+        the deadline, the rest are only told and synced: block status skipped. Returns (blocks, a note or None)."""
+        waits = [s.edit_wait for path, before in items if before is not None
+                 for s in self.specs.values() if Path(path).suffix.lower() in s.extensions]
+        deadline = time.monotonic() + 2 * max(waits, default=0)
+        blocks, skipped, stop = [], 0, False
+        for path, before in items:
+            if before is None or not (stop or time.monotonic() >= deadline):
+                block = self.after_edit(path, before)
+                stop = stop or isinstance(block, dict) and block.get("status") in SLOW
+            else:
+                block = self.after_edit(path, before, check=False)
+                if block is None and self.cfg.lsp_check_edits and before[1] is not None:
+                    block, skipped = {"status": "skipped"}, skipped + 1
+            blocks.append(block)
+        note = (f"edit checks skipped for {skipped} file{'s' if skipped > 1 else ''} (time budget); "
+                "call lsp diagnostics for them") if skipped else None
+        return blocks, note
 
     def _block(self, r):
         """check_edit's result as the edit result's lsp block (None: nothing to show)."""

@@ -2145,13 +2145,14 @@ class Capabilities:
                     results.append({"path": str(dest), "created": creating, "bytes": written, **info})
                     # Like write: a new file's diff would only repeat it.
                     diffs.append(None if creating else (original, updated))
-                lsp_blocks = [self.lsp.after_edit(Path(entry["path"]), lsp_befores.get(entry["path"])) for entry in results]
+                lsp_blocks, lsp_note = self.lsp.after_patch([(Path(e["path"]), lsp_befores.get(e["path"])) for e in results])
             for entry, change, block in zip(results, diffs, lsp_blocks):
                 if change:
                     self._add_diff(entry, *change)
                 self._add_check(entry, Path(entry["path"]))
                 self._add_lsp(entry, block)
             done = {"base": str(target), "files": results}
+            self._noted(done, lsp_note)
             saved = sum("checkpoint" in entry for entry in results)
             unsaved = []
             if saved:  # a group restore never touches a file it didn't save
