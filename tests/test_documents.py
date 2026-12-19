@@ -227,7 +227,8 @@ def test_part_that_is_not_utf8_is_refused(tmp_path, declared, codec):
 
 
 def test_utf8_bom_and_declaration_are_read(tmp_path):
-    doc = f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:body>{wp("caf\u00e9")}</w:body></w:document>'
+    cafe = wp("caf\u00e9")  # no backslash inside f-string braces: a SyntaxError on 3.11
+    doc = f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:body>{cafe}</w:body></w:document>'
     path = zipped(tmp_path / "b.docx", {"[Content_Types].xml": CONTENT_TYPES,
                                         "word/document.xml": b"\xef\xbb\xbf" + doc.encode("utf-8")})
     assert body_of(extract(path)) == "caf\u00e9"
@@ -340,8 +341,9 @@ def test_docx_symbols(tmp_path):
 
 
 def test_docx_block_level_insertions_kept_deletions_skipped(tmp_path):
+    inner = wp("d", "<w:customXml w:element='y'>" + wr("e") + "</w:customXml>")
     body = (wp("a") + f'<w:ins w:id="1">{wp("b")}</w:ins>' + f'<w:moveTo w:id="2">{wp("c")}</w:moveTo>'
-            + f'<w:customXml w:element="x">{wp("d", "<w:customXml w:element=\'y\'>" + wr("e") + "</w:customXml>")}</w:customXml>'
+            + f'<w:customXml w:element="x">{inner}</w:customXml>'
             + f'<w:del w:id="3">{wp("gone")}</w:del>' + f'<w:moveFrom w:id="4">{wp("away")}</w:moveFrom>')
     assert body_of(extract(make_docx(tmp_path, body))) == "a\nb\nc\nde"
 
