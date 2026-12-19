@@ -2,6 +2,7 @@ import os
 import time
 import pytest
 from pathlib import Path
+from agent_runtime.capabilities import Capabilities
 from agent_runtime.errors import RuntimeFault
 from agent_runtime.security import find_rg
 from test_runtime import make, no_rg  # noqa: F401 (no_rg is a fixture)
@@ -73,6 +74,48 @@ def test_multiline_matches_span_lines(tmp_path, request, engine):
     args = {"query": "start.*?end", "fixed_string": False, "multiline": True}
     assert server.call("search", args)["match_count"] == 1
     assert server.call("search", {**args, "count": True})["total"] == 1
+
+
+@ENGINES
+def test_multiline_caps_files_without_ripgrep_max_count(tmp_path, request, engine):
+    # Quick's ripgrep 15.1.0 panics on --json -U with -m, and every match is lost.
+    pick(request, engine)
+    server = make(tmp_path)
+    args = {"query": "start.*?end", "fixed_string": False, "multiline": True}
+    (tmp_path / "a.txt").write_bytes(b"start\nfoo\nend start\nend\n")
+    (tmp_path / "b.txt").write_bytes(b"start\nend\nx\nstart\nend\n")
+    names = server.call("search", {**args, "files_only": True})
+    assert sorted(Path(e["path"]).as_posix() for e in names["results"]) == ["a.txt", "b.txt"]
+    assert "error" not in names and not any("more_in_file" in e for e in names["results"])
+    (tmp_path / "b.txt").unlink()
+    (tmp_path / "a.txt").write_bytes(b"start\nend start\nend start\nend\n")
+    one = server.call("search", {**args, "max_per_file": 1})
+    assert [(m["line"], m["end_line"]) for m in one["results"][0]["matches"]] == [(1, 4)]
+    assert "error" not in one and "more_in_file" not in one["results"][0]
+
+
+def test_ripgrep_crash_leaves_the_page_incomplete(tmp_path, monkeypatch):
+    if not find_rg():
+        pytest.skip("ripgrep unavailable")
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\nhit\n")
+    (tmp_path / "b.txt").write_text("hit\n")
+    real = Capabilities._run_rg
+
+    def crashed(self, command, cwd=None):
+        # What a panic leaves: the output so far and a Windows abort code.
+        result = real(self, command, cwd=cwd)
+        result.returncode = 3221226505
+        return result
+
+    monkeypatch.setattr(Capabilities, "_run_rg", crashed)
+    page = server.call("search", {"query": "hit", "offset": 0, "max_results": 1})
+    assert page["incomplete"] is True and "3221226505" in page["error"] and "next_offset" not in page
+    cut = server.call("search", {"query": "hit", "max_results": 1})
+    assert cut["incomplete"] is True and "hint" not in cut
+    names = server.call("search", {"files_only": True, "offset": 0, "max_results": 1})
+    assert names["incomplete"] is True and "next_offset" not in names
+    assert server.call("search", {"query": "hit", "count": True})["incomplete"] is True
 
 
 def flat(out):

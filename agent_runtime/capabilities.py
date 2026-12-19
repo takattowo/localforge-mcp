@@ -355,8 +355,9 @@ def _path_order(path):
 
 
 def _cap_events(events, per_file):
-    """Paths whose matches max_per_file cut. ripgrep ran with -m per_file + 1: that extra match
-    only marks the cut, so it becomes a context line (the line is still there for context_lines)."""
+    """Paths whose matches max_per_file cut. ripgrep ran with -m per_file + 1 (multiline: without -m, so
+    every match is there): the matches past the cap only mark the cut, so they become context lines
+    (the lines are still there for context_lines)."""
     if not per_file:
         return set()
     seen, cut = {}, set()
@@ -2268,7 +2269,10 @@ class Capabilities:
             out.update(results=found[start:start + maximum], truncated=len(found) > start + maximum)
         elif offset is not None:
             out["results"] = out["results"][start:]
-        if offset is not None and out.get("truncated"):
+        if out.get("exit_code") not in (None, 0, 1):
+            # ripgrep stopped early (see error): matches may be missing, so no next page.
+            out["incomplete"] = True
+        elif offset is not None and out.get("truncated"):
             out["next_offset"] = start + maximum
         elif out.get("truncated"):
             # A hint, not a note: a note on a cut page means something else (over the cap, rg -l mode).
@@ -2497,10 +2501,11 @@ class Capabilities:
             command.append("-i")
         if context > 0:
             command += ["-C", str(context)]
-        if first_only:
+        # Never -m with -U: ripgrep 15.1.0's --json then panics and loses every match; _cap_events caps those.
+        if first_only and not multiline:
             # One match per file: the caller lists files, like rg -l.
             command += ["-m", "1"]
-        elif per_file:
+        elif per_file and not multiline:
             # One more than the cap: the extra match shows that the file has more (see _cap_events).
             command += ["-m", str(per_file if count else per_file + 1)]
         if multiline:
@@ -2517,7 +2522,9 @@ class Capabilities:
                 events.append(json.loads(line))
             except ValueError:
                 continue
-        cut = _cap_events(events, per_file)
+        cut = _cap_events(events, 1 if first_only else per_file)
+        if first_only:
+            cut = set()  # a file list has no more_in_file
         if count:
             return self._rg_counts(result, notes, excludes, events)
         # Up to max_results per file and SEARCH_SPREAD_FACTOR times that in
@@ -2611,10 +2618,11 @@ class Capabilities:
             command.append("-i")
         if context > 0:
             command += ["-C", str(context)]
-        if first_only:
+        # Never -m with -U: ripgrep 15.1.0's --json then panics and loses every match; _cap_events caps those.
+        if first_only and not multiline:
             # One match per file: the caller lists files, like rg -l.
             command += ["-m", "1"]
-        elif per_file:
+        elif per_file and not multiline:
             # One more than the cap: the extra match shows that the file has more (see _cap_events).
             command += ["-m", str(per_file if count else per_file + 1)]
         if multiline:
@@ -2631,7 +2639,9 @@ class Capabilities:
                 events.append(json.loads(line))
             except ValueError:
                 continue
-        cut = _cap_events(events, per_file)
+        cut = _cap_events(events, 1 if first_only else per_file)
+        if first_only:
+            cut = set()  # a file list has no more_in_file
         if count:
             return self._rg_counts(result, notes, applied, events)
         matches = self._rg_matches(events, maximum, context, multiline=multiline)
