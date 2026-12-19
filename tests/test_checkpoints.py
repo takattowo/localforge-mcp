@@ -1391,10 +1391,45 @@ def test_an_aged_group_kept_for_being_busy_is_pruned_at_the_first_save_after_a_m
         clock.advance(1)
     clock.now += 8 * DAY  # a wall-clock jump: both groups are past the age limit, a was saved to 1 s ago
     assert store.prune()["entries_removed"] == 0  # a is aged but busy, b is the newest group
-    clock.advance(61)
+    clock.advance(30)
     (work / "c").write_bytes(b"c")
-    store.save(work / "c", group=store.begin(), action="write")  # no 200th save, no restart
-    assert sorted(e["path"] for e in store.list()) == [str(work / "b"), str(work / "c")]
+    store.save(work / "c", group=store.begin(), action="write")  # before the retry minute: no prune yet
+    assert str(work / "a") in {e["path"] for e in store.list()}
+    clock.advance(31)  # a minute since the prune, and a was last saved to over a minute ago
+    (work / "d").write_bytes(b"d")
+    store.save(work / "d", group=store.begin(), action="write")  # no 200th save, no restart
+    assert str(work / "a") not in {e["path"] for e in store.list()}
+    store.close()
+
+
+def test_an_aged_group_saved_to_again_before_the_retry_is_kept_and_the_retry_armed_again(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
+
+    def paths():
+        return {e["path"] for e in store.list()}
+
+    def save(name, group):
+        (work / name).write_bytes(name.encode())
+        store.save(work / name, group=group, action="write")
+    group_a = store.begin()
+    save("a", group_a)
+    clock.advance(1)
+    save("b", store.begin())
+    clock.advance(1)
+    clock.now += 8 * DAY  # a wall-clock jump: a is aged but busy, b is the newest group, so the prune is retried
+    assert store.prune()["entries_removed"] == 0
+    clock.advance(30)
+    save("a", group_a)  # saved to again before the retry
+    clock.advance(1)
+    save("x", store.begin())  # a is no longer the newest group
+    clock.advance(29)
+    clock.now += 8 * DAY  # a second jump ages a's new entry too, with a still busy by the monotonic clock
+    save("y", store.begin())  # the retry: b went over its minute, a did not
+    assert str(work / "a") in paths() and str(work / "b") not in paths()
+    clock.advance(61)
+    save("z", store.begin())  # the retry was armed again: now a is past its minute too
+    assert str(work / "a") not in paths()
     store.close()
 
 
