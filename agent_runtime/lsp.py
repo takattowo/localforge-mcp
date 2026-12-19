@@ -75,6 +75,9 @@ def resolve_command(spec, overrides=None):
             return None, f"{spec.argv[0]} not found on PATH{hint}"
     args = list(spec.argv[1:])
     if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
+        if _CMD_SPECIAL.search(found) or (" " in found and re.search(r"[()@]", found)):
+            return None, (f"{found} runs through cmd.exe, which misreads & | < > ^ % and quotes in its path, and "
+                          f"( ) @ in a path with spaces; point the override at the program itself")
         bad = next((a for a in args if _CMD_SPECIAL.search(a)), None)
         if bad is not None:
             return None, (f"{Path(found).name} runs through cmd.exe, which reads & | < > ^ % and quotes in its "
@@ -116,7 +119,12 @@ _ROLL = {"patch": (3, False), "feature": (2, False), "minor": (1, False), "major
 
 
 def _default_run(argv):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False).stdout
+    return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+                          check=False).stdout
+
+
+# global.json may hold // and /* */ comments; strings are matched first so they stay whole.
+_JSON_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 
 
 def check_dotnet_sdk(root, run=_default_run):
@@ -126,10 +134,16 @@ def check_dotnet_sdk(root, run=_default_run):
         gj = folder / "global.json"
         if gj.is_file():
             try:
-                sdk = json.loads(gj.read_text(encoding="utf-8-sig")).get("sdk") or {}
+                text = _JSON_COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else " ",
+                                         gj.read_text(encoding="utf-8-sig"))
+                sdk = json.loads(text).get("sdk") or {}
             except (OSError, ValueError, AttributeError) as e:
                 return None, f"cannot read {gj}: {e}"
+            if not isinstance(sdk, dict):
+                return None, f"{gj}: sdk is not an object"
             pin, roll = sdk.get("version"), sdk.get("rollForward")
+            if not isinstance(pin, (str, type(None))) or not isinstance(roll, (str, type(None))):
+                return None, f"{gj}: sdk.version and sdk.rollForward must be strings"
             break
     try:
         out = run(["dotnet", "--list-sdks"]) or ""
@@ -146,7 +160,7 @@ def check_dotnet_sdk(root, run=_default_run):
     names = ", ".join(installed[k] for k in sorted(installed))
     if not pin:
         return installed[max(installed)], None
-    want, roll = _sdk_key(pin), roll or "latestPatch"
+    want, roll = _sdk_key(pin), roll or "patch"
     if want is None:
         return None, f"global.json pins an unreadable SDK version {pin!r}"
     if roll == "disable":
@@ -189,7 +203,7 @@ def uri_to_path(uri):
     if os.name == "nt":
         if re.match(r"/[A-Za-z]:", path):
             path = path[1].upper() + path[2:]
-        if parts.netloc:
+        if parts.netloc and parts.netloc.lower() != "localhost":
             path = f"//{parts.netloc}{path}"
     return os.path.normpath(path)
 

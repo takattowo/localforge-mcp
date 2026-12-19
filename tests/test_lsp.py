@@ -64,6 +64,18 @@ def test_resolve_command_cmd_shim_runs_through_cmd(tmp_path):
         assert argv is None and "cmd.exe" in reason, bad
 
 
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows only")
+def test_resolve_command_cmd_shim_path_with_cmd_syntax(tmp_path):
+    spec = lsp.ServerSpec(language="x", argv=["server", "--stdio"])
+    for folder, allowed in [("R&D", False), ("a (x86)", False), ("b @c", False), ("plain(1)", True)]:
+        shim = tmp_path / folder / "server.cmd"  # ( ) and @ only matter with a space
+        shim.parent.mkdir()
+        shim.write_text("@echo off\n")
+        argv, reason = lsp.resolve_command(spec, {"x": str(shim)})
+        assert (argv is not None) == allowed, folder
+        assert allowed or "cmd.exe" in reason
+
+
 def test_resolve_tsserver_walks_up_then_configured(tmp_path):
     project = tmp_path / "repo" / "packages" / "app"
     project.mkdir(parents=True)
@@ -87,7 +99,7 @@ def test_resolve_tsserver_unavailable(tmp_path):
     assert "install TypeScript 5.x in the project or set a tsserver path" in reason
 
 
-SDKS = "10.0.105 [C:\\dotnet\\sdk]\n10.0.204 [C:\\dotnet\\sdk]\n11.0.101 [C:\\dotnet\\sdk]\n"
+SDKS = "10.0.101 [C:\\dotnet\\sdk]\n10.0.105 [C:\\dotnet\\sdk]\n10.0.204 [C:\\dotnet\\sdk]\n11.0.101 [C:\\dotnet\\sdk]\n"
 
 
 def _global_json(folder, version, roll=None):
@@ -114,17 +126,23 @@ def test_check_dotnet_sdk_major_mismatch(tmp_path):
     assert "10.0.100" in reason and "11.0.101" in reason and "latestFeature" in reason
 
 
-@pytest.mark.parametrize("roll, want", [
-    (None, "10.0.105"),            # latestPatch: same feature band only
-    ("patch", "10.0.105"),
-    ("feature", "10.0.105"),       # lowest band at or above, then its latest patch
-    ("latestMinor", "10.0.204"),
-    ("major", "10.0.105"),
-    ("latestMajor", "11.0.101"),
-    ("disable", None),
+@pytest.mark.parametrize("pin, roll, want", [
+    ("10.0.101", None, "10.0.101"),            # the default is patch: the pinned one when installed
+    ("10.0.101", "patch", "10.0.101"),
+    ("10.0.102", "patch", "10.0.105"),         # else the latest patch of its band
+    ("10.0.101", "latestPatch", "10.0.105"),
+    ("10.0.101", "feature", "10.0.105"),       # lowest band at or above, then its latest patch
+    ("10.0.200", "feature", "10.0.204"),
+    ("10.0.106", "feature", "10.0.204"),       # band up
+    ("10.0.101", "minor", "10.0.105"),
+    ("10.0.101", "latestMinor", "10.0.204"),
+    ("10.0.101", "major", "10.0.105"),
+    ("10.0.101", "latestMajor", "11.0.101"),
+    ("10.0.101", "disable", "10.0.101"),
+    ("10.0.102", "disable", None),
 ])
-def test_check_dotnet_sdk_roll_forward(tmp_path, roll, want):
-    _global_json(tmp_path, "10.0.101", roll)
+def test_check_dotnet_sdk_roll_forward(tmp_path, pin, roll, want):
+    _global_json(tmp_path, pin, roll)
     version, reason = lsp.check_dotnet_sdk(tmp_path, lambda argv: SDKS)
     assert version == want
     assert (reason is None) == (want is not None)
@@ -145,6 +163,25 @@ def test_check_dotnet_sdk_without_global_json_or_dotnet(tmp_path):
         raise FileNotFoundError("dotnet")
     version, reason = lsp.check_dotnet_sdk(tmp_path, missing)
     assert version is None and "dotnet" in reason
+
+
+def test_global_json_comments_and_bad_values(tmp_path):
+    gj = tmp_path / "global.json"
+    gj.write_text('{\n // pinned\n "sdk": {"version": "10.0.105", /* why */ "rollForward": "disable",'
+                  ' "note": "a//b /* c */"}\n}')
+    assert lsp.check_dotnet_sdk(tmp_path, lambda argv: SDKS) == ("10.0.105", None)
+    for text, words in [('{"sdk": "x"}', "sdk"), ('{"sdk": {"version": 10}}', "version"),
+                        ('{"sdk": {"version": "10.0.100", "rollForward": ["a"]}}', "rollForward"),
+                        ('{"sdk": {"version": "10.0.100", "rollForward": "sideways"}}', "rollForward"),
+                        ("{nope", "cannot read")]:
+        gj.write_text(text)
+        version, reason = lsp.check_dotnet_sdk(tmp_path, lambda argv: SDKS)
+        assert version is None and words in reason, text
+
+
+def test_default_run_survives_bad_bytes():
+    out = lsp._default_run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'10.0.100 [\\x81\\xff]\\n')"])
+    assert out.startswith("10.0.100 [")
 
 
 def test_find_solution(tmp_path):
@@ -169,6 +206,13 @@ def test_uri_round_trip(tmp_path):
 def test_uri_key_windows_case_and_quoted_colon():
     assert lsp.uri_key("file:///d%3A/Repo/Src/A.py") == lsp.uri_key("file:///D:/repo/src/a.py")
     assert lsp.uri_key("file:///D:/repo/./src/../src/a.py") == "d:\\repo\\src\\a.py"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters and UNC paths are Windows only")
+def test_uri_key_localhost_and_unc():
+    local = os.path.normcase("D:\\x\\a.py")
+    assert lsp.uri_key("file://localhost/D:/x/a.py") == lsp.uri_key("file:///D:/x/a.py") == local
+    assert lsp.uri_key("file://server/share/a.py") == os.path.normcase("\\\\server\\share\\a.py")
 
 
 def test_uri_key_leaves_other_schemes():
