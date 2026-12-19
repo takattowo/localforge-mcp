@@ -2669,8 +2669,11 @@ class Capabilities:
         lines, j = [], i + step
         while 0 <= j < len(events) and len(lines) < limit and events[j].get("type") in ("context", "match"):
             data = events[j]["data"]
-            lines.append(f"{data['line_number']}\t" + _cap_line(_rg_lines(data)))
+            # A multiline match seen as context holds several lines: each gets its own number.
+            block = [f"{n}\t{_cap_line(line)}" for n, line in enumerate(_rg_lines(data).split("\n"), data["line_number"])]
+            lines += block if step > 0 else block[::-1]
             j += step
+        lines = lines[:limit]
         return lines[::-1] if step < 0 else lines
 
     def _search_rg_file(self, rg, target, query, case_sensitive, maximum, files_only, fixed_string, context, applied,

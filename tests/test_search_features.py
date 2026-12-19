@@ -489,16 +489,43 @@ def test_new_search_arguments_work_through_program(tmp_path):
     assert body["value"] == 2
 
 
-def test_over_the_cap_note_names_the_page_order(tmp_path, monkeypatch):
+@pytest.mark.parametrize("args, order", [
+    ({"query": "hit", "offset": 0}, "the first ones in path order"),
+    ({"files_only": True, "sort": "mtime"}, "the newest files"),
+    ({"query": "hit", "count": True}, "the files with the most matches"),
+    ({"query": "hit"}, "the first ones in file order"),
+])
+def test_over_the_cap_note_names_the_page_order(tmp_path, monkeypatch, args, order):
     server = make(tmp_path)
-    (tmp_path / "a.txt").write_text("hit\n" * 5001)
-    paged = server.call("search", {"query": "hit", "max_results": 6000, "offset": 0})
-    assert "the first ones in path order" in paged["note"] and paged["next_offset"] == 5000
-    # A cap of 2 stands in for 5000 files.
+    # A cap of 2 stands in for 5000.
     monkeypatch.setattr("agent_runtime.capabilities.MAX_SEARCH_RESULTS", 2)
-    for name in ("b.txt", "c.txt"):
+    for name in ("a.txt", "b.txt", "c.txt"):
         (tmp_path / name).write_text("hit\n")
-    newest = server.call("search", {"files_only": True, "sort": "mtime", "max_results": 3})
-    assert "the newest files" in newest["note"] and len(newest["results"]) == 2
-    counted = server.call("search", {"query": "hit", "count": True, "max_results": 3})
-    assert "the files with the most matches" in counted["note"] and len(counted["counts"]) == 2
+    out = server.call("search", {**args, "max_results": 3})
+    assert order in out["note"] and "over the cap of 2" in out["note"], out
+
+
+@ENGINES
+def test_max_per_file_cuts_a_file_the_same_on_every_page(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_text("hit\n" * 5)
+    seen, offset = [], 0
+    while offset is not None:
+        page = server.call("search", {"query": "hit", "max_per_file": 2, "max_results": 1, "offset": offset})
+        seen += [(e["path"], m["line"], e.get("more_in_file")) for e in page["results"] for m in e["matches"]]
+        offset = page.get("next_offset")
+    assert seen == [("a.txt", 1, True), ("a.txt", 2, True), ("b.txt", 1, True), ("b.txt", 2, True)]
+
+
+@ENGINES
+def test_max_per_file_on_multiline_keeps_context_line_by_line(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"start\nend\nx\nstart\nend\ny\n")
+    out = server.call("search", {"query": "start.*?end", "fixed_string": False, "multiline": True,
+                                 "max_per_file": 1, "context_lines": 2})
+    entry = out["results"][0]
+    assert entry.get("more_in_file") is True and len(entry["matches"]) == 1, out
+    assert entry["matches"][0]["after"] == ["3\tx", "4\tstart"], out
