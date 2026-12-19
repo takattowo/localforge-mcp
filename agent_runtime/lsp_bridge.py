@@ -21,6 +21,11 @@ SLOW = ("starting", "pending", "timeout", "busy")  # lsp block statuses after wh
 NO_PROGRAM_MODES = ("READ_ONLY", "WORKSPACE")
 
 
+def _text(raw):
+    """False for UTF-16/32 (byte order mark) or binary (a NUL in the first 8 KB, as _refuse_binary looks)."""
+    return raw[:2] not in (b"\xff\xfe", b"\xfe\xff") and b"\x00" not in raw[:8192]
+
+
 def specs_for(cfg):
     """The configured languages' specs, with lsp_idle_timeout and lsp_edit_wait applied."""
     specs = lsp.default_specs()
@@ -186,6 +191,8 @@ class LspBridge:
             new = None
             if check and self.cfg.lsp_check_edits and old is not None and Path(path).stat().st_size <= lsp.MAX_FILE_BYTES:
                 new = Path(path).read_bytes()
+                if not _text(old) or not _text(new):  # the manager reads UTF-8: no check, a sync if open
+                    new = None
             if new is None:
                 if m.document(path) is not None:
                     m.sync(path)  # over 5 MB it refuses and closes the doc instead

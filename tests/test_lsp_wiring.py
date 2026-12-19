@@ -333,6 +333,19 @@ def test_the_manager_hears_of_the_write_before_the_check_with_texts_decoded_like
 
 
 @pytest.mark.lsp
+def test_a_utf16_file_gets_no_check(lsp_server):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py")
+    started(server, a)
+    u = ws / "u.py"
+    r = server.call("filesystem", {"action": "write", "path": str(u), "content": "x = E1\n", "encoding": "utf-16"})
+    assert u.read_bytes().startswith(b"\xff\xfe") and "lsp" not in r
+    r = server.call("filesystem", {"action": "replace_text", "path": str(u), "old_text": "E1", "new_text": "E2",
+                                   "encoding": "utf-16"})
+    assert "lsp" not in r
+
+
+@pytest.mark.lsp
 def test_lsp_failures_never_fail_the_edit(lsp_server, monkeypatch):
     server, ws = lsp_server()
     a = tl.touch(ws / "a.py")
