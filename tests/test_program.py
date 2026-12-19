@@ -546,7 +546,7 @@ def test_the_stdio_server_runs_programs_and_keeps_stdout_for_replies(tmp_path):
     import subprocess
     config = tmp_path / "lf.json"
     config.write_text(json.dumps({"workspace_root": str(tmp_path), "spill_dir": str(tmp_path / "spill"),
-                                  "advanced_features": True}))
+                                  "checkpoint_dir": str(tmp_path / "ck"), "advanced_features": True}))
     (tmp_path / "a.txt").write_bytes(b"one\n")
     code = f"""
 import pprint, sys

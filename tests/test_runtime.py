@@ -4252,7 +4252,8 @@ def test_server_children_print_unicode(tmp_path):
     import threading
     text = "x \u00e9 \u65e5\u672c x"
     config = tmp_path / "lf.json"
-    config.write_text(json.dumps({"workspace_root": str(tmp_path), "spill_dir": str(tmp_path / "spill")}))
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "spill_dir": str(tmp_path / "spill"),
+                                  "checkpoint_dir": str(tmp_path / "ck")}))
     err_path = tmp_path / "server.err"
     err_file = open(err_path, "wb")
     try:
