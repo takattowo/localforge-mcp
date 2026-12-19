@@ -855,12 +855,14 @@ def test_served_is_true_for_a_server_a_check_would_start_and_starts_none(manager
     assert not m.served(touch(tmp_path / "notes.xyz"))  # no spec for it
     assert m.status() == [] and not logged(tmp_path, "initialize")  # nothing was created or started
     assert manager({"csharp": cs_spec}, opt_in={"csharp": [str(repo)]}).served(cs)
-    assert not manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).served(tmp_path / "a.ts")  # no tsserver
+    assert not manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).served(
+        tmp_path / "a.ts")  # no tsserver
     assert not manager({"python": missing_spec()}).served(tmp_path / "a.py")  # no command
+    m.close_all()
+    assert not m.served(tmp_path / "a.py")  # python was never started here, and a closed manager serves none
 
 
 def csharp_repo(tmp_path):
-
     spec = fake_spec(tmp_path, "csharp", [".cs"], ["*.sln"])
     spec.opt_in = True
     repo = tmp_path / "repo"
@@ -2061,7 +2063,7 @@ def test_line_map_of_a_middle_of_repeated_lines_is_fast():
     old, new = ["}"] * 1_000, ["}", "x"] * 500  # cubic in difflib without junk: 21 s
     started = time.monotonic()
     lsp._line_map(old, new)
-    assert time.monotonic() - started < 10  # the cubic case is 21 s: the bound only has to beat it under load
+    assert time.monotonic() - started < 5  # the cubic case is 21 s: the bound only has to beat it under load
 
 
 def test_line_map_of_a_long_old_middle_against_a_short_new_one_is_capped(monkeypatch):
