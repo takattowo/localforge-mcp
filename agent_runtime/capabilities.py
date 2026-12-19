@@ -84,6 +84,7 @@ SKIPPED_WHY = {
     "too_large_group": "the folder's files total over half of checkpoint_max_bytes",
     "too_many_files": f"the folder holds over {FOLDER_CHECKPOINT_FILES} files",
     "directory": "folders are not backed up",
+    "link": "the folder is a link (symbolic link or junction)",
     "error": "the backup failed",
     "in_use": "another LocalForge process uses the checkpoint folder (set checkpoint_dir to give each its own)",
 }
@@ -1563,14 +1564,19 @@ class Capabilities:
         return ids
 
     def _checkpoint_folder(self, out, folder, label, ends, sized=True):
-        """Back up a folder delete, move or copy: each regular file under folder (links are
-        skipped) gives the (path, action) pairs ends(file), all in one group. Past
+        """Back up a folder delete, move or copy: each regular file under folder (links, and
+        folders reached through them, are skipped) gives the (path, action) pairs ends(file), all in one group. Past
         FOLDER_CHECKPOINT_FILES files, or with sized a file over max_file_bytes or a total over
         max_bytes / 2, nothing is saved. out gets checkpoint_files. Returns the ids to settle."""
         if self.checkpoints is None:
             return []
+        if repomap._is_link(folder):
+            out["checkpoint_skipped"] = "link"
+            self._skip_note(out, "link")
+            return []
         files, total = [], 0
-        for root, _, names in os.walk(folder):
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if not repomap._is_link(os.path.join(root, d))]  # a junction leads out of it
             for name in names:
                 path = Path(root) / name
                 try:

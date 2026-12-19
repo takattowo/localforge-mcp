@@ -1,6 +1,7 @@
 """Checkpoints wired into the filesystem tool: backups before each edit, undo, restore, checkpoints."""
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -276,6 +277,20 @@ def test_a_folder_move_and_copy_are_put_back_by_their_group(tmp_path):
     store.restore(group=copied["checkpoint_group"])
     assert files_under(tmp_path / "d") == ["a.txt", "sub/b.txt"]
     assert files_under(tmp_path / "m") == files_under(tmp_path / "c") == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_folder_backup_does_not_follow_a_junction_out_of_it(tmp_path):
+    from test_workspace_map import _junction
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    tree(root / "d")
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"s")
+    _junction(root / "d" / "j", outside)
+    server = make(root)
+    done = server.call("filesystem", {"action": "move", "path": "d", "destination": "m"})
+    assert done["checkpoint_files"] == 2
+    assert sorted(Path(e["path"]).name for e in server.cap.checkpoints.list()) == ["a.txt", "a.txt", "b.txt", "b.txt"]
 
 
 def test_a_folder_past_the_file_cap_is_deleted_without_a_checkpoint(tmp_path, monkeypatch):
