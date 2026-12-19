@@ -793,7 +793,7 @@ def test_a_server_that_stops_reading_blocks_neither_the_call_nor_the_stop(tmp_pa
 def test_a_request_given_up_while_it_waits_to_be_written_is_never_sent_nor_cancelled(tmp_path):
     log = tmp_path / "fake.log"
     server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
-    mcp(server, action="call", server="fake", tool="deaf", arguments={"seconds": 5})
+    mcp(server, action="call", server="fake", tool="deaf", arguments={"seconds": 10})
     # More than a pipe holds keeps the writer busy, so whoami waits behind it until it times out.
     big = mcp(server, action="call", server="fake", tool="echo", arguments={"message": "x" * 3_000_000},
               timeout_seconds=1)

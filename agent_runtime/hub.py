@@ -622,7 +622,8 @@ class Http(Connection):
             if self.protocol:
                 headers["MCP-Protocol-Version"] = self.protocol
             try:
-                self._opener.open(urllib.request.Request(self.url, headers=headers, method="DELETE"), timeout=5).close()
+                request = urllib.request.Request(self.url, headers=headers, method="DELETE")
+                self._opener.open(request, timeout=5).close()
             except Exception:
                 pass  # a server may not support DELETE (405), or be gone
 
