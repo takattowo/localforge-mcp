@@ -2498,6 +2498,35 @@ class Capabilities:
             raise RuntimeFault("invalid_arguments", " ".join([f"Invalid regex: {self._rg_error(result)}", *out_note]))
         return result
 
+    def _run_rg_capped(self, command, query, target, first_only, per_file, multiline, counting, cwd=None):
+        """Finish a content search's command with its per-file cap, run it, and parse its --json events.
+        Returns (result, notes, events, cut): events is None when counting (--count output), cut the
+        paths max_per_file cut."""
+        # Never -m with -U: ripgrep 15.1.0's --json then panics and loses every match; _cap_events caps those.
+        if multiline:
+            command += ["-U", "--multiline-dotall"]
+        elif first_only:
+            # One match per file: the caller lists files, like rg -l.
+            command += ["-m", "1"]
+        elif per_file:
+            # One more than the cap: the extra match shows that the file has more (see _cap_events).
+            command += ["-m", str(per_file + 1)]
+        # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
+        command += ["-e", query, str(target)]
+        notes = []
+        result = self._run_rg_regex(command, notes, cwd=cwd)
+        if counting:
+            return result, notes, None, set()
+        events = []
+        for line in result.stdout.splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+        cut = _cap_events(events, 1 if first_only else per_file)
+        # A file list has no more_in_file.
+        return result, notes, events, set() if first_only else cut
+
     def _search_rg(self, rg, root, query, includes, excludes, case_sensitive, maximum, files_only, fixed_string, context, include_hidden,
                    first_only=False, count=False, multiline=False, ordered=False, per_file=None):
         command = [rg]
@@ -2532,30 +2561,10 @@ class Capabilities:
             command.append("-i")
         if context > 0:
             command += ["-C", str(context)]
-        # Never -m with -U: ripgrep 15.1.0's --json then panics and loses every match; _cap_events caps those.
-        if first_only and not multiline:
-            # One match per file: the caller lists files, like rg -l.
-            command += ["-m", "1"]
-        elif per_file and not multiline:
-            # One more than the cap: the extra match shows that the file has more (see _cap_events).
-            command += ["-m", str(per_file + 1)]
-        if multiline:
-            command += ["-U", "--multiline-dotall"]
-        # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
-        command += ["-e", query, str(root)]
-        notes = []
-        result = self._run_rg_regex(command, notes, cwd=str(root))
+        result, notes, events, cut = self._run_rg_capped(command, query, root, first_only, per_file, multiline,
+                                                         count and not multiline, cwd=str(root))
         if count and not multiline:
             return self._rg_counts(result, notes, excludes)
-        events = []
-        for line in result.stdout.splitlines():
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                continue
-        cut = _cap_events(events, 1 if first_only else per_file)
-        if first_only:
-            cut = set()  # a file list has no more_in_file
         if count:
             return self._rg_counts(result, notes, excludes, events)
         # Up to max_results per file and SEARCH_SPREAD_FACTOR times that in
@@ -2652,30 +2661,10 @@ class Capabilities:
             command.append("-i")
         if context > 0:
             command += ["-C", str(context)]
-        # Never -m with -U: ripgrep 15.1.0's --json then panics and loses every match; _cap_events caps those.
-        if first_only and not multiline:
-            # One match per file: the caller lists files, like rg -l.
-            command += ["-m", "1"]
-        elif per_file and not multiline:
-            # One more than the cap: the extra match shows that the file has more (see _cap_events).
-            command += ["-m", str(per_file + 1)]
-        if multiline:
-            command += ["-U", "--multiline-dotall"]
-        # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
-        command += ["-e", query, str(target)]
-        notes = []
-        result = self._run_rg_regex(command, notes)
+        result, notes, events, cut = self._run_rg_capped(command, query, target, first_only, per_file, multiline,
+                                                         count and not multiline)
         if count and not multiline:
             return self._rg_counts(result, notes, applied)
-        events = []
-        for line in result.stdout.splitlines():
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                continue
-        cut = _cap_events(events, 1 if first_only else per_file)
-        if first_only:
-            cut = set()  # a file list has no more_in_file
         if count:
             return self._rg_counts(result, notes, applied, events)
         matches = self._rg_matches(events, maximum, context, multiline=multiline)
