@@ -178,6 +178,14 @@ Actions: `read`, `list`, `stat`, `write`, `replace_text`, `apply_patch`, `mkdir`
 
 Text or filename search under `path` (absolute, or relative to the call's `cwd`, as for `filesystem`; each `multi_search` entry takes its own `cwd`) with `glob`/`exclude` (ripgrep rules; `.git`, `.venv`, `node_modules` and similar are always excluded), `case_sensitive`, `fixed_string` (default true; false for regex), `context_lines` (0-5), `files_only` (paths only: every file without a `query`, filtered by `glob`; with one, the files whose content matches, one entry per file like `rg -l` (so `max_results` counts files), with a `note`; an empty `query` counts as none), `include_hidden`, `max_file_size_bytes`. Results are grouped by file: `[{path, matches: [{line, text, before?, after?}]}]` with `match_count`. `max_results` (default 200, at most 5000) counts matches; a cut page is spread round-robin across files (`"spread": true`) and gives `total_matches` (or `total_matches_at_least` from the Python engine). Asking for more than 5000 adds a `note` when the page is cut: it holds the first matches in file order, so split by path, glob or time range for the rest. Long lines are cut to 2000 characters. A regex ripgrep's default engine rejects (look-around, backreferences) is retried with `--pcre2` when available, with a `note`. A regex neither engine compiles fails with `invalid_arguments`. A ripgrep run over 60 s fails with `timeout`.
 
+More ways to ask:
+
+- `count: true`, for an overview: `counts: [{path, count}]` (most matches first, then path), `total` and `files` instead of lines; `max_results` caps the files listed. Not with `files_only`.
+- `offset` (0 or more), for complete pages: matches in path order, then line order, without the spread; the first `offset` are skipped (files with `files_only` or `count`), and `next_offset` is there when more remain. Without it, a cut page's `hint` points to it.
+- `max_per_file` (1 or more): at most that many matches per file; a file cut short gets `more_in_file: true`.
+- `multiline: true`: a regex may span lines (ripgrep `-U --multiline-dotall`). A match has `line`, `end_line` and the matched lines as `text`; `context_lines` go around the whole match. A line break in the query matches LF, so CRLF files need `\r?\n`.
+- `sort: "mtime"` with `files_only`: newest files first (default `path`). Without `files_only` it's `invalid_arguments`.
+
 ### `git`
 
 Presets `status`, `diff`, `log`, `show`, `branch`, `root`, plus `run` with any argument array:
@@ -292,7 +300,7 @@ Permissions: starting a stdio server needs a mode that runs commands, as `execut
 ```
 
 - `batch`: up to 16 calls (`{"tool", "arguments", "label"}`) in one request, in parallel; distinct paths run concurrently and edits to one file serialize. Results come back with `index` and `label`; a failing call is reported on its own. With `"sequential": true` calls run in order and stop at the first failure (an error or `success: false`); the rest come back `skipped`, with `completed` and `stopped_at`. A sequential run that outlasts `execute_background_after_seconds` skips the calls left. Entries may name `bash`, `shell`, `sh`, `powershell`, `pwsh`, `cmd` (run as `execute`, in `default_shell`) or `grep`, `rg`, `ripgrep` (run as `search`), with a `note`. Nested `batch` and `program` entries are refused.
-- `multi_search`: up to 16 `search` entries (with optional `label`) in parallel; a bad entry fails only itself.
+- `multi_search`: up to 16 `search` entries (with optional `label`) in parallel; a bad entry fails only itself. `ranges: true` answers "what should I read": every entry's matches become `[line - range_pad, end + range_pad]` (default 3), merged per file when they overlap or have at most `range_gap` lines between them (default 5), and ranked by how many searches hit them, then hits: `ranges: [{path, start, end, hits, searches}]` (labels, or indexes when unlabelled), at most `max_ranges` (20), plus `total_ranges`. `range_text: true` adds each range's numbered lines (`N<TAB>line`), about 20,000 characters in all, then the rest come without text and a `note` says so. With `ranges`, entries keep only `index`, `label`, `match_count`, `error` and `truncated`.
 - `multi_edit`: several exact replacements (`edits`, up to 32, each with `old_text`, `new_text`, optional `expected_occurrences` or `replace_all`) to one file, applied in order, validated end-to-end and written once; one failing edit leaves the file untouched.
 - `program`: a Python program that calls the other tools in the server and returns only its result; see below.
 
