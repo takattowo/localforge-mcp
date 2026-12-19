@@ -194,6 +194,9 @@ class CheckpointStore:
                         self._entries[record["settle"]].update(after_sha256=record["after_sha256"], settled=True)
                 elif "undone" in record:
                     ids = record["undone"]
+                    for i in record.get("cleared", ()):  # applied first: the same id may be cleared and undone again
+                        if i in self._entries:
+                            self._entries[i]["undone"] = None
                     for i in [ids] if isinstance(ids, str) else ids:  # a list, or one id (older indexes)
                         if i in self._entries:
                             self._entries[i]["undone"] = record["by"]
@@ -277,10 +280,13 @@ class CheckpointStore:
             handle.write(lead + json.dumps(record, separators=(",", ":")) + "\n")
         self._needs_newline = False
 
-    def _mark(self, ids, by):
-        """Record entries as undone by group by (None: undoable again), in one index record."""
-        if ids:
-            self._append({"undone": ids, "by": by})
+    def _mark(self, ids, by, cleared=()):
+        """Record entries as undone by group by, and cleared ones as undoable again, in one index
+        record. An older index records the second as undone by None."""
+        if ids or cleared:
+            self._append({"undone": ids, "by": by, **({"cleared": cleared} if cleared else {})})
+            for i in cleared:
+                self._entries[i]["undone"] = None
             for i in ids:
                 self._entries[i]["undone"] = by
 
@@ -508,8 +514,7 @@ class CheckpointStore:
             with self._lock:
                 marks, clears = self._marks_for(targets, skipped, revived, pos, by_key)
                 try:
-                    self._mark(clears, None)
-                    self._mark(marks, undo_group)
+                    self._mark(marks, undo_group, clears)
                 except OSError as e:
                     result["warning"] = f"the {what} worked but couldn't be recorded: {_one_line(e)}"
             return result

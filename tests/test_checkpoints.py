@@ -856,3 +856,22 @@ def test_undo_of_a_move_that_stopped_halfway_finishes_it(store, work):
     result = store.undo(a)
     assert a.read_bytes() == b"moved" and not b.exists()
     assert sorted(r["result"] for r in result["restored"]) == ["deleted", "unchanged"]
+
+
+def test_undoing_a_restore_is_one_index_record_and_a_reload_agrees(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    e1 = edit(store, f, b"v1")
+    edit(store, f, b"v2")
+    store.restore(entry_id=e1["id"])
+    index = store.root / "index.jsonl"
+    seen = len(index.read_text().splitlines())
+    store.undo(f)
+    marks = [r for r in map(json.loads, index.read_text().splitlines()[seen:]) if "undone" in r or "cleared" in r]
+    assert len(marks) == 1
+    state = [(e["id"], e["undone"]) for e in store.list(limit=100)]
+    store.close()
+    again = CheckpointStore(tmp_path / "ck")
+    assert [(e["id"], e["undone"]) for e in again.list(limit=100)] == state
+    again.close()
