@@ -491,6 +491,19 @@ def test_apply_patch_marks_only_files_that_would_have_been_checked_as_skipped(ls
 
 
 @pytest.mark.lsp
+def test_apply_patch_counts_no_skipped_file_when_no_server_is_ready_for_it(lsp_server):
+    server, ws = lsp_server(tl.missing_spec(markers=()))
+    bridge = server.cap.lsp
+    a = tl.touch(ws / "a.py", "x = 1\n")
+    bridge.specs["python"].edit_wait = 0  # past the deadline before the first file
+    items = [(a, bridge.before(a))]
+    a.write_text("x = 2\n")
+    blocks, note = bridge.after_patch(items)  # no server installed: a check would have shown nothing either
+    assert blocks == [None] and note is None
+    assert server.cap.lsp.existing().status() == []  # and none was started for it
+
+
+@pytest.mark.lsp
 def test_apply_patch_skips_what_is_left_once_the_deadline_passes_after_ok_results(lsp_server, monkeypatch):
     server, ws = lsp_server()
     bridge = server.cap.lsp
