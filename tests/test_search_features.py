@@ -173,6 +173,9 @@ def test_max_per_file_flags_the_file_the_spread_limit_stops_in(tmp_path, request
             dirs.sort()
             yield folder, dirs, sorted(files)
     monkeypatch.setattr(os, "walk", sorted_walk)
+    run_rg = Capabilities._run_rg  # ripgrep walks in parallel: sort its files too
+    monkeypatch.setattr(Capabilities, "_run_rg",
+                        lambda self, command, cwd=None: run_rg(self, [command[0], "--sort", "path", *command[1:]], cwd))
     out = server.call("search", {"query": "hit", "max_per_file": 7, "max_results": 10})
     flags = {e["path"]: e.get("more_in_file", False) for e in out["results"]}
     assert flags["c.txt"] is True and not any(flags[p] for p in flags if p != "c.txt"), flags
