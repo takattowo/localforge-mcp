@@ -2217,8 +2217,7 @@ def test_text_over_5_mb_is_refused_before_it_is_sent(manager, tmp_path):
     r = m.check_edit(a, "x = 1\n", big)
     assert r["status"] == "error" and "too big for the language server: 6.0 MB" in r["message"]
     time.sleep(0.3)
-    assert changes(tmp_path) == [] and [e["params"]["textDocument"]["text"]
-                                        for e in logged(tmp_path, "textDocument/didOpen")] == ["x = 1\n"]
+    assert changes(tmp_path) == [] and not logged(tmp_path, "textDocument/didOpen")  # old_text never went out either
 
 
 def test_an_unencodable_reopen_keeps_its_floor(manager, tmp_path):
@@ -2288,17 +2287,18 @@ def test_diagnostics_never_returns_a_set_for_replaced_text_as_fresh(manager, tmp
 
 def test_check_edit_lock_waits_come_out_of_its_deadline(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    clock = StepClock()
+    clock = StepClock(0.02)  # small steps: other threads' readings add little to ms
     m = manager({"python": lint_spec(tmp_path, settle=1.2, wait=1.0)}, clock=clock)
     ok(m, a)
-    with m._hold(a, clock() + 5):  # another call holds a for 1.5 of the check's 2 x edit_wait
+    with m._hold(a, clock() + 5):  # another call holds a for 1.8 of the check's 2 x edit_wait
         started = clock()
         t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
-        wait_until(lambda: clock.now >= started + 1.5, 10)
+        wait_until(lambda: clock.now >= started + 1.8, 10)
     t.join(10)
     r = out["r"]
     assert (r["status"], r["busy"]) == ("timeout", True)  # under one edit_wait left: no fresh baseline
-    assert 2 * 1000 <= r["ms"] < 2 * 1000 + 500  # one deadline: 2 x edit_wait, the lock wait included
+    # one deadline, the lock wait included; a baseline given its own edit_wait would end past 2,800
+    assert 2 * 1000 <= r["ms"] < 2 * 1000 + 500
 
 
 def test_check_edit_is_busy_when_the_check_lock_stays_taken(manager, tmp_path):
@@ -2312,6 +2312,68 @@ def test_check_edit_is_busy_when_the_check_lock_stays_taken(manager, tmp_path):
     r = out["r"]
     assert (r["status"], r["busy"], r["message"]) == ("timeout", True, "busy: another edit check runs on this server")
     assert not logged(tmp_path, "textDocument/didOpen")  # nothing was pushed
+
+
+def test_a_short_lock_wait_then_an_indexing_server_is_pending_not_busy(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    indexing = {"textDocument/didOpen": [progress("t", {"kind": "begin", "title": "Checking"})]}
+    spec = lint_spec(tmp_path, pull=False, wait=0.4, push_delay=30, extra={"send_on": indexing})
+    spec.ready_timeout = 0  # ready though a token stays open
+    m = manager({"python": spec})
+    ok(m, a)
+    m.sync(a)
+    with m._hold(a, m.clock() + 5):
+        t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
+        wait_until(lambda: m._doc_locks[lsp._key(a)].users == 2)  # the check waits for a's lock
+        time.sleep(0.01)
+    t.join(10)
+    assert out["r"]["status"] == "pending" and "busy" not in out["r"]
+
+
+def test_no_pause_after_content_modified_when_the_deadline_is_near(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, wait=0.14, pull_errors=[-32801])})
+    ok(m, a)
+    slept = []
+
+    class Time:  # lsp's time module, its sleeps recorded
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def sleep(self, seconds):
+            slept.append(seconds)
+            time.sleep(seconds)
+    monkeypatch.setattr(lsp, "time", Time())
+    r = m.diagnostics(a)
+    assert r["status"] == "timeout" and pulls(tmp_path) and 0.1 not in slept
+
+
+def test_a_file_gone_before_the_push_is_closed_at_once(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "foo\n")
+    m = manager({"python": fake_spec(tmp_path)})
+    ok(m, a)
+    m.sync(a)
+    real_acquire = m._acquire
+
+    def acquire(*args):
+        out = real_acquire(*args)
+        a.unlink()  # after the up-front read, before the read under a's lock
+        return out
+    monkeypatch.setattr(m, "_acquire", acquire)
+    started = time.monotonic()
+    with pytest.raises(lsp.LspInputError, match="cannot read"):
+        m.hover(a, 1, column=1)
+    assert time.monotonic() - started < 0.9 and m.document(a) is None
+
+
+def test_an_oversize_new_text_leaves_the_document_alone(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "x = 1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    m.sync(a)
+    r = m.check_edit(a, "y = 2\n", "x" * 6_000_000)
+    assert r["status"] == "error" and "too big for the language server: 6.0 MB" in r["message"]
+    assert changes(tmp_path) == [] and m.document(a)["text"] == "x = 1\n"
 
 
 def test_concurrent_checks_on_one_server_stay_exact(manager, tmp_path):

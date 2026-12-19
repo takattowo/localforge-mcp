@@ -781,6 +781,13 @@ def _split_lines(text):
     return re.split(r"\r\n|\r|\n", text)  # LSP's line ends; str.splitlines also splits on \f, \x1c and more
 
 
+def _check_size(path, text):
+    """LspInputError when text is over MAX_FILE_BYTES in UTF-8."""
+    size = len(text.encode("utf-8", "surrogatepass"))
+    if size > MAX_FILE_BYTES:
+        raise LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
+
+
 def _position(text, line, symbol=None, column=None, occurrence=1):
     """The LSP position of 1-based line and a symbol on it or a 1-based column, else LspInputError."""
     lines = _split_lines(text)
@@ -1337,9 +1344,7 @@ class LspManager:
         uri = path_to_uri(path)
         key = uri_key(uri)
         digest = _digest(text)
-        size = len(text.encode("utf-8", "surrogatepass"))  # outside the lock: a 5 MB encode takes a while
-        if size > MAX_FILE_BYTES:
-            raise LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
+        _check_size(path, text)  # outside the lock: a 5 MB encode takes a while
         with self._lock:
             self._check_client(s, client)
             doc = s.docs.get(key)
@@ -1514,11 +1519,14 @@ class LspManager:
                 reply = client.request("textDocument/diagnostic", params, deadline - self.clock()) or {}
             except LspError as e:
                 if e.kind == "error" and e.code in (-32801, -32802):  # ContentModified, ServerCancelled: not yet
+                    if deadline - self.clock() < 0.15:  # the 0.1 s pause plus another pull would pass it
+                        return diag, False
                     time.sleep(0.1)
                     continue
                 if e.kind != "timeout":
                     raise
                 return diag, False
+
             def shape(reply):
                 unchanged = reply.get("kind") == "unchanged"
                 kept = ({k: diag[k] for k in ("items", "counts", "total")} if unchanged and diag
@@ -1609,7 +1617,8 @@ class LspManager:
         """The errors new_text brings over old_text in path, which already holds new_text on disk.
         Never waits for a start: starting or unavailable at once. Else ok, pending (no fresh set while the
         server shows progress), timeout or error by started + 2 x edit_wait, the waits for the server's check
-        lock and path's lock included (busy true when it waited for one). path stays open with new_text."""
+        lock and path's lock included (busy true when they left it under one edit_wait). path stays open with
+        new_text; a new_text too big for the server leaves path as it was."""
         started, key, held = self.clock(), _key(path), {}
 
         @contextmanager
@@ -1619,14 +1628,15 @@ class LspManager:
             if waited is None:
                 raise LspError("busy", "busy: another edit check runs on this server")
             try:
-                with self._hold(path, deadline) as doc_waited:
-                    held["waited"] = waited or doc_waited
+                with self._hold(path, deadline):
+                    held["short"] = deadline - self.clock() < s.spec.edit_wait  # the waits took that much
                     yield
             finally:
                 s.check_lock.release()
 
         def check(s, client):
             wait, deadline = s.spec.edit_wait, held["deadline"]
+            _check_size(path, new_text)  # before old_text goes out: an oversize edit leaves the doc alone
             with self._lock:
                 doc = s.docs.get(key) or {}
                 before = doc.get("diag")
@@ -1652,7 +1662,7 @@ class LspManager:
                 out = {"status": "pending" if busy else "timeout", "ms": ms,
                        "message": ("the server is still working" if busy else "no fresh diagnostics")
                        + f" within {2 * wait:g} s; new errors unknown"}
-                if held["waited"]:  # the time went on waiting for another call
+                if held["short"]:  # the time went on waiting for another call
                     out.update(status="timeout", busy=True)
                 return out
             # shortcut: only path's own errors count, not the ones the edit causes in other files.
@@ -1685,6 +1695,7 @@ class LspManager:
                     new.append({k: e[k] for k in ("line", "column", "end_line", "message", "code", "source")})
             return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new),
                     "fixed_count": fixed + sum(loose.values()), "error_count": len(errors), "ms": ms}
+
         def work(s, client):
             try:
                 return check(s, client)
