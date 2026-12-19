@@ -407,10 +407,12 @@ def _mtime(path):
         return 0
 
 
-def _file_lines(path, windows):
+def _file_lines(path, windows, budget=None):
     """{line number: text} for the lines inside windows, sorted (first, last) pairs (1-based), LF only like
     the search engines, without a UTF-8 byte order mark; keeps no other line and reads no further than the
-    last window. None when the file can't be read or is binary (a NUL in its first 8 KB, as the engines see it)."""
+    last window. Each line is kept cut by _cap_line; once the kept lines hold budget characters (a newline
+    each), reading stops and the next line wanted maps to None. None when the file can't be read or is
+    binary (a NUL in its first 8 KB, as the engines see it)."""
     lines, windows = {}, iter(windows)
     first, last = next(windows, (1, 0))
     try:
@@ -425,8 +427,13 @@ def _file_lines(path, windows):
                     if first is None:
                         return lines
                 if number >= first:
+                    if budget is not None and budget <= 0:
+                        lines[number] = None  # not read: over the budget
+                        return lines
                     line = raw.rstrip(b"\n").decode("utf-8", "replace")
-                    lines[number] = line[:-1] if line.endswith("\r") else line
+                    lines[number] = line = _cap_line(line[:-1] if line.endswith("\r") else line)
+                    if budget is not None:
+                        budget -= len(line) + 1
     except OSError:
         return None
     return lines
@@ -2894,8 +2901,8 @@ class Capabilities:
         if len(searches) > MAX_BATCH_SEARCHES:
             raise RuntimeFault("invalid_arguments",
                                f"multi_search accepts at most {MAX_BATCH_SEARCHES} searches")
-        if int(range_pad) < 0 or int(range_gap) < 0 or int(max_ranges) < 1:
-            raise RuntimeFault("invalid_arguments", "range_pad and range_gap must be 0 or more, max_ranges 1 or more")
+        if not 0 <= int(range_pad) <= 200 or int(range_gap) < 0 or int(max_ranges) < 1:
+            raise RuntimeFault("invalid_arguments", "range_pad must be 0 to 200, range_gap 0 or more, max_ranges 1 or more")
         specs = []
         for index, spec in enumerate(searches):
             if not isinstance(spec, dict):
@@ -2982,15 +2989,18 @@ class Capabilities:
             windows = {}
             for file, r in shown:
                 windows.setdefault(file, []).append((r["start"], r["end"]))
-            read = {file: _file_lines(file, sorted(spans)) for file, spans in windows.items()}
+            read = {file: _file_lines(file, sorted(wins), RANGE_TEXT_CHARS) for file, wins in windows.items()}
             left, bare = RANGE_TEXT_CHARS, 0
             for file, r in shown:
-                if read[file] is None:
-                    # Gone or unreadable since the search: no text rather than an empty one.
+                got = read[file]
+                cut = None if got is None else next((n for n, line in got.items() if line is None), None)
+                if got is None or (cut is not None and r["end"] >= cut):
+                    # Gone or unreadable since the search, or past what the budget let in: no text rather than
+                    # an empty or partial one.
                     bare += 1
                     continue
-                lines = [read[file][n] for n in range(r["start"], r["end"] + 1) if n in read[file]]
-                text = "\n".join(f"{n}\t{_cap_line(line)}" for n, line in enumerate(lines, r["start"]))
+                lines = [got[n] for n in range(r["start"], r["end"] + 1) if n in got]
+                text = "\n".join(f"{n}\t{line}" for n, line in enumerate(lines, r["start"]))
                 if len(text) > left:
                     # Too long for what is left: a smaller range after it may still fit.
                     bare += 1

@@ -1251,6 +1251,25 @@ def test_a_failed_patch_write_still_tells_the_servers_about_the_files_written(tm
         server.cap.filesystem("apply_patch", ".", patch=patch)
     assert told == [("a.txt", "before", False), ("b.txt", "before", False)]
 
+def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path):
+    import tracemalloc
+    server = make(tmp_path)
+    (tmp_path / "big.txt").write_text("hit\n" + "".join(f"line {n:07d} {'x' * 40}\n" for n in range(100_000)) + "hit\n")
+    with pytest.raises(RuntimeFault, match="range_pad") as fault:
+        server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_pad": 1_000_000})
+    assert fault.value.code == "invalid_arguments"
+    tracemalloc.start()
+    try:
+        # One range over the whole file: far over the text budget, so it comes back bare.
+        out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
+                                           "range_pad": 200, "range_gap": 10**9})
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    [r] = out["ranges"]
+    assert "text" not in r and "1 of the ranges came back without text" in out["note"]
+    assert peak < 2_000_000, peak
+
 def test_move_across_drives_skips_a_file_deleted_while_checking_for_links(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "proj").mkdir()
