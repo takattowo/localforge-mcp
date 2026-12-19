@@ -134,6 +134,32 @@ def test_the_lsp_tool_passes_positions_and_returns_the_manager_results(lsp_serve
 
 
 @pytest.mark.lsp
+def test_results_in_denied_paths_are_left_out_and_outside_the_roots_lose_their_preview(lsp_server, tmp_path):
+    ws = tmp_path / "ws"
+    f = tl.touch(ws / "a.py", "def foo():\n    return foo\n")
+    secret = tl.touch(ws / "secrets" / "s.py", "PASSWORD = foo\n")
+    lib = tl.touch(tmp_path / "lib" / "lib.py", "foo = 1\n")
+
+    def at(path):
+        return {"uri": lsp.path_to_uri(path), "range": {"start": {"line": 0, "character": 0},
+                                                        "end": {"line": 0, "character": 3}}}
+    places = [at(f), at(secret), at(lib)]
+    symbols = [{"name": "foo", "kind": 12, "location": at(p)} for p in (f, secret)]
+    server, _ = lsp_server(tl.fake_spec(tmp_path, responses={
+        "textDocument/references": places, "textDocument/definition": places, "workspace/symbol": symbols}),
+        denied_paths=[str(ws / "secrets")])
+    for action in ("references", "definition"):
+        r = server.call("lsp", {"action": action, "path": str(f), "line": 1, "symbol": "foo", "wait": 15})
+        paths = {Path(p["path"]).name: p for p in r["locations"]}
+        assert set(paths) == {"a.py", "lib.py"} and r["omitted"] == 1, action
+        assert paths["a.py"]["preview"] == "def foo():" and paths["lib.py"]["preview"] is None
+        assert paths["lib.py"]["line"] == 1 and "1 result in denied paths left out" in r["note"]
+    r = server.call("lsp", {"action": "workspace_symbols", "query": "foo", "path": str(f)})
+    assert [Path(s["path"]).name for s in r["symbols"]] == ["a.py"] and r["omitted"] == 1
+    assert "PASSWORD" not in json.dumps(r)
+
+
+@pytest.mark.lsp
 def test_lsp_input_errors_are_invalid_arguments(lsp_server):
     server, ws = lsp_server()
     f = tl.touch(ws / "a.py")

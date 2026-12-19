@@ -264,7 +264,7 @@ class LspBridge:
             if action == "workspace_symbols":
                 if query is None:
                     raise RuntimeFault("invalid_arguments", "lsp workspace_symbols needs query")
-                return m.workspace_symbols(query, path=file, root=folder, language=language, wait=wait)
+                return self._screen(m.workspace_symbols(query, path=file, root=folder, language=language, wait=wait))
             if file is None:
                 raise RuntimeFault("invalid_arguments", f"lsp {action} needs path")
             cap = {} if max_results is None else {"max_results": max(1, int(max_results))}
@@ -276,9 +276,40 @@ class LspBridge:
                 raise RuntimeFault("invalid_arguments", f"lsp {action} needs line (1-based) and symbol or column")
             at = {"symbol": symbol, "column": column, "occurrence": occurrence, "wait": wait}
             if action == "references":
-                return m.references(file, line, include_declaration=bool(include_declaration), **at)
+                return self._screen(m.references(file, line, include_declaration=bool(include_declaration), **at))
             if action == "calls":
-                return m.calls(file, line, direction=direction, **at)
-            return getattr(m, action)(file, line, **at)
+                return self._screen(m.calls(file, line, direction=direction, **at))
+            return self._screen(getattr(m, action)(file, line, **at))
         except lsp.LspInputError as e:
             raise RuntimeFault("invalid_arguments", str(e)) from None
+
+    def _screen(self, r):
+        """Drop result entries in denied paths (counted in omitted, with a note): the servers read the whole
+        project. Entries outside the read roots (site-packages, typeshed) keep path and line, not the preview."""
+        omitted = 0
+        for key in ("locations", "symbols", "calls"):
+            if key not in r:
+                continue
+            kept = []
+            for entry in r[key]:
+                refused = {self._refusal(entry[k]) for k in ("path", "call_path") if entry.get(k)} - {None}
+                if "path_denied" in refused:
+                    omitted += 1
+                    continue
+                if refused:
+                    entry["preview"] = None
+                kept.append(entry)
+            r[key] = kept
+        if omitted:
+            r["omitted"] = omitted
+            note = f"{omitted} result{'s' if omitted > 1 else ''} in denied paths left out"
+            r["note"] = f"{r['note']} {note}" if r.get("note") else note
+        return r
+
+    def _refusal(self, path):
+        """The read policy's fault code for path, or None when it may be read."""
+        try:
+            self.paths.resolve(path, access="read", must_exist=False)
+            return None
+        except RuntimeFault as e:
+            return e.code
