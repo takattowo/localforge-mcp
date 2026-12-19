@@ -149,3 +149,49 @@ def test_max_per_file_caps_each_file(tmp_path, request, engine):
     with pytest.raises(RuntimeFault) as zero:
         server.call("search", {"query": "hit", "max_per_file": 0})
     assert zero.value.code == "invalid_arguments"
+
+
+@ENGINES
+def test_multi_search_ranges_merge_and_rank_matches(tmp_path, request, engine, monkeypatch):
+    pick(request, engine)
+    server = make(tmp_path)
+    lines = [f"line {n}" for n in range(1, 41)]
+    lines[9], lines[11], lines[29] = "alpha", "beta", "alpha"
+    (tmp_path / "a.txt").write_text("\n".join(lines) + "\n")
+    (tmp_path / "b.txt").write_text("x\n" * 4 + "beta\n" + "x\n" * 5)
+    searches = [{"query": "alpha", "label": "A"}, {"query": "beta"}, {"query": "y", "max_file_size_bytes": 0}]
+    out = server.call("multi_search", {"searches": searches, "ranges": True})
+    assert out["ranges"] == [
+        {"path": "a.txt", "start": 7, "end": 15, "hits": 2, "searches": ["A", 1]},
+        {"path": "a.txt", "start": 27, "end": 33, "hits": 1, "searches": ["A"]},
+        {"path": "b.txt", "start": 2, "end": 8, "hits": 1, "searches": [1]}]
+    assert out["total_ranges"] == 3
+    # Entries keep their counts, not their matches; a failing one reports as before.
+    assert out["results"][0] == {"index": 0, "label": "A", "match_count": 2}
+    assert out["results"][1] == {"index": 1, "label": None, "match_count": 2}
+    assert out["results"][2]["error"]["code"] == "invalid_arguments"
+    wide = server.call("multi_search", {"searches": searches, "ranges": True, "range_gap": 15, "max_ranges": 1})
+    assert wide["ranges"] == [{"path": "a.txt", "start": 7, "end": 33, "hits": 3, "searches": ["A", 1]}]
+    assert wide["total_ranges"] == 2
+    text = server.call("multi_search", {"searches": searches, "ranges": True, "range_text": True, "range_pad": 1})
+    assert text["ranges"][0]["text"] == "9\tline 9\n10\talpha\n11\tline 11\n12\tbeta\n13\tline 13"
+    # Past the text cap the rest come back without text, and a note says so.
+    monkeypatch.setattr("agent_runtime.capabilities.RANGE_TEXT_CHARS", 60)
+    capped = server.call("multi_search", {"searches": searches, "ranges": True, "range_text": True, "range_pad": 1})
+    assert "text" in capped["ranges"][0] and all("text" not in r for r in capped["ranges"][1:])
+    assert "range_text" in capped["note"]
+    with pytest.raises(RuntimeFault) as bad:
+        server.call("multi_search", {"searches": searches, "ranges": True, "max_ranges": 0})
+    assert bad.value.code == "invalid_arguments"
+
+
+def test_new_search_arguments_work_through_batch(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\nhit\n")
+    out = server.call("batch", {"calls": [
+        {"tool": "search", "arguments": {"query": "hit", "count": True}},
+        {"tool": "search", "arguments": {"query": "hit", "offset": 1, "max_per_file": 2}},
+        {"tool": "multi_search", "arguments": {"searches": [{"query": "hit"}], "ranges": True}}]})
+    counts, page, ranges = (call["result"] for call in sorted(out["results"], key=lambda c: c["index"]))
+    assert counts["total"] == 2 and flat(page) == [("a.txt", 2)]
+    assert ranges["ranges"] == [{"path": "a.txt", "start": 1, "end": 5, "hits": 2, "searches": [0]}]

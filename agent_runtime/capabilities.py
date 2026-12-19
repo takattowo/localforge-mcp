@@ -345,6 +345,8 @@ def _edit_diff(before: str, after: str, cap: int):
 # A capped content search keeps up to max_results matches per file and
 # this many times max_results in all, to spread the page across files.
 SEARCH_SPREAD_FACTOR = 5
+# Most characters of numbered lines multi_search range_text returns in all.
+RANGE_TEXT_CHARS = 20_000
 
 
 def _path_order(path):
@@ -2317,7 +2319,7 @@ class Capabilities:
                 pass
         return out
 
-    def multi_search(self, searches, invalid=None):
+    def multi_search(self, searches, invalid=None, ranges=False, range_pad=3, range_gap=5, max_ranges=20, range_text=False):
         """Run several independent searches in parallel within one tool call.
 
         Clients that issue one tool call per model round-trip use this to
@@ -2325,7 +2327,8 @@ class Capabilities:
         Each entry takes the same arguments as the search tool plus an
         optional label; failures are isolated per entry. invalid maps an
         entry index to its argument error (found by the server), which
-        that entry reports instead of running.
+        that entry reports instead of running. ranges merges every entry's
+        matches into ranked line ranges (see _ranges).
         """
         if not isinstance(searches, list) or not searches:
             raise RuntimeFault("invalid_arguments",
@@ -2334,6 +2337,8 @@ class Capabilities:
         if len(searches) > MAX_BATCH_SEARCHES:
             raise RuntimeFault("invalid_arguments",
                                f"multi_search accepts at most {MAX_BATCH_SEARCHES} searches")
+        if int(range_pad) < 0 or int(range_gap) < 0 or int(max_ranges) < 1:
+            raise RuntimeFault("invalid_arguments", "range_pad and range_gap must be 0 or more, max_ranges 1 or more")
         specs = []
         for index, spec in enumerate(searches):
             if not isinstance(spec, dict):
@@ -2363,7 +2368,57 @@ class Capabilities:
             futures = [pool.submit(run, index, spec) for index, spec in enumerate(specs)]
             for future in futures:
                 future.result()
+        if ranges:
+            return self._ranges(results, specs, int(range_pad), int(range_gap), int(max_ranges), bool(range_text))
         return {"results": results}
+
+    def _ranges(self, results, specs, pad, gap, most, with_text):
+        """multi_search's ranges: every match as [line - pad, end + pad], merged per file when
+        they overlap or are at most gap lines apart, ranked by how many searches hit them, then
+        hits, path and start. Entries keep only their counts and errors."""
+        spans = {}
+        for entry in results:
+            for found in entry.get("results") or []:
+                for match in found.get("matches") or []:
+                    first, last = max(1, match["line"] - pad), match.get("end_line", match["line"]) + pad
+                    spans.setdefault(found["path"], []).append((first, last, entry["index"]))
+        merged = []
+        for path, items in spans.items():
+            items.sort()
+            for first, last, index in items:
+                if merged and merged[-1]["path"] == path and first - merged[-1]["end"] <= gap:
+                    merged[-1]["end"] = max(merged[-1]["end"], last)
+                    merged[-1]["hits"] += 1
+                    merged[-1]["searches"].add(index)
+                else:
+                    merged.append({"path": path, "start": first, "end": last, "hits": 1, "searches": {index}})
+        merged.sort(key=lambda r: (-len(r["searches"]), -r["hits"], r["path"], r["start"]))
+        labels = [entry["label"] for entry in results]
+        for r in merged:
+            r["searches"] = [index if labels[index] is None else labels[index] for index in sorted(r["searches"])]
+        out = {"ranges": merged[:most], "total_ranges": len(merged),
+               "results": [{key: entry[key] for key in ("index", "label", "match_count", "error", "truncated")
+                            if key in entry and (key != "truncated" or entry[key])} for entry in results]}
+        if with_text:
+            left, files = RANGE_TEXT_CHARS, {}
+            for r in out["ranges"]:
+                if r["path"] not in files:
+                    spec = specs[next(i for i, entry in enumerate(results) if r["path"] in
+                                      {found["path"] for found in entry.get("results") or []})]
+                    try:
+                        raw = Path(self._call_cwd(spec.get("cwd")), r["path"]).read_bytes().decode("utf-8", "replace")
+                        # LF only, like the search engines; a final LF ends the last line.
+                        files[r["path"]] = [line.rstrip("\r") for line in raw.split("\n")][:-1 if raw.endswith("\n") else None]
+                    except OSError:
+                        files[r["path"]] = []
+                lines = files[r["path"]]
+                text = "\n".join(f"{n}\t{_cap_line(lines[n - 1])}" for n in range(r["start"], min(r["end"], len(lines)) + 1))
+                if len(text) > left:
+                    self._noted(out, f"range_text stops at {RANGE_TEXT_CHARS} characters: the ranges from "
+                                     f"{r['path']}:{r['start']} on come without text; read them with filesystem read.")
+                    break
+                r["text"], left = text, left - len(text)
+        return out
 
     @staticmethod
     def _rg_error(result, cap=500):
