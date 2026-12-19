@@ -29,6 +29,7 @@ Scenario keys (all optional):
          "rid_by_items": true  a pull's resultId follows its items instead of the version,
          "no_version": true  pushes carry no version,
          "quiet_changes": true  nothing is pushed for a didChange (push mode),
+         "quote": true      each message ends with the text's first line in brackets, as a type it names,
          "stale_push": true  push the previous text's set (and version) after the current one,
          "empty_first": true  push [] for the new version first,
          "push_delay": s   the current set goes out s seconds after the change}
@@ -44,17 +45,20 @@ import time
 
 _lock = threading.Lock()
 _LINT = re.compile(r"\b([EWIH])\d+\b")
+_quote = False  # lint.quote
 
 
 def lint(text):
     items = []
+    first = (text or "").split("\n")[0]
+    quoted = f" ({first})" if _quote else ""
     for n, line in enumerate((text or "").split("\n")):
         for m in _LINT.finditer(line):
             col = len(line[:m.start()].encode("utf-16-le")) // 2
             items.append({"range": {"start": {"line": n, "character": col},
                                     "end": {"line": n, "character": col + len(m.group(0))}},
                           "severity": "EWIH".index(m.group(1)) + 1, "code": m.group(0), "source": "fake",
-                          "message": f"problem {m.group(0)}"})
+                          "message": f"problem {m.group(0)}{quoted}"})
     return items
 
 
@@ -105,6 +109,7 @@ def with_jsonrpc(message):
 
 
 def main():
+    global _quote
     with open(sys.argv[1], encoding="utf-8") as f:
         sc = json.load(f)
     log_path = sc.get("log")
@@ -122,6 +127,7 @@ def main():
     time.sleep(sc.get("start_delay", 0))
     sequences = {k: list(v) for k, v in sc.get("sequences", {}).items()}
     linting = sc.get("lint") or {}
+    _quote = bool(linting.get("quote"))
     docs = {}  # uri -> {text, version, prev_text, prev_version, stale}
     count = 0
     stdin = sys.stdin.buffer

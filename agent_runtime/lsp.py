@@ -882,6 +882,12 @@ def _diag_entries(items, text):
     return out
 
 
+def _loose(entry, lines):
+    """(code, source, stripped text of its line): an error's identity once its message drifted."""
+    n = entry["line"] - 1
+    return entry["code"], entry["source"], lines[n].strip() if 0 <= n < len(lines) else ""
+
+
 def _key(path):
     return uri_key(path_to_uri(path))
 
@@ -1519,16 +1525,30 @@ class LspManager:
                         "message": ("the server is still working" if busy else "no fresh diagnostics")
                         + f" after {wait:g} s; new errors unknown"}
             # shortcut: only path's own errors count, not the ones the edit causes in other files.
-            base = Counter((e["code"], e["message"]) for e in _diag_entries(before["items"], old_text)
-                           if e["severity"] == "error")
-            errors = [e for e in _diag_entries(after["items"], new_text) if e["severity"] == "error"]
-            new = []
+            olds = [e for e in _diag_entries(before["items"], before["text"]) if e["severity"] == "error"]
+            errors = [e for e in _diag_entries(after["items"], after["text"]) if e["severity"] == "error"]
+            base = Counter((e["code"], e["message"]) for e in olds)
+            left = []
             for e in errors:  # by code and message: a line shift never makes an error new
                 if base[e["code"], e["message"]]:
                     base[e["code"], e["message"]] -= 1
                 else:
+                    left.append(e)
+            # The rest pair up by code, source and their line's stripped text: the same error, its message
+            # changed by an edit elsewhere (a type it names). An edit of that line keeps it new.
+            old_lines, new_lines = _split_lines(before["text"]), _split_lines(after["text"])
+            loose = Counter()
+            for e in olds:
+                if base[e["code"], e["message"]]:
+                    base[e["code"], e["message"]] -= 1
+                    loose[_loose(e, old_lines)] += 1
+            new = []
+            for e in left:
+                if loose[_loose(e, new_lines)]:
+                    loose[_loose(e, new_lines)] -= 1
+                else:
                     new.append({k: e[k] for k in ("line", "column", "end_line", "message", "code", "source")})
-            return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(base.values()),
+            return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(loose.values()),
                     "error_count": len(errors), "ms": ms}
         return self._run(path, 0, work)
 

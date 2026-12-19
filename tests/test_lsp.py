@@ -1759,6 +1759,16 @@ def test_check_edit_new_errors_are_a_multiset_and_line_shifts_do_not_count(manag
     assert (r["new_count"], r["fixed_count"], r["new_errors"][0]["line"]) == (1, 0, 2)
 
 
+def test_check_edit_pairs_an_error_whose_message_drifted_on_an_unchanged_line(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "type A\nE1\n")
+    m = manager({"python": lint_spec(tmp_path, quote=True)})  # messages name the first line, like a type
+    ok(m, a)
+    r = m.check_edit(a, "type A\nE1\n", "type B\nE1\n")  # an edit elsewhere changes the type E1 names
+    assert (r["status"], r["new_count"], r["fixed_count"], r["error_count"]) == ("ok", 0, 0, 1)
+    r = m.check_edit(a, "type B\nE1\n", "type C\nE1 x\n")  # its own line changed too: new
+    assert (r["status"], r["new_count"], r["fixed_count"]) == ("ok", 1, 1)
+
+
 def test_check_edit_caps_new_errors_at_20(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\nE2\n")
     m = manager({"python": lint_spec(tmp_path)})
