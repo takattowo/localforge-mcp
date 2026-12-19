@@ -5010,6 +5010,23 @@ def test_edit_checks_stay_bounded(tmp_path):
     assert _exec_entries(server) == []
 
 
+def test_edit_checks_keep_their_raw_exit_codes(tmp_path):
+    # The check is the user's own command: exit 1 fails it, even findstr's with empty stderr.
+    server = make(tmp_path, edit_checks={"*.chk": ["findstr" if os.name == "nt" else "grep", "needle", "{path}"]})
+    check = server.cap.filesystem("write", "a.chk", "hay\n")["check"]
+    assert check["ok"] is False and check["exit_code"] == 1 and check["error_type"] == "process_exit", check
+    assert server.cap.filesystem("write", "a.chk", "needle\n")["check"] == {"ok": True}
+
+
+def test_git_and_edit_checks_skip_the_idle_timeout_default(tmp_path):
+    # Silent past the 1 s default, neither is stopped: the default is for commands the agent runs.
+    nap = [sys.executable, "-c", "import time; time.sleep(1.5)", "{path}"]
+    server = make(tmp_path, idle_timeout_seconds=1, edit_checks={"*.chk": nap})
+    assert server.cap.filesystem("write", "a.chk", "x")["check"] == {"ok": True}
+    out = server.cap.git("run", ["-c", "alias.nap=!sleep 1.5", "nap"])
+    assert out["success"] and out["error_type"] is None and out["duration_ms"] >= 1400, out
+
+
 def test_execute_marks_output_past_the_process_buffer(tmp_path):
     server = make(tmp_path, process_buffer_bytes=5000)
     out = server.cap.execute([sys.executable, "-c", "import sys\nfor n in range(100): print(str(n) * 100, flush=True)"])

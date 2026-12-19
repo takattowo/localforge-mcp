@@ -1897,8 +1897,9 @@ class Capabilities:
         try:
             # kill_on_timeout: a check must never outlive its timeout.
             # The file's own folder, not the shared runtime cwd: a linter there finds that repo's config.
+            # The user's own command: its exit code counts as is, and no idle_timeout default.
             run = self.execute(command, cwd=str(target.parent), timeout=self.cfg.edit_check_timeout_seconds,
-                               kill_on_timeout=True)
+                               kill_on_timeout=True, idle_timeout=0, raw_exit=True)
         except RuntimeFault as e:
             result["check"] = {"ok": False, "command": command, "error": e.message}
             return
@@ -2626,9 +2627,10 @@ class Capabilities:
         # core.quotepath=false: show non-ASCII paths as themselves, not
         # octal escapes like "f\303\251.txt".
         # kill_on_timeout: a git command must not linger in the background.
+        # No idle_timeout default either: that is for commands the agent runs.
         # The presets only read: no optional locks for them.
         return self._noted(self.execute([_git_program(), "-c", "core.quotepath=false", "-C", str(work)] + subcommand + ([] if action == "run" else list(args or [])), cwd=str(work),
-                                        env=git_environment(self.cfg, action != "run"), kill_on_timeout=True), ignored)
+                                        env=git_environment(self.cfg, action != "run"), kill_on_timeout=True, idle_timeout=0), ignored)
 
     def _diff_untracked(self, work, args):
         """git diff that also shows untracked files as added.
@@ -2834,7 +2836,8 @@ class Capabilities:
         return shown, full_cut or shown_cut, path
 
     def execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
-                kill_on_timeout=False, cancel=None, idle_timeout=None):
+                kill_on_timeout=False, cancel=None, idle_timeout=None, raw_exit=False):
+        # raw_exit: every nonzero exit code fails, even one harmless_exit has a note for.
         work = self.paths.resolve(cwd or ".", cwd=self.cwd, access="read", must_exist=True)
         command = coerce_command(command)
         stdin_bytes = None
@@ -2948,7 +2951,7 @@ class Capabilities:
         and_or_failed = (shell and isinstance(command, str) and ("&&" in command or "||" in command)
                          and "InvalidEndOfLine" in err)
         # rg finding nothing, robocopy copying: a nonzero code that is no failure.
-        note = harmless_exit(command, proc.returncode, not err.strip()) if error_type == "process_exit" else None
+        note = harmless_exit(command, proc.returncode, not err.strip()) if error_type == "process_exit" and not raw_exit else None
         if note:
             error_type = None
         if not out and not err and error_type not in (None, "backgrounded"):
