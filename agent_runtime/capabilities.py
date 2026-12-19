@@ -388,19 +388,24 @@ def _mtime(path):
 
 def _file_lines(path, windows):
     """{line number: text} for the lines inside windows, sorted (first, last) pairs (1-based), LF only like
-    the search engines; keeps no other line and reads no further than the last window. None when the file
-    can't be read."""
+    the search engines, without a UTF-8 byte order mark; keeps no other line and reads no further than the
+    last window. None when the file can't be read or is binary (a NUL in its first 8 KB, as the engines see it)."""
     lines, windows = {}, iter(windows)
     first, last = next(windows, (1, 0))
     try:
         with open(path, "rb") as handle:
+            head = handle.read(8192)
+            if b"\0" in head:
+                return None
+            handle.seek(len(codecs.BOM_UTF8) if head.startswith(codecs.BOM_UTF8) else 0)
             for number, raw in enumerate(handle, 1):
                 while number > last:
                     first, last = next(windows, (None, None))
                     if first is None:
                         return lines
                 if number >= first:
-                    lines[number] = raw.rstrip(b"\n").decode("utf-8", "replace").rstrip("\r")
+                    line = raw.rstrip(b"\n").decode("utf-8", "replace")
+                    lines[number] = line[:-1] if line.endswith("\r") else line
     except OSError:
         return None
     return lines
@@ -2496,7 +2501,7 @@ class Capabilities:
                     r["end"] = r["start"] + len(lines) - 1  # the file may end before the padding does
             if bare:
                 out = self._noted(out, f"{bare} of the ranges came back without text (range_text holds about "
-                                       f"{RANGE_TEXT_CHARS} characters in all, or the file could not be read); "
+                                       f"{RANGE_TEXT_CHARS} characters in all, or the file could not be read or is binary); "
                                        "read those with filesystem read.")
         return out
 

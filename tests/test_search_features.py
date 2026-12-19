@@ -156,7 +156,7 @@ def test_line_end_anchor_matches_on_crlf_files(tmp_path, request, engine):
 
 
 @ENGINES
-def test_max_per_file_flags_the_file_the_spread_limit_stops_in(tmp_path, request, engine):
+def test_max_per_file_flags_the_file_the_spread_limit_stops_in(tmp_path, request, engine, monkeypatch):
     # 6 x 7 + 3 = 45 kept before c.txt; the spread limit (10 x 5 = 50) stops after 5 of its 12.
     pick(request, engine)
     server = make(tmp_path)
@@ -164,6 +164,15 @@ def test_max_per_file_flags_the_file_the_spread_limit_stops_in(tmp_path, request
         (tmp_path / f"a{n}.txt").write_text("hit\n" * 7)
     (tmp_path / "b.txt").write_text("hit\n" * 3)
     (tmp_path / "c.txt").write_text("hit\n" * 12)
+    # The Python engine reads files in os.walk order: sorted here, so c.txt comes last on any filesystem.
+    # (Not offset 0: that pages in path order, with no spread limit to stop at.)
+    walk = os.walk
+
+    def sorted_walk(top, *args, **kwargs):
+        for folder, dirs, files in walk(top, *args, **kwargs):
+            dirs.sort()
+            yield folder, dirs, sorted(files)
+    monkeypatch.setattr(os, "walk", sorted_walk)
     out = server.call("search", {"query": "hit", "max_per_file": 7, "max_results": 10})
     flags = {e["path"]: e.get("more_in_file", False) for e in out["results"]}
     assert flags["c.txt"] is True and not any(flags[p] for p in flags if p != "c.txt"), flags
@@ -201,6 +210,19 @@ def test_multiline_match_is_a_block_of_consecutive_lines(tmp_path, request, engi
     (tmp_path / "a.txt").write_bytes(b"start\nend\nx\nstart\nend\n")
     assert blocks() == ([(1, 2), (4, 5)], None) and blocks(max_per_file=1) == ([(1, 2)], True)
     assert server.call("search", {**args, "count": True})["total"] == 2
+
+
+@ENGINES
+def test_multiline_offset_page_keeps_the_previous_block_as_before_context(tmp_path, request, engine):
+    # The first block is off the page, but its last line is still the second block's context.
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"start\nend\nx\nstart\nend\ny\n")
+    out = server.call("search", {"query": "start.*?end", "fixed_string": False, "multiline": True,
+                                 "offset": 1, "context_lines": 2})
+    (second,) = out["results"][0]["matches"]
+    assert (second["line"], second["end_line"], second["before"], second["after"]) == (
+        4, 5, ["2\tend", "3\tx"], ["6\ty"]), second
 
 
 @ENGINES
@@ -377,6 +399,30 @@ def test_range_text_leaves_out_a_file_gone_since_the_search(tmp_path, monkeypatc
         (tmp_path / "b.txt").unlink()
         return out
     monkeypatch.setattr(Capabilities, "search", then_gone)
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True})
+    texts = {Path(r["path"]).name: r.get("text") for r in out["ranges"]}
+    assert texts == {"a.txt": "1\thit", "b.txt": None} and "1 of the ranges came back without text" in out["note"]
+
+
+def test_range_text_drops_a_byte_order_mark_and_one_cr(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"\xef\xbb\xbfhit\r\r\nx\r\n")
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
+                                       "range_pad": 1})
+    assert out["ranges"][0]["text"] == "1\thit\r\n2\tx", out
+
+
+def test_range_text_leaves_out_a_binary_file(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n")
+    (tmp_path / "b.txt").write_text("hit\n")
+    search = Capabilities.search
+
+    def then_binary(self, **kwargs):
+        out = search(self, **kwargs)
+        (tmp_path / "b.txt").write_bytes(b"hit\n\0\x01\x02\n")
+        return out
+    monkeypatch.setattr(Capabilities, "search", then_binary)
     out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True})
     texts = {Path(r["path"]).name: r.get("text") for r in out["ranges"]}
     assert texts == {"a.txt": "1\thit", "b.txt": None} and "1 of the ranges came back without text" in out["note"]

@@ -481,7 +481,7 @@ SCHEMAS = {
         "range_pad": {"type": "integer", "description": "Lines around each match in a range, default 3."},
         "range_gap": {"type": "integer", "description": "Ranges in one file with this many lines between them or fewer merge, default 5."},
         "max_ranges": {"type": "integer", "description": "Most ranges returned, default 20."},
-        "range_text": {"type": "boolean", "description": "Add each range's numbered lines ('N<TAB>line') as text (a range that gets text has its end cut to the file's last line), about 20000 characters in all: a range that doesn't fit, or whose file can't be read any more, comes without text, a note counts those, and smaller ones after it still get theirs."},
+        "range_text": {"type": "boolean", "description": "Add each range's numbered lines ('N<TAB>line') as text (a range that gets text has its end cut to the file's last line), about 20000 characters in all: a range that doesn't fit, or whose file can't be read any more or is binary (a NUL in its first 8 KB), comes without text, a note counts those, and smaller ones after it still get theirs."},
         }, "required": ["searches"]},
     "batch": {"type": "object", "properties": {
         "calls": {"type": "array", "minItems": 1, "maxItems": 16,
