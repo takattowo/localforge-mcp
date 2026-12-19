@@ -180,18 +180,24 @@ def path_to_uri(path):
     return Path(path).resolve().as_uri()
 
 
-def uri_key(uri):
-    """A file URI as a comparable path: servers answer with file:///d%3A/... for file:///D:/..."""
+def uri_to_path(uri):
+    """A file URI's path with its case kept (drive letter upper-cased), or None for other schemes."""
     parts = urlsplit(uri)
     if parts.scheme != "file":
-        return uri
+        return None
     path = unquote(parts.path)
     if os.name == "nt":
         if re.match(r"/[A-Za-z]:", path):
-            path = path[1:]
+            path = path[1].upper() + path[2:]
         if parts.netloc:
             path = f"//{parts.netloc}{path}"
-    return os.path.normcase(os.path.normpath(path))
+    return os.path.normpath(path)
+
+
+def uri_key(uri):
+    """A file URI as a comparable path: servers answer with file:///d%3A/... for file:///D:/..."""
+    path = uri_to_path(uri)
+    return uri if path is None else os.path.normcase(path)
 
 
 def utf16_column(line_text, char_index):
@@ -643,6 +649,74 @@ class LspInputError(ValueError):
     """A request refused before any server is asked: bad position, missing file, nothing to pick a server."""
 
 
+MAX_LOCATIONS = 100
+
+
+def _split_lines(text):
+    return re.split(r"\r\n|\r|\n", text)  # LSP's line ends; str.splitlines also splits on \f, \x1c and more
+
+
+def _position(text, line, symbol=None, column=None, occurrence=1):
+    """The LSP position of 1-based line and a symbol on it or a 1-based column, else LspInputError."""
+    lines = _split_lines(text)
+    if not isinstance(line, int) or not 1 <= line <= len(lines):
+        raise LspInputError(f"line {line} is out of range: the file has {len(lines)} lines")
+    line_text = lines[line - 1]
+    shown = repr(line_text.strip()[:120])
+    if symbol:
+        index = find_symbol(line_text, symbol, occurrence)
+        if index is None:
+            nth = f" (occurrence {occurrence})" if occurrence != 1 else ""
+            raise LspInputError(f"{symbol!r}{nth} is not on line {line}: {shown}")
+    elif column is not None:
+        if not isinstance(column, int) or not 1 <= column <= len(line_text) + 1:
+            raise LspInputError(f"column {column} is out of range on line {line}: {shown}")
+        index = column - 1
+    else:
+        raise LspInputError("give a symbol on the line or a column")
+    return {"line": line - 1, "character": utf16_column(line_text, index)}
+
+
+def _line_reader():
+    """line(path, n) -> the 0-based line n of path from disk or None; each file is read once."""
+    cache = {}
+
+    def line(path, n):
+        if path not in cache:
+            try:
+                cache[path] = _split_lines(Path(path).read_bytes().decode("utf-8-sig", "replace"))
+            except OSError:
+                cache[path] = None
+        lines = cache[path]
+        return lines[n] if lines is not None and 0 <= n < len(lines) else None
+    return line
+
+
+def _place(uri, position, line_of):
+    """{path, line, column, preview}: 1-based, column in characters, preview the target line from disk."""
+    path = uri_to_path(uri)
+    line, character = position.get("line", 0), position.get("character", 0)
+    text = line_of(path, line) if path else None
+    if text is None:
+        return {"path": path or uri, "line": line + 1, "column": character + 1, "preview": None}
+    return {"path": path, "line": line + 1, "column": char_index(text, character) + 1,
+            "preview": text.strip()[:200]}
+
+
+def _locations(result, line_of):
+    """Location, Location[] or LocationLink[] as places: deduplicated, sorted, at most MAX_LOCATIONS."""
+    items = result if isinstance(result, list) else [result] if result else []
+    seen = {}
+    for item in items:
+        uri = item.get("targetUri") or item.get("uri")
+        where = item.get("targetSelectionRange") or item.get("targetRange") or item.get("range") or {}
+        if uri:
+            place = _place(uri, where.get("start") or {}, line_of)
+            seen.setdefault((place["path"], place["line"], place["column"]), place)
+    places = sorted(seen.values(), key=lambda p: (p["path"], p["line"], p["column"]))
+    return {"locations": places[:MAX_LOCATIONS], "total": len(places), "truncated": len(places) > MAX_LOCATIONS}
+
+
 def _key(path):
     return uri_key(path_to_uri(path))
 
@@ -948,3 +1022,37 @@ class LspManager:
             result.update(status="timeout" if e.kind == "timeout" else "error", message=e.message)
         s.last_used = self.clock()
         return result
+
+    def _request(self, s, method, params):
+        """method on s's server within the spec's query_timeout; a ContentModified reply is retried once."""
+        for attempt in (1, 2):
+            client = s.client
+            if client is None:
+                raise LspError("dead", "the server stopped")
+            try:
+                return client.request(method, params, s.spec.query_timeout)
+            except LspError as e:
+                if attempt == 2 or e.kind != "error" or e.code != -32801:
+                    raise
+
+    def _query(self, path, wait, text, method, params, shape):
+        """Sync path, send method with params plus its textDocument, return shape(reply) as result fields."""
+        def work(s, text):
+            self._push(s, path, text, True)
+            return shape(self._request(s, method, {"textDocument": {"uri": path_to_uri(path)}, **params}))
+        return self._run(path, wait, text, work)
+
+    def _locate(self, method, path, line, symbol, column, occurrence, wait, **extra):
+        text = self._read(path)
+        params = {"position": _position(text, line, symbol, column, occurrence), **extra}
+        return self._query(path, wait, text, method, params, lambda reply: _locations(reply, _line_reader()))
+
+    def definition(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
+        return self._locate("textDocument/definition", path, line, symbol, column, occurrence, wait)
+
+    def implementations(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
+        return self._locate("textDocument/implementation", path, line, symbol, column, occurrence, wait)
+
+    def references(self, path, line, *, symbol=None, column=None, occurrence=1, include_declaration=False, wait=0):
+        return self._locate("textDocument/references", path, line, symbol, column, occurrence, wait,
+                            context={"includeDeclaration": include_declaration})

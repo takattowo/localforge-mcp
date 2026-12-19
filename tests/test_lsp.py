@@ -729,3 +729,96 @@ def test_deleted_file_is_closed_and_refused(manager, tmp_path):
         m.sync(f)
     wait_until(lambda: logged(tmp_path, "textDocument/didClose"))
     assert m.document(f) is None
+
+
+# --- operations ---
+
+def rng(line, char, end=None):
+    return {"start": {"line": line, "character": char},
+            "end": {"line": line, "character": char + 1 if end is None else end}}
+
+
+def test_position_from_symbol_occurrence_or_column(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path)})
+    f = touch(tmp_path / "a.py", "x = 1\ns = '😀' + foo(foo)\n")
+    ok(m, f)
+    for kw in ({"symbol": "foo"}, {"symbol": "foo", "occurrence": 2}, {"column": 3}):
+        assert m.definition(f, 2, **kw)["status"] == "ok"
+    sent = [e["params"] for e in logged(tmp_path, "textDocument/definition")]
+    # the emoji is two UTF-16 units: foo at str index 10 is UTF-16 column 11
+    assert [p["position"] for p in sent] == [
+        {"line": 1, "character": 11}, {"line": 1, "character": 15}, {"line": 1, "character": 2}]
+    assert sent[0]["textDocument"] == {"uri": lsp.path_to_uri(f)}
+
+
+def test_position_refusals_name_the_line(manager, tmp_path):
+    m = manager({"python": missing_spec()})
+    f = touch(tmp_path / "a.py", "x = 1\n" + "y" * 300 + "\n")
+    for kw, words in [({"symbol": "foo"}, "'x = 1'"), ({}, "symbol"), ({"column": 9}, "column 9"),
+                      ({"symbol": "x", "occurrence": 2}, "occurrence 2")]:
+        with pytest.raises(lsp.LspInputError, match=words):
+            m.definition(f, 1, **kw)
+    with pytest.raises(lsp.LspInputError, match="line 9"):
+        m.definition(f, 9, symbol="x")
+    with pytest.raises(lsp.LspInputError) as e:
+        m.definition(f, 2, symbol="z")
+    assert "y" * 120 in str(e.value) and "y" * 121 not in str(e.value)
+
+
+def test_locations_links_dedupe_sort_and_preview(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "foo\n")
+    b = touch(tmp_path / "b.py", "def 😀f(): pass\n    target_here = 1\n")
+    ub = lsp.path_to_uri(b)
+    m = manager({"python": fake_spec(tmp_path, responses={
+        "textDocument/definition": [
+            {"uri": ub, "range": rng(1, 4)},
+            {"targetUri": ub, "targetRange": rng(0, 0, 15), "targetSelectionRange": rng(0, 6)},
+            {"uri": ub, "range": rng(1, 4)},
+            {"uri": "untitled:Untitled-1", "range": rng(2, 3)},
+            {"uri": lsp.path_to_uri(a), "range": rng(0, 0)}],
+        "textDocument/implementation": {"uri": ub, "range": rng(1, 4)}})})
+    ok(m, a)
+    r = m.definition(a, 1, symbol="foo")
+    assert (r["status"], r["language"], r["root"], r["total"], r["truncated"]) == (
+        "ok", "python", real(tmp_path), 4, False)
+    target = {"path": real(b), "line": 2, "column": 5, "preview": "target_here = 1"}
+    assert r["locations"] == [
+        {"path": real(a), "line": 1, "column": 1, "preview": "foo"},
+        {"path": real(b), "line": 1, "column": 6, "preview": "def 😀f(): pass"},  # UTF-16 6 is str index 5
+        target,
+        {"path": "untitled:Untitled-1", "line": 3, "column": 4, "preview": None}]
+    assert m.implementations(a, 1, symbol="foo")["locations"] == [target]
+
+
+def test_references_cap_and_include_declaration(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "foo\n" * 105)
+    refs = [{"uri": lsp.path_to_uri(a), "range": rng(i, 0)} for i in reversed(range(105))]
+    m = manager({"python": fake_spec(tmp_path, responses={"textDocument/references": refs})})
+    ok(m, a)
+    r = m.references(a, 1, symbol="foo")
+    assert (r["total"], r["truncated"], len(r["locations"])) == (105, True, 100)
+    assert [p["line"] for p in r["locations"]] == list(range(1, 101))
+    assert logged(tmp_path, "textDocument/references")[0]["params"]["context"] == {"includeDeclaration": False}
+
+
+def test_content_modified_is_retried_once(manager, tmp_path):
+    modified = {"$error": {"code": -32801, "message": "content modified"}}
+    a = touch(tmp_path / "a.py", "foo\n")
+    loc = {"uri": lsp.path_to_uri(a), "range": rng(0, 0)}
+    m = manager({"python": fake_spec(tmp_path, sequences={
+        "textDocument/definition": [modified, [loc], modified, modified]})})
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["total"] == 1
+    r = m.definition(a, 1, symbol="foo")
+    assert r["status"] == "error" and "content modified" in r["message"]
+    assert len(logged(tmp_path, "textDocument/definition")) == 4
+
+
+def test_slow_reply_is_a_timeout_status(manager, tmp_path):
+    spec = fake_spec(tmp_path, delays={"textDocument/definition": 1})
+    spec.query_timeout = 0.2
+    m = manager({"python": spec})
+    a = touch(tmp_path / "a.py", "foo\n")
+    ok(m, a)
+    r = m.definition(a, 1, symbol="foo")
+    assert r["status"] == "timeout" and "definition" in r["message"]

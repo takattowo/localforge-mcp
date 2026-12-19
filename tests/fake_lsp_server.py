@@ -10,7 +10,8 @@ Scenario keys (all optional):
   after_initialized: messages sent after initialized. One with an "id" is a request to the client.
   send_on: {method: [messages]} sent when that method arrives, before its answer. In them, the strings
            "$uri" and "$version" become the received params.textDocument.uri / .version.
-  responses: {method: result}; sequences: {method: [result, ...]} answered in order, the last repeats.
+  responses: {method: result}; sequences: {method: [result, ...]} answered in order, the last repeats;
+             an item {"$error": {code, message}} answers with that error.
   errors: {method: {"code", "message"}}.
   delays: {method: seconds} before answering (other messages go on meanwhile).
   crash_after: exit with code 3, unanswered, on receiving message number crash_after + 1.
@@ -124,7 +125,11 @@ def main():
                                "serverInfo": {"name": "fake-lsp"}}
         elif method in sequences:
             seq = sequences[method]
-            reply["result"] = seq.pop(0) if len(seq) > 1 else seq[0]
+            item = seq.pop(0) if len(seq) > 1 else seq[0]
+            if isinstance(item, dict) and "$error" in item:
+                reply["error"] = item["$error"]
+            else:
+                reply["result"] = item
         else:
             reply["result"] = sc.get("responses", {}).get(method)
         delay = sc.get("delays", {}).get(method, 0)
