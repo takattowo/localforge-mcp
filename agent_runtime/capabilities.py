@@ -1706,14 +1706,22 @@ class Capabilities:
 
                 def run():
                     return store.undo(target)
-            result = self._run_locked(find, run)
+            existed = {}  # each file's existence just before the restore, for the language servers
+
+            def tracked(run=run):
+                if self.lsp.existing() is not None:
+                    existed.update((str(p), os.path.exists(p)) for p in find())
+                return run()
+            result = self._run_locked(find, tracked)
         except CheckpointError as e:
             for p in e.restored:
                 self._remember(p)  # what it put back before it failed
+            self.lsp.restored(e.restored, existed)
             data = {"restored": e.restored, "undo_group": e.undo_group} if e.undo_group else None
             raise RuntimeFault(e.code, e.message, data) from e
         for item in result["restored"]:
             self._remember(item["path"])
+        self.lsp.restored([item["path"] for item in result["restored"] if item["result"] != "unchanged"], existed)
         return result
 
     def _run_locked(self, find, run):

@@ -404,3 +404,35 @@ def test_no_walk_without_a_manager_and_no_failure_from_one(lsp_server, monkeypat
     monkeypatch.setattr(m, "files_changed", lambda changes: 1 / 0)
     r = fs(server, "move", tl.touch(ws / "a.py"), destination=str(ws / "b.py"))
     assert r["lsp"]["status"] == "error" and (ws / "b.py").exists()
+
+
+# --- checkpoint restore and undo tell the servers too (D5) ---
+
+@pytest.mark.lsp
+def test_undo_and_restore_tell_the_servers_what_they_wrote_and_sync_open_files(lsp_server, tmp_path, monkeypatch):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py", "x = 1\n")
+    started(server, a)  # a is open
+    seen = spy(server, ws, monkeypatch)
+    edit(server, "write", a, new="x = E1\n")
+    made = edit(server, "write", ws / "b.py", new="y = 1\n")
+    seen.clear()
+    r = fs(server, "undo", a)
+    assert seen == [[("a.py", 2)]] and "lsp" not in r
+    tl.wait_until(lambda: [e for e in tl.logged(tmp_path, "textDocument/didChange")
+                           if e["params"]["contentChanges"][0]["text"] == "x = 1\n"])  # the open a was synced
+    r = server.call("filesystem", {"action": "restore", "checkpoint": made["checkpoint"]})
+    assert seen[1:] == [[("b.py", 3)]] and "lsp" not in r and not (ws / "b.py").exists()
+    r = fs(server, "undo", ws / "b.py")  # undoes the restore: b is back
+    assert seen[2:] == [[("b.py", 1)]] and (ws / "b.py").exists()
+
+
+@pytest.mark.lsp
+def test_a_restore_never_fails_on_the_servers(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py")
+    m = server.cap.lsp.manager()
+    edit(server, "write", a, new="x = 2\n")
+    monkeypatch.setattr(m, "files_changed", lambda changes: 1 / 0)
+    r = fs(server, "undo", a)
+    assert r["restored"][0]["result"] == "written" and a.read_text() == "x = 1\n"

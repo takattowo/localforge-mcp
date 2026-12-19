@@ -139,6 +139,23 @@ class LspBridge:
             return f"language servers may be stale for {added or gone}; call lsp restart."
         return None
 
+    def restored(self, paths, existed):
+        """After a checkpoint restore or undo wrote paths: files_changed with each kind from the file's existence
+        before (existed: str(path) -> bool) and after, then sync the open ones. No block; never raises."""
+        m = self._manager
+        if m is None:
+            return
+        try:
+            changes = [(Path(p), (2 if existed.get(str(p), True) else 1) if Path(p).exists() else 3)
+                       for p in paths if self.wants(p)]
+            if changes:
+                m.files_changed(changes)
+                for p, kind in changes:
+                    if kind != 3 and m.document(p) is not None:
+                        m.sync(p)
+        except Exception:  # noqa: BLE001 - the restore stands; a later call or restart catches the servers up
+            pass
+
     def before(self, path):
         """Just before a write of path: what after_edit needs, or None when no server serves path."""
         if not self.wants(path):
