@@ -666,6 +666,8 @@ class CheckpointStore:
         try:
             with os.fdopen(fd, "wb") as out:
                 got, _ = _copy_hashed(blob, out)
+                out.flush()
+                os.fsync(out.fileno())  # whole on disk before it replaces the file: a power cut can't truncate it
             if got != sha256:
                 raise CheckpointError("blob_corrupt", f"The backup of {dest} is damaged (its content no longer "
                                       "matches its sha256); that file was left as it is")

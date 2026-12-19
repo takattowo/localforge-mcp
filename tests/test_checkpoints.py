@@ -483,6 +483,28 @@ def test_a_prune_between_picking_a_restore_target_and_writing_it_waits(tmp_path,
     store.close()
 
 
+def test_a_restore_flushes_the_file_to_disk_before_it_replaces_the_old_one(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"seventeen bytes!!")
+    edit(store, f, b"v2")
+    events, fsync, replace = [], os.fsync, os.replace
+
+    def synced(fd):
+        events.append(("fsync", os.fstat(fd).st_size))
+        return fsync(fd)
+
+    def replaced(src, dst):
+        events.append(("replace", os.fspath(dst)))
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", synced)
+    monkeypatch.setattr(os, "replace", replaced)
+    store.undo(f)
+    assert f.read_bytes() == b"seventeen bytes!!"
+    at = events.index(("replace", str(f)))
+    assert events[at - 1] == ("fsync", 17)  # a power cut can't leave a truncated file in its place
+
+
 def test_undo_after_a_restore_undoes_the_restore_then_steps_back(store, work):
     f = work / "a.txt"
     f.write_bytes(b"v0")
