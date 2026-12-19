@@ -34,6 +34,7 @@ MAX_MEMBER_BYTES = 50 * 1024 * 1024  # largest uncompressed zip member we read
 MIN_CHARS = 100                      # smallest max_chars; room for a marker plus text
 TIME_BUDGET_SECONDS = 10             # a call stops between pages once it has run this long
 HEADER_CHARS, HEADER_LINES = 300, 6  # a docx header/footer line's length, and how many come before page 1
+MAX_HEADER_PARTS = 24                # distinct header/footer parts read from one docx
 _clock = time.monotonic              # tests swap in a fake clock
 
 
@@ -439,6 +440,10 @@ def _header_lines(zf, sects, bad):
     """"[header] ..." and "[footer] ..." lines from the parts the sectPrs name, each distinct text once.
     shortcut: every field result is dropped (PAGE and NUMPAGES, but also DATE or STYLEREF)."""
     lines = []
+    refs = [(kind, _attr(ref, "id")) for s in sects for ref in s
+            for kind in [{"headerReference": "header", "footerReference": "footer"}.get(_local(ref))] if kind]
+    if not refs:  # nothing to read: the rels part may be damaged without costing a note
+        return lines
     try:
         rels = _rels(zf, "word/document.xml")
     except OSError:
@@ -447,10 +452,12 @@ def _header_lines(zf, sects, bad):
         bad.append("headers couldn't be read")
         return lines
     parts, seen = {}, set()  # parts: (kind, part) once each, in order: sections often share one header
-    for ref in (r for s in sects for r in s):
-        kind = {"headerReference": "header", "footerReference": "footer"}.get(_local(ref))
-        rel = rels.get(_attr(ref, "id")) if kind else None
-        if rel is not None:
+    for kind, rid in refs:
+        rel = rels.get(rid)
+        if rel is not None and (kind, rel[1]) not in parts:
+            if len(parts) == MAX_HEADER_PARTS:  # each part costs a parse: 100 big ones took seconds
+                bad.append("more headers not read")
+                break
             parts[(kind, rel[1])] = None
     for kind, part in parts:
         try:
@@ -478,9 +485,9 @@ def _docx(path, stack):
     _docx_walk(root, out)
     pages = out.finish()
     empty = [not p.strip() for p in pages]  # the body's own text, before header lines and notes
-    first = []  # header parts that couldn't be read: noted on page 1, where their lines go
-    head = _header_lines(zf, sects, first)
-    first = list(dict.fromkeys(first))
+    head_notes = []  # header parts that couldn't be read: noted on page 1, where their lines go
+    head = _header_lines(zf, sects, head_notes)
+    head_notes = list(dict.fromkeys(head_notes))
     if head:  # once, before page 1
         pages[0] = "\n".join(head + ([pages[0]] if pages[0] else []))
     bad = []  # footnotes or endnotes that couldn't be read: noted on the last page; the body still is
@@ -494,7 +501,7 @@ def _docx(path, stack):
             bad.append(f"{heading} couldn't be read")
 
     def get(n):
-        notes = ([f"page {n} has no text"] if empty[n - 1] else []) + (first if n == 1 else []) + (
+        notes = ([f"page {n} has no text"] if empty[n - 1] else []) + (head_notes if n == 1 else []) + (
             bad if n == len(pages) else [])
         return f"--- page {n} ---", pages[n - 1], "; ".join(notes) or None
     return len(pages), get

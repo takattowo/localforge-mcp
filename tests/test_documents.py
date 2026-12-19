@@ -487,6 +487,24 @@ def test_docx_unreadable_rels_part_still_reads_the_body(tmp_path, rels):
     assert r["text"] == "--- page 1 ---\nbody text" and r["notes"] == ["headers couldn't be read"]
 
 
+def test_docx_unreadable_rels_part_is_not_read_when_no_header_is_named(tmp_path, monkeypatch):
+    read, real = [], documents._xml
+    monkeypatch.setattr(documents, "_xml", lambda zf, name: read.append(name) or real(zf, name))
+    r = extract(hdr_docx(tmp_path, wp("body text") + "<w:sectPr/>", {}, rels="<Relationships"))
+    assert r["text"] == "--- page 1 ---\nbody text" and r["notes"] == []
+    assert "word/_rels/document.xml.rels" not in read
+
+
+def test_docx_reads_at_most_24_distinct_header_parts(tmp_path, monkeypatch):
+    parts = {f"h{i}": ("header", wp(f"H{i}")) for i in range(30)}
+    sect = "<w:sectPr>" + "".join(hdr_ref(rid) for rid in parts) + "</w:sectPr>"
+    read, real = [], documents._xml
+    monkeypatch.setattr(documents, "_xml", lambda zf, name: read.append(name) or real(zf, name))
+    r = extract(hdr_docx(tmp_path, wp("body") + sect, parts))
+    assert len([n for n in read if re.fullmatch(r"word/h\d+\.xml", n)]) == 24
+    assert r["notes"] == ["more headers not read"]
+
+
 def test_docx_deep_header_gives_a_note_and_the_body(tmp_path):
     deep = "<w:sdt><w:sdtContent>" * 3000 + wp("deep") + "</w:sdtContent></w:sdt>" * 3000
     body = wp("body text") + f"<w:sectPr>{hdr_ref('rId1')}</w:sectPr>"
@@ -497,8 +515,8 @@ def test_docx_deep_header_gives_a_note_and_the_body(tmp_path):
 def test_docx_shared_header_is_parsed_once_and_missing_parts_noted_once(tmp_path, monkeypatch):
     sect = f'<w:sectPr><w:type w:val="continuous"/>{hdr_ref("rId1")}</w:sectPr>'
     body = "".join(wp(f"s{i}", extra=sect) for i in range(200))
-    body += '<w:sectPr><w:type w:val="continuous"/>' + "".join(hdr_ref(f"m{i}", "footer") for i in range(40))
-    parts = {"rId1": ("header", wp("Shared")), **{f"m{i}": ("footer", None) for i in range(40)}}
+    body += '<w:sectPr><w:type w:val="continuous"/>' + "".join(hdr_ref(f"m{i}", "footer") for i in range(20))
+    parts = {"rId1": ("header", wp("Shared")), **{f"m{i}": ("footer", None) for i in range(20)}}
     read, real = [], documents._xml
     monkeypatch.setattr(documents, "_xml", lambda zf, name: read.append(name) or real(zf, name))
     r = extract(hdr_docx(tmp_path, body + "</w:sectPr>", parts))
