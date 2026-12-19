@@ -143,13 +143,20 @@ def test_cut_preview_of_a_document_read_has_no_next_page(tmp_path):
     assert "next_page" not in fitted and fitted["truncated"] is True
 
 
-def test_big_pdf_is_refused_and_pypdf_warnings_are_quiet(tmp_path, monkeypatch):
+def test_big_pdf_is_refused(tmp_path, monkeypatch):
     server = make(tmp_path)
     pdf = make_pdf(tmp_path / "a.pdf", ["x"])
-    monkeypatch.setattr(logging.getLogger("pypdf"), "level", logging.NOTSET)
-    read(server, make_docx(tmp_path, wp("x")))
-    assert logging.getLogger("pypdf").level == logging.ERROR
     monkeypatch.setattr(capabilities, "MAX_PDF_BYTES", 10)
     with pytest.raises(RuntimeFault) as e:
         read(server, pdf)
     assert e.value.code == "unsupported" and "too big" in e.value.message
+
+
+def test_pypdf_warnings_are_quiet_for_pdf_reads_only(tmp_path, monkeypatch):
+    pytest.importorskip("pypdf")
+    server = make(tmp_path)
+    monkeypatch.setattr(logging.getLogger("pypdf"), "level", logging.NOTSET)
+    read(server, make_docx(tmp_path, wp("x")))
+    assert logging.getLogger("pypdf").level == logging.NOTSET
+    read(server, make_pdf(tmp_path / "a.pdf", ["x"]))
+    assert logging.getLogger("pypdf").level == logging.ERROR

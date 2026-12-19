@@ -2011,7 +2011,8 @@ class Capabilities:
             if kind == "pdf" and size > MAX_PDF_BYTES:
                 raise documents.DocumentError("unsupported", f"{target} is over {MAX_PDF_BYTES // 2**20} MB, "
                                                              "too big to read as a PDF")
-            logging.getLogger("pypdf").setLevel(logging.ERROR)  # fontTools and the like warn on many PDFs
+            if kind == "pdf":
+                logging.getLogger("pypdf").setLevel(logging.ERROR)  # pypdf warns about harmless quirks in many PDFs
             # max_read_chars may be as low as 64; a document needs room for a page marker.
             cap = max(documents.MIN_CHARS, int(self.cfg.max_read_chars))
             r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0),
