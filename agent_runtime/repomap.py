@@ -473,8 +473,20 @@ def _name_weight(name):
     return w * 0.1 if name.startswith("_") else w
 
 
-_TESTY = re.compile(r"(?:^|/)(?:tests?|__tests__|specs?)/|(?:^|/)test_[^/]*$|[._]tests?\.[^/]+$|Tests?\.[^/.]+$|[._]spec\.[^/]+$")
-TEST_WEIGHT = 0.2     # test files get a smaller share of the teleport vector
+_TESTY = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|specs?|__mocks__|cypress|testdata)/|(?:^|/)[^/]*\.(?:tests?|unittests|integrationtests)/"
+    r"|(?:^|/)test_[^/]*$|[._]tests?\.[^/]+$|(?-i:Tests?)\.[^/.]+$|[._]spec\.[^/]+$"
+    r"|(?:^|/)conftest\.py$|test(?:helper|util)[^/]*$", re.I)
+_GENERATED = re.compile(
+    r"\.designer\.cs$|\.g(?:\.i)?\.cs$|\.generated\.[^/]+$|(?:^|/)migrations/|_pb2(?:_grpc)?\.py$|\.pb\.go$|\.d\.ts$", re.I)
+# entry points get ENTRY_WEIGHT of the teleport vector: main.go, Program.cs, app.py, index.ts at depth 0 or 1
+_ENTRY = re.compile(r"(?:^|/)(?:main|program|startup|app|server|cli|__main__)\.[^/.]+$|^(?:[^/]+/)?index\.[^/.]+$", re.I)
+TEST_WEIGHT = 0.2     # test and generated files get this share of the teleport vector and of edges into them
+ENTRY_WEIGHT = 3.0
+
+
+def _damped(rel):
+    return bool(_TESTY.search(rel) or _GENERATED.search(rel))
 
 
 def _fold(path):
@@ -631,24 +643,23 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
 
     # edge i -> j: i refers to names j defines
     edges = [{} for _ in range(n)]
+    damped = [_damped(r) for r in rows]
     nref = Counter()
     for i in range(n):
         e = edges[i]
         for name, count in refs_of[i].items():
             ds = definers_all.get(name)
-            if ds is None:
+            if ds is None or len(ds) > MAX_DEFINERS:
                 continue
             nref[name] += 1
-            if len(ds) > MAX_DEFINERS:
-                continue
             # sqrt: one file calling a name 500 times is not 500 votes
             w = math.sqrt(count) * _name_weight(name) / len(ds)
             for j in ds:
                 if j != i:
-                    e[j] = e.get(j, 0.0) + w
+                    e[j] = e.get(j, 0.0) + (w * TEST_WEIGHT if damped[j] else w)
 
     # focus: teleport mostly to the focused files and to files defining focused names
-    personal = [TEST_WEIGHT if _TESTY.search(rows[i]) else 1.0 for i in range(n)]
+    personal = [TEST_WEIGHT if damped[i] else ENTRY_WEIGHT if _ENTRY.search(rows[i]) else 1.0 for i in range(n)]
     focused = set()
     for entry in focus_entries:
         hit_files = {i for i in range(n) if _focus_path_match(rows[i], entry)}

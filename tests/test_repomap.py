@@ -7,7 +7,7 @@ import time
 import warnings
 
 import pytest
-from agent_runtime.repomap import _parse, build_map
+from agent_runtime.repomap import _damped, _parse, build_map
 
 
 def write(root, files):
@@ -116,6 +116,73 @@ def test_test_files_rank_below_equally_used_source(tmp_path):
         "app/u2.py": "def two(): return build_fixture() + build_service()\n",
     })
     assert paths(build_map(tmp_path))[0] == "zlib/core.py"
+
+
+def users_of(names, n=5):
+    return {f"src/u{i}.js": f"export function user{i}() {{ {'; '.join(x + '()' for x in names)}; }}\n" for i in range(n)}
+
+
+def test_a_test_mock_used_everywhere_ranks_below_real_source(tmp_path):
+    # Every user calls three mock names and one real helper: without damping the mock wins.
+    files = users_of(["classList", "appendChild", "querySelectorAll", "formatValue"])
+    files["tests/dom_mock.js"] = "export function classList() {}\nexport function appendChild() {}\nexport function querySelectorAll() {}\n"
+    files["src/util.js"] = "export function formatValue() {}\n"
+    write(tmp_path, files)
+    order = paths(build_map(tmp_path, budget_tokens=5000))
+    assert order.index("src/util.js") < order.index("tests/dom_mock.js")
+
+
+def test_a_generated_file_ranks_below_the_hand_written_one_next_to_it(tmp_path):
+    files = users_of(["sendRequest", "parseResponse", "buildHeaders", "realService"])
+    files["src/Api.g.cs"] = ("public partial class Api\n{\n    public void sendRequest() { }\n"
+                             "    public void parseResponse() { }\n    public void buildHeaders() { }\n}\n")
+    files["src/Real.cs"] = "public class Real\n{\n    public void realService() { }\n}\n"
+    write(tmp_path, files)
+    order = paths(build_map(tmp_path, budget_tokens=5000))
+    assert order.index("src/Real.cs") < order.index("src/Api.g.cs")
+
+
+@pytest.mark.parametrize("rel", [
+    "tests/a.py", "Test/a.cs", "src/Tests/a.cs", "src/MyApp.Tests/Foo.cs", "x/MyApp.test/Foo.cs",
+    "x/App.UnitTests/A.cs", "x/App.IntegrationTests/A.cs", "src/__mocks__/fs.js", "Cypress/e2e/a.js",
+    "pkg/testdata/x.go", "conftest.py", "sub/conftest.py", "src/TestHelpers.cs", "src/my_testutils.ts",
+    "test_x.py", "TEST_X.PY", "x.test.ts", "FooTests.cs", "x.spec.ts",
+    "Form1.Designer.cs", "Api.g.cs", "View.g.i.cs", "schema.generated.ts", "Migrations/2020_Init.cs",
+    "db/migrations/x.py", "api_pb2.py", "api_pb2_grpc.py", "api.pb.go", "types.d.ts"])
+def test_test_and_generated_paths_are_damped(rel):
+    assert _damped(rel)
+
+
+@pytest.mark.parametrize("rel", ["src/contest.py", "src/latest.py", "src/Attestation.cs", "src/testing.py",
+                                 "src/Program.cs", "src/designer.ts", "src/migrate.py", "src/protest.go"])
+def test_ordinary_paths_are_not_damped(rel):
+    assert not _damped(rel)
+
+
+def test_a_name_too_generic_to_link_is_not_a_files_top_symbol(tmp_path):
+    # send_async is defined in 6 files, so it makes no edges and must not win d0's first slot.
+    files = {f"d{i}.py": "def send_async(): pass\n" for i in range(6)}
+    files["d0.py"] += "def process_order(): pass\n"
+    files.update({f"u{i}.py": "def use(): send_async()\n" for i in range(10)})
+    files["u0.py"] += "def other(): process_order()\n"
+    write(tmp_path, files)
+    res = build_map(tmp_path, budget_tokens=10)
+    assert lines(res) == ["d0.py:", "⋮", "│def process_order():"]
+
+
+@pytest.mark.parametrize("entry,sibling", [
+    ("src/Program.cs", "src/Alpha.cs"), ("web/index.ts", "web/aaa.ts"), ("main.py", "aaa.py"),
+    ("svc/__main__.py", "svc/AAA.py"), ("cli/CLI.py", "cli/Aaa.py")])
+def test_an_entry_point_ranks_above_a_sibling_of_the_same_shape(tmp_path, entry, sibling):
+    src = {".cs": "public class {0}\n{{\n    public void Run{0}() {{ }}\n}}\n", ".ts": "export function run{0}() {{}}\n",
+           ".py": "def run_{0}(): pass\n"}[os.path.splitext(entry)[1]]
+    write(tmp_path, {entry: src.format("E"), sibling: src.format("S")})
+    assert paths(build_map(tmp_path))[0] == entry
+
+
+def test_a_deep_index_file_is_not_an_entry_point(tmp_path):
+    write(tmp_path, {"a/b/index.ts": "export function runE() {}\n", "a/b/aaa.ts": "export function runS() {}\n"})
+    assert paths(build_map(tmp_path))[0] == "a/b/aaa.ts"
 
 
 def test_focus_on_a_path_pulls_that_file_up(tmp_path):
