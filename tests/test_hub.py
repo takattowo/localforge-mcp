@@ -176,6 +176,13 @@ def test_nan_and_infinite_timeouts_are_refused(tmp_path):
             mcp(server, action="call", server="fake", tool="echo", timeout_seconds=bad)
 
 
+def test_a_huge_timeout_is_clamped_not_an_overflow(tmp_path):
+    server = hub(tmp_path, {"fake": fake()})
+    # 10**400 is no float, but it is finite: it counts as the longest allowed call.
+    out = mcp(server, action="call", server="fake", tool="echo", arguments={"message": "hi"}, timeout_seconds=10**400)
+    assert out["content"] == ["hi"]
+
+
 @pytest.mark.parametrize("kind", [["stdio"], {"a": 1}])
 def test_a_malformed_type_is_reported_and_does_not_stop_startup(tmp_path, kind):
     server = hub(tmp_path, {"bad": {"type": kind, "command": "x"}, "fake": fake()})

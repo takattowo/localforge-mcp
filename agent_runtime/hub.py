@@ -1125,7 +1125,7 @@ class Hub:
                                             not isinstance(timeout_seconds, (int, float)) or
                                             not 0 < timeout_seconds < math.inf):  # NaN and inf fail too
             raise RuntimeFault("invalid_arguments", "timeout_seconds must be a positive number")
-        limit = min(float(timeout_seconds or spec["timeout_seconds"]), MAX_CALL_SECONDS)
+        limit = float(min(timeout_seconds or spec["timeout_seconds"], MAX_CALL_SECONDS))
         deadline = time.monotonic() + limit
         inst = self._instance(server, session, hold=True)
         try:
