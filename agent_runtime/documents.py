@@ -458,9 +458,12 @@ def extract(path, *, pages=None, max_chars=100_000, offset=0):
     with ExitStack() as stack:
         try:
             total, get = _FORMATS[kind](path, stack)
+            unit = "slides" if kind == "pptx" else "pages"
+            if total == 0 and wanted is None:
+                return {"format": kind, "pages_total": 0, "pages": [], "text": "", "truncated": False,
+                        "notes": [f"the file has no {unit}"]}
             if wanted is not None and wanted[-1] > total:
-                raise _bad(f"Page {wanted[-1]} is past the end: the file has {total} "
-                           f"{'slides' if kind == 'pptx' else 'pages'}")
+                raise _bad(f"Page {wanted[-1]} is past the end: the file has {total} {unit}")
             nums = wanted if wanted is not None else list(range(1, min(total, MAX_PAGES) + 1))
             result = _assemble(nums, get, max_chars, offset)
         except DocumentError:

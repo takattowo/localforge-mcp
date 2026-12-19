@@ -378,6 +378,16 @@ def test_pptx_slide_past_the_end(tmp_path):
         extract(make_pptx(tmp_path, [{"shapes": sp("a")}]), pages="2")
     assert e.value.code == "invalid_arguments" and "slides" in e.value.message
 
+def test_pptx_with_no_slides(tmp_path):
+    path = make_pptx(tmp_path, [])
+    r = extract(path)
+    assert r == {"format": "pptx", "pages_total": 0, "pages": [], "text": "", "truncated": False,
+                 "notes": ["the file has no slides"]}
+    with pytest.raises(DocumentError) as e:
+        extract(path, pages="1")
+    assert e.value.code == "invalid_arguments"
+
+
 def test_deep_pptx_group_nesting_is_corrupt(tmp_path):
     shapes = "<p:grpSp>" * 1500 + sp("deep") + "</p:grpSp>" * 1500
     with pytest.raises(DocumentError) as e:
@@ -450,6 +460,12 @@ def test_pdf_page_past_the_end(tmp_path, pypdf_mod):
     with pytest.raises(DocumentError) as e:
         extract(pdf_of(tmp_path, 3), pages="4")
     assert e.value.code == "invalid_arguments"
+
+
+def test_pdf_with_no_pages(tmp_path, pypdf_mod):
+    r = extract(make_pdf(tmp_path / "z.pdf", []))
+    assert r["pages_total"] == 0 and r["pages"] == [] and r["text"] == "" and r["truncated"] is False
+    assert r["notes"] == ["the file has no pages"]
 
 
 def test_pdf_page_without_text_layer_gets_a_note(tmp_path, pypdf_mod):
