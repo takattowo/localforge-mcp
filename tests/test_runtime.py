@@ -2610,6 +2610,13 @@ def test_progress_interval_must_be_a_sane_number(tmp_path, value):
         Config.load(str(config))
 
 
+@pytest.mark.parametrize("value", [0, 0.05])
+def test_progress_interval_takes_0_or_at_least_0_05(tmp_path, value):
+    config = tmp_path / "localforge.json"
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "progress_interval_seconds": value}))
+    assert Config.load(str(config)).progress_interval_seconds == value
+
+
 @pytest.mark.parametrize("token, logged", [("t", True), (7, True), (1.5, True), (True, None),
                                            (float("nan"), None), (float("inf"), None), (None, None)])
 def test_only_a_string_or_a_finite_number_is_a_progress_token(tmp_path, token, logged):

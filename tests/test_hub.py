@@ -185,6 +185,20 @@ def test_a_malformed_type_is_reported_and_does_not_stop_startup(tmp_path, kind):
         mcp(server, action="add", name="worse", server={"type": kind, "command": "x"})
 
 
+def test_a_malformed_type_in_the_servers_file_of_a_loaded_config_does_not_stop_startup(tmp_path):
+    from agent_runtime.config import Config
+    from agent_runtime.server import Server
+    servers = {"bad": {"type": ["stdio"], "command": "x"}, "fake": fake()}
+    (tmp_path / "servers.json").write_text(json.dumps({"mcpServers": servers}))
+    config = tmp_path / "localforge.json"
+    config.write_text(json.dumps({"workspace_root": str(tmp_path), "mcp_servers_file": "servers.json"}))
+    server = Server(Config.load(str(config)))
+    made.append(server)
+    assert "mcp" in [item["name"] for item in server.tools()]
+    assert "type must be stdio or http" in entry(server, "bad")["last_error"]
+    assert entry(server, "fake")["state"] == "stopped"
+
+
 def test_mcp_is_listed_with_the_configured_servers_and_can_be_turned_off(tmp_path):
     server = hub(tmp_path, {"fake": fake(description="A fake server.")})
     tool = next(item for item in server.tools() if item["name"] == "mcp")
@@ -601,6 +615,25 @@ def test_a_call_during_a_reload_gets_a_server_started_from_the_new_entry(tmp_pat
     assert second["success"] is True and second["content"][0] != first
 
 
+def test_an_in_flight_call_whose_entry_a_reload_changes_ends_and_the_next_uses_the_new_entry(tmp_path):
+    import threading
+    log = tmp_path / "fake.log"
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_LOG": str(log)})})
+    first = mcp(server, action="call", server="fake", tool="whoami")["content"][0]
+    replies = []
+    worker = threading.Thread(target=lambda: replies.append(
+        mcp(server, action="call", server="fake", tool="slow", arguments={"seconds": 20})))
+    worker.start()
+    assert until(lambda: " slow" in log.read_text())
+    (tmp_path / "localforge.mcp.json").write_text(json.dumps({"mcpServers": {"fake": fake(timeout_seconds=30)}}))
+    started = time.monotonic()
+    second = mcp(server, action="call", server="fake", tool="whoami")
+    worker.join(10)
+    assert replies[0]["error_type"] == "server_exited" and time.monotonic() - started < 10
+    assert second["success"] is True and second["content"][0] != first
+    assert until(lambda: not alive(int(first)))
+
+
 def test_the_idle_reaper_spares_a_server_a_call_just_picked_up(tmp_path, monkeypatch):
     import threading
     server = hub(tmp_path, {"fake": fake(idle_seconds=0.3)})
@@ -639,6 +672,32 @@ def test_a_stop_while_a_server_starts_ends_its_process(tmp_path, monkeypatch):
     gate.set()
     worker.join(10)
     assert replies[0]["success"] is False
+    assert until(lambda: not alive(pids[0]))
+
+
+@pytest.mark.parametrize("how", ["stop", "close_all"])
+def test_a_stop_while_a_server_answers_initialize_ends_its_process(tmp_path, monkeypatch, how):
+    import threading
+    import agent_runtime.hub as hub_module
+    pids, replies = [], []
+    track = hub_module.job_track
+    monkeypatch.setattr(hub_module, "job_track", lambda pid: pids.append(pid) or track(pid))
+    # It reads nothing for 60 s, so the start waits in open for initialize's answer.
+    server = hub(tmp_path, {"fake": fake(env={"FAKE_HANG_START": "1"})})
+    worker = threading.Thread(target=lambda: replies.append(mcp(server, action="call", server="fake", tool="whoami")))
+    worker.start()
+
+    def waiting():
+        inst = server.hub.instances.get(("fake", "default"))
+        return inst is not None and inst.conn is not None and inst.conn._pending
+    assert until(waiting)
+    started = time.monotonic()
+    if how == "stop":
+        assert mcp(server, action="stop", server="fake")["stopped"] == ["default"]
+    else:
+        server.hub.close_all()
+    worker.join(10)
+    assert replies[0]["success"] is False and time.monotonic() - started < 8
     assert until(lambda: not alive(pids[0]))
 
 
