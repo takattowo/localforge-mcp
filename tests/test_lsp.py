@@ -1841,6 +1841,27 @@ def test_check_edit_pairs_an_error_whose_message_drifted_on_an_unchanged_line(ma
     assert (r["status"], r["new_count"], r["fixed_count"]) == ("ok", 1, 1)
 
 
+def test_check_edit_pairs_a_drifted_error_on_a_line_that_moved(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "type A\nE1\n")
+    m = manager({"python": lint_spec(tmp_path, quote=True)})
+    ok(m, a)
+    r = m.check_edit(a, "type A\nE1\n", "type B\nx\nx\nx\nE1\n")  # its line moved down 3, its message drifted
+    assert (r["status"], r["new_count"], r["fixed_count"], r["error_count"]) == ("ok", 0, 0, 1)
+
+
+def test_check_edit_same_text_on_another_line_is_a_new_error(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "type A\nE1\nfoo\nbar\n")
+    m = manager({"python": lint_spec(tmp_path, quote=True)})
+    ok(m, a)
+    r = m.check_edit(a, "type A\nE1\nfoo\nbar\n", "type B\nfoo\nbar\nE1\n")  # E1 removed above, added below
+    assert (r["status"], r["new_count"], r["fixed_count"]) == ("ok", 1, 1)
+
+
+def test_line_map_follows_unchanged_lines_and_skips_huge_texts():
+    assert lsp._line_map(["t", "e", "f", "b"], ["u", "f", "b", "e"]) == {3: 2, 4: 3}
+    assert lsp._line_map(["x"] * 20_001, ["x"]) == {}
+
+
 def test_check_edit_caps_new_errors_at_20(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\nE2\n")
     m = manager({"python": lint_spec(tmp_path)})

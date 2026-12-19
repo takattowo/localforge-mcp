@@ -3,6 +3,7 @@
 LspManager runs one LspClient per (language, root): lazy start, idle stop, crash restart,
 document sync and the query operations.
 """
+import difflib
 import hashlib
 import itertools
 import json
@@ -906,10 +907,18 @@ def _diag_entries(items, text):
     return out
 
 
-def _loose(entry, lines):
-    """(code, source, stripped text of its line): an error's identity once its message drifted."""
-    n = entry["line"] - 1
-    return entry["code"], entry["source"], lines[n].strip() if 0 <= n < len(lines) else ""
+MAX_DIFF_LINES = 20_000  # longer texts skip check_edit's drifted-message pairing
+
+
+def _line_map(old_lines, new_lines):
+    """{old line: new line}, 1-based, for the lines difflib finds unchanged between the two texts."""
+    if len(old_lines) > MAX_DIFF_LINES or len(new_lines) > MAX_DIFF_LINES:
+        return {}  # shortcut: no pairing past 20,000 lines (difflib can go quadratic); window the diff if needed
+    out = {}
+    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            out.update((i1 + k + 1, j1 + k + 1) for k in range(i2 - i1))
+    return out
 
 
 def _key(path):
@@ -1627,22 +1636,25 @@ class LspManager:
                     base[e["code"], e["message"]] -= 1
                 else:
                     left.append(e)
-            # The rest pair up by code, source and their line's stripped text: the same error, its message
-            # changed by an edit elsewhere (a type it names). An edit of that line keeps it new.
-            old_lines, new_lines = _split_lines(before["text"]), _split_lines(after["text"])
-            loose = Counter()
+            # The rest pair up by code and source when difflib finds the old error's line unchanged at exactly
+            # the new error's line: the same error, its message changed by an edit elsewhere (a type it names).
+            moved = _line_map(_split_lines(before["text"]), _split_lines(after["text"]))
+            loose, fixed = Counter(), 0
             for e in olds:
                 if base[e["code"], e["message"]]:
                     base[e["code"], e["message"]] -= 1
-                    loose[_loose(e, old_lines)] += 1
+                    if e["line"] in moved:
+                        loose[e["code"], e["source"], moved[e["line"]]] += 1
+                    else:
+                        fixed += 1
             new = []
             for e in left:
-                if loose[_loose(e, new_lines)]:
-                    loose[_loose(e, new_lines)] -= 1
+                if loose[e["code"], e["source"], e["line"]]:
+                    loose[e["code"], e["source"], e["line"]] -= 1
                 else:
                     new.append({k: e[k] for k in ("line", "column", "end_line", "message", "code", "source")})
-            return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(loose.values()),
-                    "error_count": len(errors), "ms": ms}
+            return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new),
+                    "fixed_count": fixed + sum(loose.values()), "error_count": len(errors), "ms": ms}
         def work(s, client):
             try:
                 return check(s, client)
