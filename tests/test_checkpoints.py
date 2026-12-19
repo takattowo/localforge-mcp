@@ -350,7 +350,7 @@ def test_a_prune_retries_an_index_replace_windows_refuses_once(tmp_path, work, m
 
 def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=100, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
     groups = []
     for tag, count, size in (("big", 5, 30), ("small", 5, 10), ("newest", 1, 10)):
         group = store.begin()
@@ -360,6 +360,7 @@ def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
             store.save(f, group=group, action="apply_patch")
         groups.append(group)
         clock.now += 1
+    store.max_bytes = 100  # checkpoint_max_bytes lowered since: save keeps each group within it
     # 210 bytes: dropping "big" whole gets to 60, so "small" stays whole too.
     assert store.prune()["entries_removed"] == 5
     assert [len(store.list(group=g)) for g in groups] == [0, 5, 1]
@@ -367,13 +368,14 @@ def test_prune_drops_whole_groups_oldest_first(tmp_path, work):
 
 def test_prune_drops_even_the_newest_group_once_it_alone_is_over_max_bytes(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=100, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
     older, newest = store.begin(), store.begin()
     (work / "old").write_bytes(b"o" * 10)
     store.save(work / "old", group=older, action="write")
     for i in range(3):
         (work / f"n{i}").write_bytes(b"%d" % i * 60)
         store.save(work / f"n{i}", group=newest, action="apply_patch")  # 180 bytes, over max_bytes alone
+    store.max_bytes = 100  # checkpoint_max_bytes lowered since
     clock.now += 8 * DAY
     assert store.prune()["entries_removed"] == 4
     assert store.list() == [] and blob_files(store) == []
@@ -385,19 +387,32 @@ def test_prune_drops_even_the_newest_group_once_it_alone_is_over_max_bytes(tmp_p
 
 def test_an_oversized_newest_group_does_not_take_older_groups_with_it(tmp_path, work):
     clock = Clock()
-    store = CheckpointStore(tmp_path / "ck", max_bytes=100, clock=clock)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=1000, clock=clock)
     (work / "old").write_bytes(b"o" * 10)
     older = store.save(work / "old", group=store.begin(), action="write")
     clock.now += 1
     newest = store.begin()
     for i in range(3):
         (work / f"n{i}").write_bytes(b"%d" % i * 60)
-        store.save(work / f"n{i}", group=newest, action="apply_patch")  # 180 bytes, over max_bytes alone
+        store.save(work / f"n{i}", group=newest, action="apply_patch")  # 180 bytes
+    store.max_bytes = 100  # checkpoint_max_bytes lowered since: that group alone is over it
     assert store.prune()["entries_removed"] == 3
     assert [e["id"] for e in store.list()] == [older["id"]]
 
 
-def test_a_restore_too_big_to_keep_its_own_backup_says_so_and_returns_no_undo_group(tmp_path, work):
+def test_a_save_that_would_put_its_group_over_max_bytes_is_skipped_so_prune_never_splits_it(tmp_path, work, monkeypatch):
+    monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
+    store = CheckpointStore(tmp_path / "ck", max_bytes=12, max_file_bytes=12)
+    group, saved = store.begin(), []
+    for i in range(5):
+        (work / f"f{i}").write_bytes(b"%d" % i * 4)
+        saved.append(store.save(work / f"f{i}", group=group, action="apply_patch"))
+    assert [s.get("skipped") for s in saved] == [None, None, None, "too_large_group", "too_large_group"]
+    assert sorted(e["path"] for e in store.list()) == [str(work / f"f{i}") for i in range(3)]
+    store.close()
+
+
+def test_a_restore_too_big_to_keep_its_own_backup_is_refused(tmp_path, work):
     store = CheckpointStore(tmp_path / "ck", max_bytes=10, max_file_bytes=10)
     a, b = work / "a", work / "b"
     a.write_bytes(b"a0")
@@ -405,9 +420,9 @@ def test_a_restore_too_big_to_keep_its_own_backup_says_so_and_returns_no_undo_gr
     group = store.begin()
     edit(store, a, b"a" * 6, group)
     edit(store, b, b"b" * 6, group)
-    result = store.restore(group=group)  # its own backup of the two files is 12 bytes
-    assert "undo_group" not in result and "too big to keep a redo" in result["note"]
-    assert (a.read_bytes(), b.read_bytes()) == (b"a0", b"b0")
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(group=group)  # its own backup of the two files is 12 bytes
+    assert caught.value.code == "restore_failed"
     store.close()
 
 
@@ -496,7 +511,7 @@ def test_restore_writes_nothing_when_a_parent_folder_is_now_a_file(store, work):
 
 def test_a_prune_due_during_a_group_restore_waits_until_it_ends(tmp_path, work, monkeypatch):
     monkeypatch.setattr(checkpoints, "PRUNE_EVERY", 1)
-    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=Clock())  # blobs look old enough to sweep
+    store = CheckpointStore(tmp_path / "ck", max_bytes=12, clock=Clock())  # blobs look old enough to sweep
     files = [work / f"f{i}" for i in range(3)]
     group = store.begin()
     for i, f in enumerate(files):

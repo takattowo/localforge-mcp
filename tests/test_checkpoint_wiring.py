@@ -222,6 +222,26 @@ def fail_backup_of(monkeypatch, store, path):
     monkeypatch.setattr(store, "_stage_blob", stage)
 
 
+def test_a_patch_whose_backups_do_not_all_fit_gives_no_checkpoint_group(tmp_path):
+    server = make(tmp_path, checkpoint_max_bytes=12, checkpoint_max_file_bytes=12)
+    patch = ""
+    for name in "abcd":
+        (tmp_path / f"{name}.txt").write_bytes(name.encode() * 3 + b"\n")
+        patch += f"--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1 +1 @@\n-{name * 3}\n+new\n"
+    done = fs(server, action="apply_patch", path=".", patch=patch)
+    assert [f.get("checkpoint_skipped") for f in done["files"]] == [None, None, None, "too_large_group"]
+    assert "checkpoint_group" not in done and "No checkpoint" in done["files"][3]["note"]
+
+
+def test_a_move_whose_destination_backup_fails_gives_no_checkpoint_group(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"moved")
+    (tmp_path / "b.txt").write_bytes(b"old")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "b.txt")
+    done = fs(server, action="move", path="a.txt", destination="b.txt", overwrite=True)
+    assert done["checkpoint_skipped"] == "error" and "checkpoint_group" not in done
+
+
 def test_a_move_whose_source_has_no_backup_offers_no_undo_that_deletes_it(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_bytes(b"only copy")

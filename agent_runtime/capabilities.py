@@ -78,7 +78,7 @@ FOLDER_CHECKPOINT_FILES = 500
 # Why an edit has no checkpoint, by its checkpoint_skipped, for the result's note.
 SKIPPED_WHY = {
     "too_large": "the file is over checkpoint_max_file_bytes",
-    "too_large_group": "the folder's files total over half of checkpoint_max_bytes",
+    "too_large_group": "the call's backups would total over checkpoint_max_bytes (half of it for a folder)",
     "too_many_files": f"the folder holds over {FOLDER_CHECKPOINT_FILES} files",
     "directory": "folders are not backed up",
     "link": "the folder is a link (symbolic link or junction)",
@@ -1537,8 +1537,8 @@ class Capabilities:
 
     def _checkpoint_files(self, out, items, label):
         """Back up several (path, action) files as one group: a move's two ends, a folder's
-        files. out gets checkpoint_group, plus checkpoint_skipped and a note when a file has
-        no backup. Returns each file's entry id (None where skipped), to settle. A move's ends
+        files. out gets checkpoint_group only when every file was backed up, else
+        checkpoint_skipped and a note. Returns each file's entry id (None where skipped), to settle. A move's ends
         come as (move_source, move_destination) pairs: a source with no backup gets no
         destination entry either (its undo would delete the only copy), and no checkpoint_group;
         a file the move replaces there is still saved, as a delete, so undo can bring it back."""
@@ -1557,7 +1557,7 @@ class Capabilities:
             ids.append(self._checkpoint(one, path, action, group))
             replaced = replaced or (swapped and ids[-1] is not None)
             lost = action == "move_source" and "checkpoint_skipped" in one
-            whole = whole and not lost
+            whole = whole and "checkpoint_skipped" not in one
             if "checkpoint_skipped" in one and "checkpoint_skipped" not in out:
                 out["checkpoint_skipped"] = one["checkpoint_skipped"]
                 self._noted(out, one["note"])
@@ -2091,7 +2091,7 @@ class Capabilities:
                     self._add_diff(entry, *change)
                 self._add_check(entry, Path(entry["path"]))
             done = {"base": str(target), "files": results}
-            if any("checkpoint" in entry for entry in results):
+            if any("checkpoint" in entry for entry in results) and not any("checkpoint_skipped" in entry for entry in results):
                 done["checkpoint_group"] = group
             return done
         if action == "mkdir":

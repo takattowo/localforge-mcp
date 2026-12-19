@@ -164,6 +164,7 @@ class CheckpointStore:
         self._lock = threading.RLock()
         self._entries = {}  # id -> entry, in index (oldest first) order
         self._labels = {}
+        self._tally = {}  # group -> ({sha256: size}, bytes, entries) of what save added to it
         self._counter = 0
         self._bad_lines = 0
         self._index = self.root / "index.jsonl"
@@ -357,7 +358,8 @@ class CheckpointStore:
 
     def save(self, path, *, group, action, _undone=None):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
-        failure returns {"skipped": "error", ...} so the edit still goes ahead.
+        failure returns {"skipped": "error", ...} so the edit still goes ahead. One that would
+        put its group over max_bytes or MAX_ENTRIES returns {"skipped": "too_large_group"}.
         _undone: an undo's own backups are saved already undone, so undo never redoes."""
         if action not in ACTIONS:
             raise CheckpointError("invalid_arguments", f"Unknown checkpoint action: {action}")
@@ -382,6 +384,11 @@ class CheckpointStore:
                 stored = self._stored(sha256, size)
                 mode = stat.S_IMODE(info.st_mode)
             with self._lock:
+                # A group must fit whole, else prune would drop it, or part of it mid-call.
+                shas, total, count = self._tally.get(group, ({}, 0, 0))
+                total += size if info is not None and sha256 not in shas else 0
+                if total > self.max_bytes or count >= MAX_ENTRIES:
+                    return {"skipped": "too_large_group"}
                 self._saves += 1
                 if self._saves >= PRUNE_EVERY:
                     # Before this save's blob is placed, so it is never taken for an orphan.
@@ -401,6 +408,9 @@ class CheckpointStore:
                 self._append({"entry": entry})
                 entry["_ts"] = now
                 self._entries[entry["id"]] = entry
+                if info is not None:
+                    shas[sha256] = size
+                self._tally[group] = (shas, total, count + 1)
                 return self._entry_view(entry)
         except Exception as e:
             return {"skipped": "error", "error": _one_line(e)}
@@ -779,6 +789,7 @@ class CheckpointStore:
                             total -= sizes.pop(e["sha256"])
                 drop += 1
             keep = set(kept[drop:])
+            self._tally = {g: t for g, t in self._tally.items() if g in keep}
             kept = [e for e in self._entries.values() if e["group"] in keep]
             removed = len(self._entries) - len(kept)
             if removed or self._rewrite_due:
