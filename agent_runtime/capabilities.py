@@ -1898,8 +1898,8 @@ class Capabilities:
             # kill_on_timeout: a check must never outlive its timeout.
             # The file's own folder, not the shared runtime cwd: a linter there finds that repo's config.
             # The user's own command: its exit code counts as is, and no idle_timeout default.
-            run = self.execute(command, cwd=str(target.parent), timeout=self.cfg.edit_check_timeout_seconds,
-                               kill_on_timeout=True, idle_timeout=0, raw_exit=True)
+            run = self._execute(command, cwd=str(target.parent), timeout=self.cfg.edit_check_timeout_seconds,
+                                kill_on_timeout=True, idle_timeout=0, raw_exit=True)
         except RuntimeFault as e:
             result["check"] = {"ok": False, "command": command, "error": e.message}
             return
@@ -2836,8 +2836,13 @@ class Capabilities:
         return shown, full_cut or shown_cut, path
 
     def execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
-                kill_on_timeout=False, cancel=None, idle_timeout=None, raw_exit=False):
-        # raw_exit: every nonzero exit code fails, even one harmless_exit has a note for.
+                kill_on_timeout=False, cancel=None, idle_timeout=None):
+        return self._execute(command, cwd, timeout, shell, env, input, kill_on_timeout, cancel, idle_timeout)
+
+    def _execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
+                 kill_on_timeout=False, cancel=None, idle_timeout=None, raw_exit=False):
+        # raw_exit (edit checks only, never an argument of the tool): every nonzero exit code fails,
+        # even one harmless_exit has a note for.
         work = self.paths.resolve(cwd or ".", cwd=self.cwd, access="read", must_exist=True)
         command = coerce_command(command)
         stdin_bytes = None

@@ -5018,6 +5018,16 @@ def test_edit_checks_keep_their_raw_exit_codes(tmp_path):
     assert server.cap.filesystem("write", "a.chk", "needle\n")["check"] == {"ok": True}
 
 
+def test_agents_cannot_ask_execute_for_raw_exit_codes(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hay\n")
+    # raw_exit is the edit checks' own switch, not an argument of the tool.
+    with pytest.raises(RuntimeFault, match="Unknown argument 'raw_exit'") as refused:
+        server.call("execute", {"command": [GREP, "needle", "a.txt"], "raw_exit": True})
+    assert refused.value.code == "invalid_arguments"
+    assert server.call("execute", {"command": [GREP, "needle", "a.txt"]})["success"] is True
+
+
 def test_git_and_edit_checks_skip_the_idle_timeout_default(tmp_path):
     # Silent past the 1 s default, neither is stopped: the default is for commands the agent runs.
     nap = [sys.executable, "-c", "import time; time.sleep(1.5)", "{path}"]
