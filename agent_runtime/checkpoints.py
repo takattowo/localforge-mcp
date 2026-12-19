@@ -18,6 +18,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 ACTIONS = frozenset({"write", "replace_text", "multi_edit", "apply_patch", "delete", "move_source",
                      "move_destination", "copy_destination", "restore"})
 CHUNK = 1 << 20
@@ -79,6 +84,16 @@ def _replace(src, dst):
     return os.replace(src, dst)
 
 
+def _lock_byte(handle, unlock=False):
+    """Lock (or unlock) byte 0 of an open file, exclusive and non-blocking: OSError if
+    another process holds it."""
+    handle.seek(0)
+    if os.name == "nt":
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def _clear_read_only(path):
     """Like capabilities._remove_read_only: on Windows clear a read-only attribute so the
     file can be replaced or deleted; never on links or hard-linked files. True if cleared."""
@@ -129,15 +144,12 @@ class CheckpointStore:
         self._bad_lines = 0
         self._index = self.root / "index.jsonl"
         self._blobs = self.root / "blobs"
-        self._blobs.mkdir(parents=True, exist_ok=True)
         self._needs_newline = False
         self._saves = 0
         self._rewrite_due = False
-        self._load()
-        try:
-            self.prune()
-        except OSError:
-            pass  # the next prune tries again
+        self._lock_file = None  # the open .lock while this store owns the root
+        self._closed = False
+        self._ready()  # never blocks; another process's store only makes this one wait
 
     def _load(self):
         """Read the index once. Unreadable lines are skipped and counted in stats()["bad_lines"]."""
@@ -172,6 +184,52 @@ class CheckpointStore:
             except (ValueError, TypeError, KeyError, AttributeError):
                 self._bad_lines += 1
                 self._rewrite_due = True
+
+    # owning the root ------------------------------------------------
+
+    def _ready(self):
+        """True once this store owns the root. One LocalForge process per root: the store takes
+        an exclusive lock on <root>/.lock, never blocking, held until close() or exit. Without
+        it the store waits and every call tries again; the first success loads and prunes."""
+        with self._lock:
+            if self._lock_file is None:
+                if self._closed:
+                    return False
+                self._blobs.mkdir(parents=True, exist_ok=True)  # makes the root too
+                handle = open(self.root / ".lock", "a+b")
+                try:
+                    _lock_byte(handle)
+                except OSError:
+                    handle.close()
+                    return False
+                try:
+                    self._load()
+                except BaseException:
+                    handle.close()
+                    raise
+                self._lock_file = handle
+                try:
+                    self.prune()
+                except OSError:
+                    pass  # the next prune tries again
+            return True
+
+    def _require(self):
+        if not self._ready():
+            raise CheckpointError("in_use", f"another LocalForge process uses the checkpoint folder {self.root}; "
+                                  "set checkpoint_dir to use another one")
+
+    def close(self):
+        """Release the root's lock; this store then answers like one that never got it."""
+        with self._lock:
+            self._closed = True
+            handle, self._lock_file = self._lock_file, None
+            if handle is not None:
+                try:
+                    _lock_byte(handle, unlock=True)
+                except OSError:
+                    pass  # closing the handle drops the lock anyway
+                handle.close()
 
     # ids -------------------------------------------------------------
 
@@ -212,6 +270,8 @@ class CheckpointStore:
             raise CheckpointError("invalid_arguments", "save requires a group from begin()")
         temp = None
         try:
+            if not self._ready():
+                return {"skipped": "in_use"}
             path = os.path.abspath(str(path))
             try:
                 info = os.stat(path)
@@ -288,6 +348,7 @@ class CheckpointStore:
         """Entries newest first, filtered by file, folder (key prefix) or group."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise CheckpointError("invalid_arguments", "limit must be a positive integer")
+        self._require()
         key = _key(path) if path is not None else None
         prefix = _key(folder).rstrip(os.sep) + os.sep if folder is not None else None
         out = []
@@ -317,6 +378,7 @@ class CheckpointStore:
         entry per file). The current state is saved first, in the returned undo_group."""
         if (entry_id is None) == (group is None):
             raise CheckpointError("invalid_arguments", "restore takes entry_id or group, not both or neither")
+        self._require()
         with self._lock:
             if entry_id is not None:
                 targets = [self._get(entry_id)]
@@ -354,6 +416,7 @@ class CheckpointStore:
 
     def undo(self, path):
         """Restore the newest edit of path not yet undone; again steps further back."""
+        self._require()
         key = _key(path)
         with self._lock:
             entry = next((e for e in reversed(self._entries.values()) if e["key"] == key
@@ -404,6 +467,8 @@ class CheckpointStore:
 
     def settle(self, entry_id):
         """Record the file's hash after a successful edit (None if the edit removed it)."""
+        if not self._ready():
+            return {"skipped": "in_use"}
         with self._lock:
             entry = self._get(entry_id)
         after = _hash_file(entry["path"])
@@ -417,6 +482,7 @@ class CheckpointStore:
     def prune(self):
         """Drop entries past max_age_seconds, then the oldest while the blobs they
         reference total over max_bytes, then delete blobs nothing references."""
+        self._require()
         with self._lock:
             cutoff = self.clock() - self.max_age_seconds
             kept = [e for e in self._entries.values() if e["_ts"] >= cutoff]
@@ -443,6 +509,8 @@ class CheckpointStore:
             for blob in self._blobs.glob("*/*"):
                 if blob.name not in sizes:
                     try:
+                        if self.clock() - blob.stat().st_mtime < 3600:
+                            continue  # maybe another process's save, placed but not yet indexed
                         os.unlink(blob)
                         blobs_removed += 1
                     except OSError:

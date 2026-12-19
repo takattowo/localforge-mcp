@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 import threading
+import time
 
 import pytest
 from agent_runtime.checkpoints import CheckpointError, CheckpointStore
@@ -18,7 +19,9 @@ def blob_files(store):
 
 @pytest.fixture
 def store(tmp_path):
-    return CheckpointStore(tmp_path / "ck")
+    store = CheckpointStore(tmp_path / "ck")
+    yield store
+    store.close()
 
 
 @pytest.fixture
@@ -176,6 +179,7 @@ def test_undo_steps_back_one_edit_per_call_and_survives_a_restart(tmp_path, work
     store.restore(group=undone["undo_group"])
     assert f.read_bytes() == b"v2"
     assert store.undo(f)["undone"] == second["id"] and f.read_bytes() == b"v1"
+    store.close()
     again = CheckpointStore(tmp_path / "ck")
     assert again.undo(f)["undone"] == first["id"] and f.read_bytes() == b"v0"
     assert [e["undone"] for e in again.list(path=f) if e["action"] != "restore"] == [True, True]
@@ -244,7 +248,7 @@ def test_keys_ignore_case_on_windows(store, work):
 
 
 class Clock:
-    def __init__(self, now=1_800_000_000.0):
+    def __init__(self, now=4_000_000_000.0):  # past any real file time, for the 1-hour blob rule
         self.now = now
 
     def __call__(self):
@@ -274,6 +278,7 @@ def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
     store.undo(new)
     clock.now += DAY
     store.prune()
+    store.close()
     again = CheckpointStore(tmp_path / "ck", clock=clock)
     assert [e["undone"] for e in again.list(path=new) if e["action"] != "restore"] == [True]
     assert again.list(path=shared)[0]["id"] == keep_shared["id"]
@@ -316,7 +321,10 @@ def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     (work / "a").write_bytes(b"a")
     store.save(work / "a", group=store.begin(), action="write")
     clock.now += 8 * DAY
-    assert CheckpointStore(tmp_path / "ck", clock=clock).list() == []
+    store.close()
+    reopened = CheckpointStore(tmp_path / "ck", clock=clock)
+    assert reopened.list() == []
+    reopened.close()
     store = CheckpointStore(tmp_path / "ck", max_bytes=1, clock=clock)
     for i in range(199):
         (work / "a").write_bytes(b"x%d" % i)
@@ -334,12 +342,14 @@ def test_the_index_survives_a_restart_and_skips_a_corrupt_line(tmp_path, work):
     entry = edit(store, f, b"v1")
     with open(store.root / "index.jsonl", "ab") as handle:
         handle.write(b'not json\n{"entry": {"id": "x"}}\n{"entry": {"id": "cut off')
+    store.close()
     again = CheckpointStore(tmp_path / "ck")
     assert again.stats()["bad_lines"] == 3
     assert [e["id"] for e in again.list()] == [entry["id"]]
     assert again.list()[0]["after_sha256"] == sha(b"v1")
     # A save after the partial line starts on a line of its own.
     later = again.save(f, group=again.begin(), action="write")
+    again.close()
     third = CheckpointStore(tmp_path / "ck")
     assert [e["id"] for e in third.list()] == [later["id"], entry["id"]]
     third.restore(entry_id=entry["id"])
@@ -374,8 +384,38 @@ def test_parallel_saves_from_8_threads_are_all_kept(tmp_path, work):
         t.join()
     assert errors == []
     assert len(set(ids)) == 400 and sorted(ids) == sorted(e["id"] for e in store.list(limit=1000))
+    store.close()
     again = CheckpointStore(tmp_path / "ck")
     assert again.stats()["bad_lines"] == 0 and again.stats()["entries"] == 400
     assert again.stats()["blobs"] == 8 * 25 + 1
     assert not list((store.root / "blobs").glob(".tmp-*"))
+
+
+def test_a_second_store_on_the_same_root_waits_until_the_first_closes(tmp_path, work):
+    first = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    kept = first.save(f, group=first.begin(), action="write")
+    second = CheckpointStore(tmp_path / "ck")
+    assert second.save(f, group=second.begin(), action="write") == {"skipped": "in_use"}
+    assert second.settle(kept["id"]) == {"skipped": "in_use"}
+    for call in (second.list, lambda: second.undo(f), lambda: second.restore(entry_id=kept["id"])):
+        with pytest.raises(CheckpointError) as caught:
+            call()
+        assert caught.value.code == "in_use" and str(tmp_path / "ck") in caught.value.message
+    first.close()
+    later = second.save(f, group=second.begin(), action="write")
+    assert [e["id"] for e in second.list()] == [later["id"], kept["id"]]
+    second.close()
+
+
+def test_prune_keeps_an_unreferenced_blob_younger_than_an_hour(tmp_path):
+    store = CheckpointStore(tmp_path / "ck")
+    stray = store.root / "blobs" / "ab" / ("ab" + "0" * 62)
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"another process's save in flight")
+    assert store.prune()["blobs_removed"] == 0 and stray.exists()
+    old = time.time() - 3700
+    os.utime(stray, (old, old))
+    assert store.prune()["blobs_removed"] == 1 and not stray.exists()
 
