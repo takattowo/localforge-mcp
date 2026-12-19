@@ -196,6 +196,16 @@ def test_results_in_denied_paths_are_left_out_and_outside_the_roots_lose_their_p
 
 
 @pytest.mark.lsp
+def test_screen_checks_every_entry_not_only_the_first(lsp_server, tmp_path):
+    server, ws = lsp_server(denied_paths=[str(tmp_path / "ws" / "secrets")])
+    result = {"things": [{"name": "no place"}, {"path": str(ws / "secrets" / "k.py"), "line": 1},
+                         {"path": str(ws / "a.py"), "line": 1}], "total": 3}
+    r = server.cap.lsp._screen(result)
+    assert [t.get("name") or Path(t["path"]).name for t in r["things"]] == ["no place", "a.py"]
+    assert r["omitted"] == 1 and r["total"] == 2
+
+
+@pytest.mark.lsp
 def test_calls_are_screened_by_the_entry_path_and_keep_their_call_path(lsp_server, tmp_path):
     ws = tmp_path / "ws"
     f = tl.touch(ws / "a.py", "def foo():\n    return foo\n")
@@ -415,7 +425,7 @@ def test_apply_patch_checks_within_one_budget_then_skips_the_rest(lsp_server, tm
     blocks = [f["lsp"] for f in r["files"]]
     assert len(asked) == 1  # the server never answered the first: the other 7 were not asked, not 8 x the wait
     assert blocks[0]["status"] == "timeout" and blocks[1:] == [{"status": "skipped"}] * 7
-    assert "edit checks skipped for 7 files (server not answering); call lsp diagnostics for them" in r["note"]
+    assert "edit checks skipped for 7 files (server busy or not answering); call lsp diagnostics for them" in r["note"]
 
 
 @pytest.mark.lsp

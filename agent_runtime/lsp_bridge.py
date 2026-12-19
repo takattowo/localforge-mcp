@@ -237,7 +237,7 @@ class LspBridge:
                 block = self.after_edit(path, before, check=False)
                 skipped += isinstance(block, dict) and block.get("status") == "skipped"
             blocks.append(block)
-        cause = "server not answering" if stop else "time budget"
+        cause = "server busy or not answering" if stop else "time budget"
         note = (f"edit checks skipped for {skipped} file{'s' if skipped > 1 else ''} ({cause}); "
                 "call lsp diagnostics for them") if skipped else None
         return blocks, note
@@ -313,12 +313,13 @@ class LspBridge:
         preview. Any list of entries with a path or call_path is screened, whatever its key."""
         omitted = 0
         for key, entries in r.items():
-            if not (isinstance(entries, list) and entries and isinstance(entries[0], dict)
-                    and ("path" in entries[0] or "call_path" in entries[0])):
+            if not (isinstance(entries, list)
+                    and any(isinstance(e, dict) and ("path" in e or "call_path" in e) for e in entries)):
                 continue
             kept = []
             for entry in entries:
-                refused = {self._refusal(entry[k]) for k in ("path", "call_path") if entry.get(k)} - {None}
+                refused = {self._refusal(entry[k]) for k in ("path", "call_path")
+                           if isinstance(entry, dict) and entry.get(k)} - {None}
                 if "path_denied" in refused:
                     omitted += 1
                     continue
