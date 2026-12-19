@@ -1213,6 +1213,8 @@ class Capabilities:
                                        max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
                                        time_budget_seconds=seconds,
                                        cache=self._repomap_cache if limit else None)
+            if len(self._repomap_cache) > limit:  # one repo can be bigger than the cap
+                self._repomap_cache.clear()
         result["root"] = str(root)
         result["notes"].extend(listing_notes)
         return result

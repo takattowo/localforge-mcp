@@ -318,6 +318,12 @@ def test_the_cache_is_cleared_past_repo_map_cache_files(tmp_path):
     assert _parsed(make(tmp_path, repo_map_cache_files=0), repo, 2) == [2, 2]
 
 
+def test_a_cap_below_one_repo_leaves_the_cache_within_it(tmp_path):
+    server = make(tmp_path, repo_map_cache_files=1)
+    _map(server, _repo(tmp_path / "repo"))
+    assert len(server.cap._repomap_cache) <= 1
+
+
 def test_maps_of_two_repos_run_at_the_same_time(tmp_path, monkeypatch):
     one, two = _repo(tmp_path / "one"), _repo(tmp_path / "two")
     both, real = threading.Barrier(2, timeout=5), repomap.build_map
