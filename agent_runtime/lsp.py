@@ -907,19 +907,29 @@ def _diag_entries(items, text):
     return out
 
 
-MAX_DIFF_LINES = 20_000  # longer texts skip check_edit's drifted-message pairing
+MAX_DIFF_LINES = 2_000  # a longer changed middle skips check_edit's drifted-message pairing
 PREFETCH_WORKERS = 2  # prefetch threads per manager; each can pull for up to ready_timeout
 IGNORED_PARTS = {".git", "node_modules", ".venv", "venv", "__pycache__", "site-packages"}  # never prefetched
 
 
 def _line_map(old_lines, new_lines):
-    """{old line: new line}, 1-based, for the lines difflib finds unchanged between the two texts."""
-    if len(old_lines) > MAX_DIFF_LINES or len(new_lines) > MAX_DIFF_LINES:
-        return {}  # shortcut: no pairing past 20,000 lines (difflib can go quadratic); window the diff if needed
-    out = {}
-    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+    """{old line: new line}, 1-based, for the lines difflib finds unchanged between the two texts.
+    The common prefix and suffix map as they are; only the middle between them is diffed."""
+    n = min(len(old_lines), len(new_lines))
+    pre = 0
+    while pre < n and old_lines[pre] == new_lines[pre]:
+        pre += 1
+    suf = 0
+    while suf < n - pre and old_lines[-1 - suf] == new_lines[-1 - suf]:
+        suf += 1
+    old_mid, new_mid = old_lines[pre:len(old_lines) - suf], new_lines[pre:len(new_lines) - suf]
+    if len(old_mid) > MAX_DIFF_LINES or len(new_mid) > MAX_DIFF_LINES:
+        return {}  # shortcut: no pairing past 2,000 changed lines (difflib can go quadratic); window it if needed
+    out = {k + 1: k + 1 for k in range(pre)}
+    out.update((len(old_lines) - k, len(new_lines) - k) for k in range(suf))
+    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=False).get_opcodes():
         if tag == "equal":
-            out.update((i1 + k + 1, j1 + k + 1) for k in range(i2 - i1))
+            out.update((pre + i1 + k + 1, pre + j1 + k + 1) for k in range(i2 - i1))
     return out
 
 
@@ -1647,7 +1657,8 @@ class LspManager:
                     left.append(e)
             # The rest pair up by code and source when difflib finds the old error's line unchanged at exactly
             # the new error's line: the same error, its message changed by an edit elsewhere (a type it names).
-            moved = _line_map(_split_lines(before["text"]), _split_lines(after["text"]))
+            # Only worth a diff when both sides have errors left over.
+            moved = _line_map(_split_lines(before["text"]), _split_lines(after["text"])) if left and +base else {}
             loose, fixed = Counter(), 0
             for e in olds:
                 if base[e["code"], e["message"]]:

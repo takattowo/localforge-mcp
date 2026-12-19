@@ -1934,7 +1934,33 @@ def test_check_edit_same_text_on_another_line_is_a_new_error(manager, tmp_path):
 
 def test_line_map_follows_unchanged_lines_and_skips_huge_texts():
     assert lsp._line_map(["t", "e", "f", "b"], ["u", "f", "b", "e"]) == {3: 2, 4: 3}
+    # a common prefix and suffix map as they are; the middle's lines shift back by the prefix
+    assert lsp._line_map(["p", "t", "e", "f", "b", "s"], ["p", "u", "f", "b", "e", "s"]) == {1: 1, 4: 3, 5: 4, 6: 6}
     assert lsp._line_map(["x"] * 20_001, ["x"]) == {}
+    assert lsp._line_map(["a"] + ["x"] * 2_001, ["a"] + ["y"] * 2_001) == {}  # a middle over MAX_DIFF_LINES
+
+
+def test_line_map_of_a_one_line_edit_in_a_big_file_is_fast():
+    old = ["}"] * 5_000  # repeated lines: difflib over all of them is quadratic
+    new = old[:2_500] + ["x"] + old[2_501:]
+    started = time.monotonic()
+    moved = lsp._line_map(old, new)
+    assert time.monotonic() - started < 1
+    assert len(moved) == 4_999 and moved[1] == 1 and moved[5_000] == 5_000 and 2_501 not in moved
+
+
+def test_a_clean_check_never_maps_lines(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+
+    def boom(old_lines, new_lines):
+        raise AssertionError("_line_map called")
+    monkeypatch.setattr(lsp, "_line_map", boom)
+    r = m.check_edit(a, "E1\n", "E1\nx\n")  # nothing left over
+    assert (r["status"], r["new_count"], r["fixed_count"]) == ("ok", 0, 0)
+    r = m.check_edit(a, "E1\nx\n", "E1\nE2\n")  # only a new error left: nothing to pair it with
+    assert (r["status"], r["new_count"], r["fixed_count"]) == ("ok", 1, 0)
 
 
 def test_check_edit_caps_new_errors_at_20(manager, tmp_path):
