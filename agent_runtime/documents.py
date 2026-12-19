@@ -55,6 +55,8 @@ _OLE_EXT = {".doc", ".ppt"} | _ZIP_EXT | _SHEET_EXT
 _OLE_MESSAGE = ("a password-protected or legacy Office file (OLE); "
                 "save it without a password as .docx, .pptx or PDF")
 _SHEET_MESSAGE = "spreadsheets aren't supported; export it as PDF"
+# First zip members that mark an Office file whatever its name.
+_OFFICE_FIRST = (b"_rels/", b"word/", b"ppt/", b"docProps/", b"customXml/")
 
 
 def detect(path):
@@ -74,7 +76,7 @@ def detect(path):
         return None
     first = head[30:30 + int.from_bytes(head[26:28], "little")]  # the first local header's name
     if not (ext in _ZIP_EXT or head.startswith(b"PK\x03\x04") and (
-            first == b"[Content_Types].xml" or first.startswith((b"_rels/", b"word/", b"ppt/", b"docProps/", b"customXml/")))):
+            first == b"[Content_Types].xml" or first.startswith(_OFFICE_FIRST))):
         return None  # a plain zip: its directory, maybe huge, isn't read
     try:
         with zipfile.ZipFile(path) as z:
@@ -141,7 +143,7 @@ def _member(zf, name):
         raise DocumentError("corrupt", f"The file has no {name}") from None
     except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error) as e:
         raise DocumentError("corrupt", f"Cannot read {name}: {e}") from None
-    except OSError as e:  # a real I/O error has an errno; a damaged bzip2 or lzma stream raises a bare OSError
+    except OSError as e:  # a real I/O error has an errno; a damaged bzip2 stream raises a bare OSError
         if type(e) is OSError and e.errno is None:
             raise DocumentError("corrupt", f"Cannot read {name}: {e}") from None
         raise
@@ -436,12 +438,14 @@ def _part_text(zf, part):
     return text, False
 
 
+_HF = {"headerReference": "header", "footerReference": "footer"}
+
+
 def _header_lines(zf, sects, bad):
     """"[header] ..." and "[footer] ..." lines from the parts the sectPrs name, each distinct text once.
     shortcut: every field result is dropped (PAGE and NUMPAGES, but also DATE or STYLEREF)."""
     lines = []
-    refs = [(kind, _attr(ref, "id")) for s in sects for ref in s
-            for kind in [{"headerReference": "header", "footerReference": "footer"}.get(_local(ref))] if kind]
+    refs = [(_HF[_local(ref)], _attr(ref, "id")) for s in sects for ref in s if _local(ref) in _HF]
     if not refs:  # nothing to read: the rels part may be damaged without costing a note
         return lines
     try:

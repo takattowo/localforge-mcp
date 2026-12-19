@@ -90,10 +90,10 @@ def test_detect_docx_by_content_not_name(tmp_path):
     assert detect(path) == "docx"
 
 
-@pytest.mark.parametrize("name, first", [("t.dotx", "customXml/item1.xml"), ("t.bin", "customXml/item1.xml"),
-                                         ("t.dotm", "other/x.xml"), ("t.ppsx", "other/x.xml")])
+@pytest.mark.parametrize("name, first", [("t" + ext, "other/x.xml") for ext in sorted(documents._ZIP_EXT)]
+                         + [("t.bin", "customXml/item1.xml")])
 def test_detect_office_zip_with_a_custom_xml_first_member_or_a_template_extension(tmp_path, name, first):
-    pptx = name.endswith("ppsx")
+    pptx = name.startswith("t.p")  # .ppt*, .pot*, .pps*
     main = {"ppt/presentation.xml": "<x/>"} if pptx else {"word/document.xml": "<x/>"}
     path = zipped(tmp_path / name, {first: "<x/>", "[Content_Types].xml": CONTENT_TYPES, **main})
     assert detect(path) == ("pptx" if pptx else "docx")
