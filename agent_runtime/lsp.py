@@ -209,3 +209,37 @@ def find_symbol(line_text, symbol, occurrence=1):
         if n == occurrence:
             return m.start()
     return None
+
+
+# --- framing: Content-Length header, then a UTF-8 JSON body ---
+
+def encode_message(message):
+    body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+
+def read_message(stream):
+    """The next message from a binary stream, or None at EOF. Short reads are fine."""
+    length = None
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            if length is not None:
+                break
+            continue  # a blank line with no header yet: keep looking
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            try:
+                length = int(value)
+            except ValueError:
+                length = None
+    body = bytearray()
+    while len(body) < length:
+        chunk = stream.read(length - len(body))
+        if not chunk:
+            return None
+        body += chunk
+    return json.loads(body.decode("utf-8"))

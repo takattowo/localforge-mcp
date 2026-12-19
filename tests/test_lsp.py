@@ -1,5 +1,7 @@
+import io
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -192,3 +194,69 @@ def test_find_symbol_whole_words_and_occurrence():
     assert lsp.find_symbol(line, "foo", 4) is None
     assert lsp.find_symbol(line, "foobar") == 6
     assert lsp.find_symbol(line, "bar") is None
+
+
+# --- framing and the fake server ---
+
+FAKE = Path(__file__).with_name("fake_lsp_server.py")
+
+
+class Chunky(io.RawIOBase):
+    """A raw stream that hands out at most 3 bytes per read, like a pipe under load."""
+
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        n = min(3, len(buf), len(self.data) - self.pos)
+        buf[:n] = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return n
+
+
+def test_framing_split_reads_and_multibyte_bodies():
+    first = {"jsonrpc": "2.0", "method": "x", "params": {"text": "é😀 ünïcode"}}
+    second = {"jsonrpc": "2.0", "id": 7, "result": ["😀" * 50]}
+    data = lsp.encode_message(first) + b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" \
+        + lsp.encode_message(second)
+    stream = Chunky(data)
+    assert lsp.read_message(stream) == first
+    assert lsp.read_message(stream) == second
+    assert lsp.read_message(stream) is None
+
+
+def test_framing_eof_inside_a_body():
+    data = lsp.encode_message({"jsonrpc": "2.0", "method": "x"})
+    assert lsp.read_message(Chunky(data[:-2])) is None
+
+
+def scenario(tmp_path, **keys):
+    keys.setdefault("log", str(tmp_path / "fake.log"))
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(keys), encoding="utf-8")
+    return [sys.executable, "-u", str(FAKE), str(path)]
+
+
+def read_log(tmp_path):
+    path = tmp_path / "fake.log"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_fake_server_answers_initialize(tmp_path):
+    argv = scenario(tmp_path, capabilities={"hoverProvider": True})
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc.stdin.write(lsp.encode_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        proc.stdin.flush()
+        reply = lsp.read_message(proc.stdout)
+        assert reply["id"] == 1 and reply["result"]["capabilities"] == {"hoverProvider": True}
+        proc.stdin.write(lsp.encode_message({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(5) == 0
+    finally:
+        proc.kill()
+        proc.communicate()
+    assert [e.get("method") for e in read_log(tmp_path)] == ["initialize", "exit"]
