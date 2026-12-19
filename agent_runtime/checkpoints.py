@@ -312,9 +312,9 @@ class CheckpointStore:
         fd, temp = tempfile.mkstemp(prefix=".tmp-", dir=self._blobs)
         try:
             with os.fdopen(fd, "wb") as out:
+                # No fsync: a blob a crash cut short fails the sha256 check restore makes, so it
+                # costs only that backup (the index entry naming it is fsynced).
                 sha256, size = _copy_hashed(path, out)
-                out.flush()
-                os.fsync(out.fileno())  # a placed blob must be whole after a crash
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temp)

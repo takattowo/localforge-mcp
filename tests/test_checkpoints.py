@@ -518,6 +518,8 @@ def test_a_backup_record_is_on_disk_before_the_edit_goes_ahead(store, work, monk
     f.write_bytes(b"x")
     store.settle(entry["id"])
     assert len(synced) == 1  # a lost settle only costs the overwrote_later_changes flag
+    store.save(f, group=store.begin(), action="write")
+    assert len(synced) == 2  # the entry only: a blob a crash cut short fails restore's sha256 check
 
 
 def test_a_save_replaces_a_damaged_blob_of_the_same_size(store, work):
