@@ -741,6 +741,7 @@ class LspInputError(ValueError):
 
 MAX_LOCATIONS = 100
 MAX_NEW_ERRORS = 20
+CRASH_EPISODE = 600  # seconds a client must run before its crash counts as a new episode
 
 
 def _split_lines(text):
@@ -1060,6 +1061,8 @@ class LspManager:
             client._die(f"the server exited (exit code {code})" + client.tail())
         if not client.dead:
             return
+        if self.clock() - s.started_at >= CRASH_EPISODE:  # it ran long: a new episode, with its own restart
+            s.crashes = 0
         s.crashes += 1
         self._detach(s, "failed" if s.crashes > 1 else "stopped")
         s.stderr = list(client.stderr)[-5:]
@@ -1084,6 +1087,7 @@ class LspManager:
             for s in self._servers.values():
                 if s.client is not None and s.state == "running" and now - s.last_used > s.spec.idle_timeout:
                     self._detach(s, "stopped")
+                    s.crashes = 0  # a clean stop ends the crash episode
 
     def _matching(self, language, root):
         key = _key(root) if root else None
@@ -1094,6 +1098,7 @@ class LspManager:
             for s in self._matching(language, root):
                 if s.client is not None or s.state == "starting":  # a launch in flight sees stopped and gives up
                     self._detach(s, "stopped")
+                    s.crashes = 0
 
     def restart(self, language=None, root=None):
         """Stop the matching servers and clear failed and unavailable; they start again on next use."""

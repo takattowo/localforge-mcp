@@ -1285,6 +1285,30 @@ def test_one_restart_after_a_crash_then_failed_until_restart(manager, tmp_path):
     wait_until(lambda: len(logged(tmp_path, "initialize")) == 3)
 
 
+def test_the_crash_budget_is_per_episode(manager, tmp_path):
+    clock = Clock()
+    m = manager({"python": fake_spec(tmp_path, crash_after=2)}, clock=clock)  # dies on the didOpen
+    a = touch(tmp_path / "a.py", "foo\n")
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"  # restarted once
+    ok(m, a)
+    clock.now = 700  # that client ran 700 s: its crash starts a new episode
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["state"] == "failed"  # two crashes within seconds
+
+
+def test_a_clean_stop_resets_the_crash_count(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path, crash_after=2)})
+    a = touch(tmp_path / "a.py", "foo\n")
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"
+    ok(m, a)
+    m.stop()
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"  # restarted, not failed
+
+
 class RootExited:
     """A server process whose root can be marked exited while its pipes stay open, as when a child holds them."""
 
