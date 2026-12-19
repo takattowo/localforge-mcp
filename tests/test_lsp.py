@@ -1240,6 +1240,25 @@ def test_an_exited_root_counts_as_a_crash(manager, tmp_path):
     wait_until(lambda: len(procs) == 2)
 
 
+def test_an_op_never_sends_to_a_client_that_replaced_the_acquired_one(manager, tmp_path, monkeypatch):
+    m = manager({"python": fake_spec(tmp_path, start_delay=0.5)})
+    f = touch(tmp_path / "a.py", "foo\n")
+    ok(m, f)
+    real, hooked = m._acquire, []
+
+    def acquire(*args, **kw):
+        got = real(*args, **kw)
+        if not hooked:  # a restart lands between the acquire and the push
+            hooked.append(1)
+            m.restart()
+            m.ensure(f)
+        return got
+    monkeypatch.setattr(m, "_acquire", acquire)
+    assert m.definition(f, 1, symbol="foo")["status"] == "starting"
+    ok(m, f)
+    assert not logged(tmp_path, "textDocument/didOpen") and not logged(tmp_path, "textDocument/definition")
+
+
 def test_status_fields(manager, tmp_path):
     clock = Clock()
     m = manager({"python": fake_spec(tmp_path, pull=True, stderr=["warming"],

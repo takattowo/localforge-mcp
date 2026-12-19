@@ -936,19 +936,20 @@ class LspManager:
 
     def ensure(self, path, wait=0):
         """Start the file's server if needed: ok once it is ready, else a starting or unavailable result."""
-        s, early = self._acquire(path, wait)
+        s, _, early = self._acquire(path, wait)
         return early or {"status": "ok", "language": s.language, "root": str(s.root), "state": "ready"}
 
     def _acquire(self, path, wait=0, target=None):
-        """(server, None) once path's (or target's (spec, root)) server is ready, else (None, a result)."""
+        """(server, client, None) once path's (or target's (spec, root)) server is ready, else
+        (None, None, a result). Ops talk only to that client: a restart may replace s.client."""
         spec, root = target or self.route(path)
         if spec is None:
-            return None, {"status": "unavailable", "language": None, "root": None, "state": "unavailable",
-                          "reason": root}
+            return None, None, {"status": "unavailable", "language": None, "root": None, "state": "unavailable",
+                                "reason": root}
         base = {"language": spec.language, "root": str(root)}
         if spec.opt_in and not any(_inside(root, p) for p in self.opt_in.get(spec.language, [])):
-            return None, {"status": "unavailable", **base, "state": "unavailable",
-                          "reason": f"{spec.language} is opt-in: add this repo to the lsp opt_in list for it"}
+            return None, None, {"status": "unavailable", **base, "state": "unavailable",
+                                "reason": f"{spec.language} is opt-in: add this repo to the lsp opt_in list for it"}
         with self._lock:
             s = self._servers.setdefault((spec.language, _key(root)), _Server(spec, root))
             self._check_crash(s)
@@ -956,15 +957,19 @@ class LspManager:
                 s.state, s.reason = "starting", None
                 s.launches += 1
                 threading.Thread(target=self._launch, args=(s, s.launches), daemon=True).start()
-        state = self._wait_ready(s, wait) if wait else self._state(s)
-        s.last_used = self.clock()  # any use, ready or not, keeps the reaper off
+        if wait:
+            self._wait_ready(s, wait)
+        with self._lock:  # one hold with the state check, so a reap can't slip in between
+            state = self._state(s)
+            s.last_used = self.clock()  # any use, ready or not, keeps the reaper off
+            client = s.client
         if state == "ready":
-            return s, None
+            return s, client, None
         if state in ("unavailable", "failed"):
-            return None, {"status": "unavailable", **base, "state": state, "reason": s.reason, "stderr": s.stderr}
-        client = s.client
-        return None, {"status": "starting", **base, "state": state,
-                      "progress": client.progress_text() if client else ""}
+            return None, None, {"status": "unavailable", **base, "state": state, "reason": s.reason,
+                                "stderr": s.stderr}
+        return None, None, {"status": "starting", **base, "state": state,
+                            "progress": client.progress_text() if client else ""}
 
     def _launch(self, s, launch):
         """On its own thread: resolve the command (the SDK check runs dotnet), then start the client.
@@ -1121,11 +1126,13 @@ class LspManager:
 
     def sync(self, path, wait=0):
         """Bring the server's copy of path up to date with the disk; the result carries its version."""
-        return self._run(path, wait, self._read(path), lambda s, text: {"version": self._push(s, path, text, True)})
+        return self._run(path, wait, self._read(path),
+                         lambda s, client, text: {"version": self._push(s, client, path, text, True)})
 
     def set_text(self, path, text, wait=0):
         """Push text as path's content without reading or writing the disk; a later sync rereads the disk."""
-        return self._run(path, wait, text, lambda s, text: {"version": self._push(s, path, text, False)})
+        return self._run(path, wait, text,
+                         lambda s, client, text: {"version": self._push(s, client, path, text, False)})
 
     def document(self, path):
         """A copy of path's open-document record {uri, version, hash, text, last_used}, or None."""
@@ -1172,15 +1179,19 @@ class LspManager:
                             pass
             raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
 
-    def _push(self, s, path, text, save):
-        """Open or update path on s's server with text (didSave too when save); returns the version."""
+    def _check_client(self, s, client):
+        """Under the lock: client must still be s's running client, else LspError dead."""
+        if s.client is not client or s.state != "running":
+            raise LspError("dead", "the server restarted" if s.client else "the server stopped")
+
+    def _push(self, s, client, path, text, save):
+        """Open or update path on the acquired client with text (didSave too when save); returns the version."""
         uri = path_to_uri(path)
         key = uri_key(uri)
         digest = _digest(text)
         with self._lock:
-            client, doc = s.client, s.docs.get(key)
-            if client is None:
-                raise LspError("dead", "the server stopped")
+            self._check_client(s, client)
+            doc = s.docs.get(key)
             # read before notifying: diagnostics for the new version may come back at once
             mark = {"changed_at": self.clock(), "refreshed0": client.diagnostics_refreshed,
                     "seq0": client.diagnostics_seq}
@@ -1204,37 +1215,39 @@ class LspManager:
 
     def _run(self, path, wait, text, work, target=None):
         """Get path's (or target's) ready server, then work(server, text) -> result fields; errors become a status."""
-        s, early = self._acquire(path, wait, target)
+        s, client, early = self._acquire(path, wait, target)
         if early:
             return early
         result = {"status": "ok", "language": s.language, "root": str(s.root)}
         try:
-            result.update(work(s, text))
+            result.update(work(s, client, text))
         except LspError as e:
             if e.kind == "dead":  # restart once, or failed: see _check_crash
-                _, early = self._acquire(path, 0, target)
+                _, _, early = self._acquire(path, 0, target)
                 return early or {**result, "status": "error", "message": e.message}
             result.update(status="timeout" if e.kind == "timeout" else "error", message=e.message)
         s.last_used = self.clock()
         return result
 
-    def _request(self, s, method, params):
-        """method on s's server within the spec's query_timeout; a ContentModified reply is retried once."""
+    def _request(self, s, client, method, params, deadline):
+        """method on the acquired client by deadline (one per op); ContentModified is retried once after 0.1 s."""
         for attempt in (1, 2):
-            client = s.client
-            if client is None:
-                raise LspError("dead", "the server stopped")
+            with self._lock:
+                self._check_client(s, client)
             try:
-                return client.request(method, params, s.spec.query_timeout)
+                return client.request(method, params, max(0.05, deadline - self.clock()))
             except LspError as e:
                 if attempt == 2 or e.kind != "error" or e.code != -32801:
                     raise
+            time.sleep(0.1)
 
     def _query(self, path, wait, text, method, params, shape):
         """Sync path, send method with params plus its textDocument, return shape(reply) as result fields."""
-        def work(s, text):
-            self._push(s, path, text, True)
-            return shape(self._request(s, method, {"textDocument": {"uri": path_to_uri(path)}, **params}))
+        def work(s, client, text):
+            deadline = self.clock() + s.spec.query_timeout
+            self._push(s, client, path, text, True)
+            return shape(self._request(s, client, method, {"textDocument": {"uri": path_to_uri(path)}, **params},
+                                       deadline))
         return self._run(path, wait, text, work)
 
     def _at(self, method, path, line, symbol, column, occurrence, wait, shape=None, **extra):
@@ -1250,11 +1263,11 @@ class LspManager:
         with self._lock:
             return self._doc_locks.setdefault(key, threading.Lock())
 
-    def _fresh_diag(self, s, path, deadline):
+    def _fresh_diag(self, s, client, path, deadline):
         """Diagnostics of path's open version by deadline: (diag record or None, fresh); kept as doc["diag"]."""
-        client, key = s.client, _key(path)
-        if client is None:
-            raise LspError("dead", "the server stopped")
+        key = _key(path)
+        with self._lock:
+            self._check_client(s, client)
         # The pull registration can come well after the start (basedpyright: ~1.5 s after ready), so wait
         # for it or for a first push; a push server pushes for every open file, so this ends at once.
         client.wait_for(lambda: client.pull_diagnostics or key in client.diagnostics, max(0, deadline - self.clock()))
@@ -1269,6 +1282,7 @@ class LspManager:
         if client.dead:
             raise LspError("dead", client.dead)
         with self._lock:
+            self._check_client(s, client)  # replaced while it waited: the record is the new client's
             doc["diag"] = diag
         return diag, fresh
 
@@ -1327,11 +1341,11 @@ class LspManager:
         without one, status timeout and stale with the last known set."""
         key = _key(path)
 
-        def work(s, text):
+        def work(s, client, text):
             budget = max(wait, s.spec.edit_wait)
             with self._doc_lock(key):
-                self._push(s, path, text, True)
-                diag, fresh = self._fresh_diag(s, path, self.clock() + budget)
+                self._push(s, client, path, text, True)
+                diag, fresh = self._fresh_diag(s, client, path, self.clock() + budget)
                 with self._lock:
                     seen = (s.docs.get(key) or {}).get("text", text)
             entries = _diag_entries((diag or {}).get("items"), seen)
@@ -1352,7 +1366,7 @@ class LspManager:
         server shows progress), timeout or error, within 2 x edit_wait. path stays open with new_text."""
         started, key = time.monotonic(), _key(path)
 
-        def work(s, _):
+        def work(s, client, _):
             wait = s.spec.edit_wait
             with self._doc_lock(key):
                 with self._lock:
@@ -1361,15 +1375,15 @@ class LspManager:
                     fresh = bool(doc.get("hash") == _digest(old_text) and before and before["fresh"]
                                  and before["version"] == doc["version"])
                 if not fresh:
-                    self._push(s, path, old_text, False)
-                    before, fresh = self._fresh_diag(s, path, self.clock() + wait)
+                    self._push(s, client, path, old_text, False)
+                    before, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
                 # no didSave though it equals the disk now: basedpyright re-checks on save, ~250 ms per check
-                self._push(s, path, new_text, False)
+                self._push(s, client, path, new_text, False)
                 if fresh:
-                    after, fresh = self._fresh_diag(s, path, self.clock() + wait)
+                    after, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
             ms = round((time.monotonic() - started) * 1000)
             if not fresh:
-                busy = s.client is not None and s.client.progress_active()
+                busy = client.progress_active()
                 return {"status": "pending" if busy else "timeout", "ms": ms,
                         "message": ("the server is still working" if busy else "no fresh diagnostics")
                         + f" after {wait:g} s; new errors unknown"}
@@ -1417,12 +1431,13 @@ class LspManager:
         else:
             target, text = None, self._read(path)
 
-        def work(s, text):
+        def work(s, client, text):
+            deadline = self.clock() + s.spec.query_timeout
             if path is not None:
-                self._push(s, path, text, True)  # tsserver only searches projects with an open file
+                self._push(s, client, path, text, True)  # tsserver only searches projects with an open file
             line_of = _line_reader()
             found = []
-            for sym in self._request(s, "workspace/symbol", {"query": query}) or []:
+            for sym in self._request(s, client, "workspace/symbol", {"query": query}, deadline) or []:
                 where = sym.get("location") or {}
                 # shortcut: a WorkspaceSymbol without a range shows line 1; resolve it if that matters.
                 found.append({"name": sym.get("name"), "kind": _kind(sym.get("kind")),
@@ -1438,15 +1453,16 @@ class LspManager:
         text = self._read(path)
         position = _position(text, line, symbol, column, occurrence)
 
-        def work(s, text):
-            self._push(s, path, text, True)
-            items = self._request(s, "textDocument/prepareCallHierarchy",
-                                  {"textDocument": {"uri": path_to_uri(path)}, "position": position}) or []
+        def work(s, client, text):
+            deadline = self.clock() + s.spec.query_timeout
+            self._push(s, client, path, text, True)
+            items = self._request(s, client, "textDocument/prepareCallHierarchy",
+                                  {"textDocument": {"uri": path_to_uri(path)}, "position": position}, deadline) or []
             if not items:
                 return {"item": None, "calls": [], "total": 0, "truncated": False}
             line_of = _line_reader()
             found = []
-            for call in self._request(s, f"callHierarchy/{direction}Calls", {"item": items[0]}) or []:
+            for call in self._request(s, client, f"callHierarchy/{direction}Calls", {"item": items[0]}, deadline) or []:
                 other = call.get("from" if direction == "incoming" else "to") or {}
                 where = other.get("selectionRange") or other.get("range") or {}
                 found.append({"name": other.get("name"), "kind": _kind(other.get("kind")),
