@@ -6138,9 +6138,9 @@ def test_process_idle_timeout_from_config_and_through_restart(tmp_path):
         server.processes.stop(pid, True)
 
 
-# Exits after about 1 s; what it starts holds stderr open, silent, for about 6 s.
-_SILENT_GRANDCHILD = ("ping -n 2 127.0.0.1 >nul & echo parent & start /b ping -n 7 127.0.0.1 >nul" if os.name == "nt"
-                      else "echo parent; (sleep 6) &")
+# Exits after about 1 s; what it starts holds stderr open, silent, for about 11 s.
+_SILENT_GRANDCHILD = ("ping -n 2 127.0.0.1 >nul & echo parent & start /b ping -n 12 127.0.0.1 >nul" if os.name == "nt"
+                      else "echo parent; (sleep 12) &")
 
 
 def test_idle_timeout_leaves_a_command_that_exited_alone(tmp_path):
@@ -6150,7 +6150,7 @@ def test_idle_timeout_leaves_a_command_that_exited_alone(tmp_path):
         out = server.processes.wait(pid, wait_ms=20000)
         assert out["state"] == "exited" and out.get("output_held"), out
         # Past the idle limit counted from its last output, still held: not stopped, not labelled.
-        time.sleep(3)
+        time.sleep(4)
         status = server.processes.status(pid)
         assert "ended" not in status, status
         assert server.processes.wait(pid, wait_ms=500).get("output_held"), status
