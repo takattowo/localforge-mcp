@@ -386,6 +386,18 @@ def test_a_folder_delete_with_a_junction_in_it_says_undo_will_not_recreate_the_l
 
 
 @pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_folder_copy_with_a_junction_in_it_says_undo_will_not_recreate_the_link(tmp_path):
+    from test_workspace_map import _junction
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    tree(root / "d")
+    outside.mkdir()
+    _junction(root / "d" / "j", outside)
+    server = make(root)
+    done = fs(server, action="copy", path="d", destination="c", recursive=True)
+    assert done["checkpoint_files"] == 2 and "1 link not backed up; undo won't recreate it" in done["note"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
 def test_a_folder_that_is_itself_a_link_is_not_backed_up(tmp_path):
     from test_workspace_map import _junction
     tree(tmp_path / "real")
