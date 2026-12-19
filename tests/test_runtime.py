@@ -1777,20 +1777,22 @@ def test_multi_search_entries_take_labels(tmp_path):
 def test_tool_calls_execute_concurrently(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     server = make(tmp_path)
-    slow = [sys.executable, "-c", "import time; time.sleep(1); print('done')"]
+    # 3 s each: a Python child can take about 1 s to start under load, and 2 x 3 s of sleep alone is the serial floor.
+    slow = [sys.executable, "-c", "import time; time.sleep(3); print('done')"]
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(server.call, "execute", {"command": slow}) for _ in range(2)]
         results = [future.result() for future in futures]
     elapsed = time.monotonic() - started
     assert all(result["success"] and "done" in result["stdout"] for result in results)
-    assert elapsed < 1.9, f"tool calls serialized: {elapsed:.2f}s"
+    assert elapsed < 5.5, f"tool calls serialized: {elapsed:.2f}s"
 
 
 def test_batch_runs_calls_in_one_round_trip(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("alpha\n")
-    slow = [sys.executable, "-c", "import time; time.sleep(1); print('done')"]
+    # As in test_tool_calls_execute_concurrently: serial would take over 6 s.
+    slow = [sys.executable, "-c", "import time; time.sleep(3); print('done')"]
     started = time.monotonic()
     out = server.call("batch", {"calls": [
         {"tool": "execute", "arguments": {"command": slow}, "label": "slow-1"},
@@ -1805,7 +1807,7 @@ def test_batch_runs_calls_in_one_round_trip(tmp_path):
     assert slow_one["label"] == "slow-1" and "done" in slow_one["result"]["stdout"]
     assert slow_two["label"] == "slow-2" and "done" in slow_two["result"]["stdout"]
     assert find["result"]["results"][0]["matches"][0]["text"] == "alpha"
-    assert elapsed < 1.9, f"batch calls serialized: {elapsed:.2f}s"
+    assert elapsed < 5.5, f"batch calls serialized: {elapsed:.2f}s"
 
 
 def test_batch_isolates_failures(tmp_path):
@@ -6025,10 +6027,11 @@ SILENT = "import time; print('asking', flush=True); time.sleep(30)"
 def test_execute_stops_a_command_silent_past_its_idle_timeout(tmp_path):
     server = make(tmp_path)
     started = time.monotonic()
-    out = server.call("execute", {"command": [sys.executable, "-c", SILENT], "idle_timeout": 1})
+    # 3 s, not 1: a Python child can take about 1 s to start; SILENT stays quiet for 30 s.
+    out = server.call("execute", {"command": [sys.executable, "-c", SILENT], "idle_timeout": 3})
     assert out["success"] is False and out["error_type"] == "idle_timeout", out
-    assert "asking" in out["stdout"] and "no output for 1 s" in out["hint"] and "process write" in out["hint"], out
-    assert time.monotonic() - started < 15 and _exec_entries(server) == []
+    assert "asking" in out["stdout"] and "no output for 3 s" in out["hint"] and "process write" in out["hint"], out
+    assert time.monotonic() - started < 12 and _exec_entries(server) == []
     # Output resets the clock: printing every 0.3 s for 2 s outlives a 1 s idle timeout.
     chatty = server.call("execute", {"command": [sys.executable, "-c", (
         "import time\nfor n in range(7): print(n, flush=True); time.sleep(0.3)")], "inactivity_timeout": "1"})
