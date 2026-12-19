@@ -782,7 +782,9 @@ def _split_lines(text):
 
 
 def _check_size(path, text):
-    """LspInputError when text is over MAX_FILE_BYTES in UTF-8."""
+    """LspInputError when text is over MAX_FILE_BYTES in UTF-8 (encoded only when it might be)."""
+    if len(text) * 4 <= MAX_FILE_BYTES:  # 4 bytes per character at most
+        return
     size = len(text.encode("utf-8", "surrogatepass"))
     if size > MAX_FILE_BYTES:
         raise LspInputError(f"{path} is too big for the language server: {size / 1e6:.1f} MB")
