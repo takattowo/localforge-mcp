@@ -4,7 +4,8 @@ Standalone: stdlib only at import time (pypdf is imported inside the PDF
 path). detect() sorts files by content; extract() returns one result dict:
 
     format        "pdf" | "docx" | "pptx"
-    pages_total   pages (slides for pptx); a docx is split at page breaks
+    pages_total   pages (slides for pptx), as a viewer counts them; a docx is split at
+                  page breaks and has at least 1 page, even when empty
     pages         the page numbers whose text is in `text` (a cut page counts)
     text          the pages, each after a "--- page N ---" / "--- slide N ---" line
     truncated     True when more remains, that is when next_page is set

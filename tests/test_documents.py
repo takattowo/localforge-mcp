@@ -343,6 +343,11 @@ def test_docx_headings_lists_tabs_and_breaks(tmp_path):
     assert "truncated" in r and r["truncated"] is False and "next_page" not in r
 
 
+def test_empty_docx_is_one_page_with_a_note(tmp_path):
+    r = extract(make_docx(tmp_path, ""))
+    assert r["pages_total"] == 1 and r["pages"] == [1] and r["notes"] == ["page 1 has no text"]
+
+
 def test_docx_num_id_0_is_not_a_list(tmp_path):
     assert body_of(extract(make_docx(tmp_path, wp("plain", num=0, num_id=0) + wp("item", num=0)))) == "plain\n- item"
 
