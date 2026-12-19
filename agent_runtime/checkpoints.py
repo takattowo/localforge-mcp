@@ -804,8 +804,10 @@ class CheckpointStore:
                 return g == order[-1] or self._monotonic() - members[g][-1].get("_mono", float("-inf")) < 60
 
             cutoff = self.clock() - self.max_age_seconds
-            kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff or busy(g)] + order[-1:]
+            aged_busy = {g for g in order[:-1] if max(e["_ts"] for e in members[g]) < cutoff and busy(g)}
+            kept = [g for g in order[:-1] if max(e["_ts"] for e in members[g]) >= cutoff or g in aged_busy] + order[-1:]
             kept = [g for g in kept if not self._over_limits(members[g])]
+            aged_busy = any(g in aged_busy for g in kept)  # aged out once no longer busy: prune again then
             refs, sizes = {}, {}
             for g in kept:
                 for e in members[g]:
@@ -828,9 +830,9 @@ class CheckpointStore:
                         if not refs[e["sha256"]]:
                             total -= sizes.pop(e["sha256"])
                 drop.add(g)
-            # Busy groups kept the store over its limits: prune again once they stop being busy.
+            # Busy groups kept the store over its limits, or kept an aged group: prune again once they stop being busy.
             over = total > self.max_bytes or count > MAX_ENTRIES
-            self._prune_at = now + 60 if held and over else None
+            self._prune_at = now + 60 if (held and over) or aged_busy else None
             keep = set(kept) - drop
             self._tally = {g: t for g, t in self._tally.items() if g in keep}
             kept = [e for e in self._entries.values() if e["group"] in keep]

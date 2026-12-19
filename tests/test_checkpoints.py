@@ -1382,6 +1382,22 @@ def test_a_prune_skipped_for_busy_groups_runs_at_the_first_save_after_a_minute(t
     store.close()
 
 
+def test_an_aged_group_kept_for_being_busy_is_pruned_at_the_first_save_after_a_minute(tmp_path, work):
+    clock = Clock()
+    store = CheckpointStore(tmp_path / "ck", clock=clock, monotonic=clock.monotonic)
+    for name in ("a", "b"):
+        (work / name).write_bytes(name.encode())
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    clock.now += 8 * DAY  # a wall-clock jump: both groups are past the age limit, a was saved to 1 s ago
+    assert store.prune()["entries_removed"] == 0  # a is aged but busy, b is the newest group
+    clock.advance(61)
+    (work / "c").write_bytes(b"c")
+    store.save(work / "c", group=store.begin(), action="write")  # no 200th save, no restart
+    assert sorted(e["path"] for e in store.list()) == [str(work / "b"), str(work / "c")]
+    store.close()
+
+
 def test_a_group_saved_to_before_and_after_a_clock_step_back_stays_busy(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)
