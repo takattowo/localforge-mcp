@@ -73,8 +73,8 @@ def _location_fault(name, args, mode, where=None):
     forbids anyway is left to that check, so its error says why.
     """
     action = args.get("action")
-    if name == "filesystem" and action in ("restore", "checkpoints") and args.get("path") is None:
-        return None  # the checkpoints name their own absolute paths
+    if name == "filesystem" and action in ("restore", "checkpoints", "undo") and args.get("path") is None:
+        return None  # the checkpoints name their own absolute paths; undo then says it needs a path
     if name in ("filesystem", "search"):
         if name == "filesystem" and mode == "READ_ONLY" and action not in READ_ACTIONS:
             return None

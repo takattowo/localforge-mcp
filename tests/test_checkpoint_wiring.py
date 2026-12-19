@@ -485,6 +485,9 @@ def test_with_absolute_paths_required_checkpoints_and_restore_need_no_path_but_u
     with pytest.raises(RuntimeFault) as caught:
         fs(server, action="undo", path="a.txt")
     assert caught.value.code == "relative_path"
+    with pytest.raises(RuntimeFault, match="undo requires path") as caught:
+        fs(server, action="undo")
+    assert caught.value.code == "invalid_arguments"
     fs(server, action="restore", checkpoint=done["checkpoint"])
     assert not (tmp_path / "a.txt").exists()
 
