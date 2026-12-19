@@ -338,6 +338,17 @@ def git_environment(cfg, read_only):
 def _env_denied(cfg, key):
     return any(fnmatch.fnmatch(key.upper(), pattern.upper()) for pattern in cfg.deny_environment)
 
+def _extra_environment(cfg):
+    return {str(k): str(v) for k, v in cfg.extra_environment.items() if not _env_denied(cfg, k)}
+
+def child_environment(cfg, own=None):
+    """A long-lived child's environment (MCP hub server, language server): LocalForge's own minus
+    deny_environment, then extra_environment minus denied names, then own (the server's mapping) on top."""
+    env = {k: v for k, v in os.environ.items() if not _env_denied(cfg, k)}
+    env.update(_extra_environment(cfg))
+    env.update(own or {})
+    return env
+
 def safe_environment(cfg, overrides=None):
     source, result = os.environ, {}
     def denied(key):
@@ -345,9 +356,7 @@ def safe_environment(cfg, overrides=None):
     for key in cfg.inherit_environment:
         if key in source and not denied(key):
             result[key] = source[key]
-    for key, value in cfg.extra_environment.items():
-        if not denied(key):
-            result[key] = str(value)
+    result.update(_extra_environment(cfg))
     for key, value in (overrides or {}).items():
         if denied(key):
             raise RuntimeFault("environment_denied", f"Environment variable denied: {key}")

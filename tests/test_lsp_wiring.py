@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import test_lsp as tl
-from agent_runtime import lsp, lsp_bridge
+from agent_runtime import lsp, lsp_bridge, security
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
 from agent_runtime.server import SCHEMAS, Server
@@ -339,6 +339,19 @@ def test_servers_get_extra_environment_minus_denied_names(lsp_server, monkeypatc
     monkeypatch.setattr(lsp, "default_spawn", lambda argv, cwd, env: envs.append(env) or real_spawn(argv, cwd, env))
     started(server, tl.touch(ws / "a.py"))
     assert envs[0]["LF_TEST_EXTRA"] == "yes" and "LF_TEST_EXTRA_TOKEN" not in envs[0]
+
+
+def test_child_environment_layers_os_then_extra_then_the_servers_own(monkeypatch):
+    monkeypatch.setenv("LF_T_OS", "os")
+    monkeypatch.setenv("LF_T_BOTH", "os")
+    monkeypatch.setenv("LF_T_OS_TOKEN", "secret")
+    cfg = SimpleNamespace(deny_environment=["*_TOKEN"], extra_environment={
+        "LF_T_BOTH": "extra", "LF_T_NUM": 5, "LF_T_X_TOKEN": "no", "LF_T_OWN": "extra"})
+    env = security.child_environment(cfg, {"LF_T_OWN": "own", "LF_T_NEW": "own"})
+    assert {k: v for k, v in env.items() if k.startswith("LF_T_")} == {
+        "LF_T_OS": "os", "LF_T_BOTH": "extra", "LF_T_NUM": "5", "LF_T_OWN": "own", "LF_T_NEW": "own"}
+    assert "PATH" in {k.upper() for k in env}  # the whole environment, not an allowlist
+    assert security.child_environment(cfg)["LF_T_OWN"] == "extra"
 
 
 def started(server, path):

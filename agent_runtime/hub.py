@@ -31,7 +31,7 @@ from .errors import RuntimeFault
 from .job import adopt as job_adopt
 from .job import track as job_track
 from .processes import ProcessManager
-from .security import _env_denied, find_program
+from .security import child_environment, find_program
 
 ACTIONS = ("servers", "search", "describe", "call", "add", "remove", "stop")
 CLIENT_PROTOCOL = "2025-06-18"
@@ -794,10 +794,7 @@ class Hub:
                     raise _bad(name, f"cwd is not a folder: {cwd}")
                 # The same mode and network checks execute makes.
                 self.policy.authorize_command(argv, cwd, False)
-                env = {k: v for k, v in os.environ.items() if not _env_denied(self.cfg, k)}
-                env.update({k: str(v) for k, v in self.cfg.extra_environment.items()
-                            if not _env_denied(self.cfg, k)})
-                env.update(live["env"])
+                env = child_environment(self.cfg, live["env"])
                 plan = (argv, cwd, env)
             inst = _Instance(name, session, spec)
             inst.busy += hold

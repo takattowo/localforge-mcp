@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import lsp, repomap
 from .errors import RuntimeFault
-from .security import _env_denied
+from .security import child_environment
 
 ACTIONS = ("definition", "references", "implementations", "hover", "symbols", "workspace_symbols", "calls",
            "diagnostics", "status", "restart", "stop")
@@ -73,9 +73,7 @@ class LspBridge:
     def _spawn(self, argv, cwd, env):
         """A server runs repo code (plugins, import hooks, MSBuild): LocalForge's environment plus extra_environment,
         minus deny_environment, the rule the MCP hub uses."""
-        env = {k: v for k, v in os.environ.items() if not _env_denied(self.cfg, k)}
-        env.update({str(k): str(v) for k, v in self.cfg.extra_environment.items() if not _env_denied(self.cfg, k)})
-        return lsp.default_spawn(argv, cwd, env)
+        return lsp.default_spawn(argv, cwd, child_environment(self.cfg))
 
     def close(self):
         with self._lock:
