@@ -1102,9 +1102,8 @@ class Capabilities:
         self._path_locks = [threading.Lock() for _ in range(PATH_LOCK_STRIPES)]
         self._git_lock = threading.Lock()
         self._git_root_cache = (None, None, 0.0)
-        # workspace map: parsed files by (path, mtime, size), for every chat; maps run one at a time, so a
-        # parallel map of the same repo waits and reuses the parse.
-        # One lock per mapped folder (guarded by _repomap_lock): maps of one repo wait and reuse the cache.
+        # workspace map: parsed files by (path, mtime, size), for every chat; one lock per mapped folder
+        # (the dict guarded by _repomap_lock), so a parallel map of the same repo waits and reuses the parse.
         self._repomap_cache, self._repomap_lock, self._repomap_locks = {}, threading.Lock(), {}
         self.store = store
         # Oversized outputs are saved here so the reply can stay
