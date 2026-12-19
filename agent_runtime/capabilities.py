@@ -1198,6 +1198,8 @@ class Capabilities:
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         budget = max(100, min(8000, int(1000 if budget_tokens is None else budget_tokens)))
         files, listing_notes = self._repo_map_files(root)
+        if time.monotonic() - t0 >= self.cfg.repo_map_time_budget_seconds:
+            listing_notes.append("listing the files used the time budget")
         limit = int(self.cfg.repo_map_cache_files)
         with self._repomap_lock:
             lock = self._repomap_locks.setdefault(os.path.normcase(str(root)), threading.Lock())

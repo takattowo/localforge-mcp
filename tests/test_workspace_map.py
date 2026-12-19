@@ -186,6 +186,21 @@ def test_listing_the_files_counts_against_the_time_budget(tmp_path, monkeypatch)
     assert 1 <= seen["time_budget_seconds"] <= 1.6
 
 
+def test_a_listing_that_used_the_whole_time_budget_says_so(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    server = make(tmp_path, repo_map_time_budget_seconds=1)
+    real_files = server.cap._repo_map_files
+
+    def slow_listing(root):
+        time.sleep(1.2)
+        return real_files(root)
+
+    monkeypatch.setattr(server.cap, "_repo_map_files", slow_listing)
+    assert "listing the files used the time budget" in _map(server, repo)["notes"]
+    fast = make(tmp_path, repo_map_time_budget_seconds=20)
+    assert "listing the files used the time budget" not in _map(fast, repo)["notes"]
+
+
 def test_workspace_schema_and_description_name_map(tmp_path):
     server = make(tmp_path)
     workspace = {tool["name"]: tool for tool in server.tools()}["workspace"]
