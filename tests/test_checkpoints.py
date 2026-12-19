@@ -370,6 +370,17 @@ def test_a_save_recreates_a_deleted_blobs_folder(store, work):
     assert f.read_bytes() == b"v0"
 
 
+def test_restore_refuses_a_damaged_backup_and_leaves_the_file(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    (store.root / "blobs" / entry["sha256"][:2] / entry["sha256"]).write_bytes(b"")
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(entry_id=entry["id"])
+    assert caught.value.code == "blob_corrupt"
+    assert f.read_bytes() == b"v1" and [p.name for p in work.iterdir()] == ["a.txt"]
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)

@@ -282,6 +282,8 @@ class CheckpointStore:
         try:
             with os.fdopen(fd, "wb") as out:
                 sha256, size = _copy_hashed(path, out)
+                out.flush()
+                os.fsync(out.fileno())  # a placed blob must be whole after a crash
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temp)
@@ -427,10 +429,12 @@ class CheckpointStore:
             for entry in targets:
                 try:
                     restored.append(self._restore_one(entry, undo_group))
-                except OSError as e:
+                except (OSError, CheckpointError) as e:
                     done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
-                    raise CheckpointError("restore_failed", f"{entry['path']}: {_one_line(e)}. Restored before it: "
-                                          f"{done}; restore group {undo_group} puts those back.") from e
+                    code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
+                                 else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
+                    raise CheckpointError(code, f"{why}. Restored before it: {done}; "
+                                          f"restore group {undo_group} puts those back.") from e
             if group is not None:
                 # Reverting an undo: the edits it undid can be undone again.
                 for entry in self._entries.values():
@@ -463,7 +467,7 @@ class CheckpointStore:
         if "skipped" in backup:
             item["backup_skipped"] = backup["skipped"]
         if entry["existed"]:
-            self._write_back(Path(path), self._blob(entry["sha256"]), entry.get("mode"))
+            self._write_back(Path(path), self._blob(entry["sha256"]), entry["sha256"], entry.get("mode"))
             result = "written"
         else:
             _forcing(lambda: os.unlink(path), path)
@@ -473,13 +477,17 @@ class CheckpointStore:
         return {**item, "result": result}
 
     @staticmethod
-    def _write_back(dest, blob, mode):
-        """Atomic: a temp file in the same folder, then os.replace."""
+    def _write_back(dest, blob, sha256, mode):
+        """Atomic: a temp file in the same folder, then os.replace. The copy is checked
+        against sha256 on the way, so a damaged backup leaves dest untouched."""
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(prefix=".localforge-", dir=dest.parent)
         try:
             with os.fdopen(fd, "wb") as out:
-                _copy_hashed(blob, out)
+                got, _ = _copy_hashed(blob, out)
+            if got != sha256:
+                raise CheckpointError("blob_corrupt", f"The backup of {dest} is damaged (its content no longer "
+                                      "matches its sha256); that file was left as it is")
             if mode is not None:
                 os.chmod(temp, mode)  # the file's permissions from before the edit
             _forcing(lambda: os.replace(temp, dest), dest)
@@ -560,6 +568,8 @@ class CheckpointStore:
                 for e in entries:
                     record = {k: v for k, v in e.items() if not k.startswith("_")}
                     out.write(json.dumps({"entry": record}, separators=(",", ":")) + "\n")
+                out.flush()
+                os.fsync(out.fileno())
             _replace(temp, self._index)
         finally:
             if os.path.exists(temp):
