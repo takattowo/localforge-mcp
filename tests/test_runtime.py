@@ -6467,7 +6467,7 @@ def test_process_read_lines_pages_by_limit_bytes(tmp_path):
     assert [line["text"] for line in one["lines"]] == ["line 0000"] and one["more"] is True, one
 
 
-def test_process_read_lines_pays_out_a_stream_that_closed_before_the_cursor_first_and_at_it(tmp_path):
+def test_lines_read_puts_a_closed_streams_unfinished_line_at_the_cursor(tmp_path):
     server = make(tmp_path)
     # stdout's unfinished line has its chunk before the cursor; its stream closes (the parent exits) only after
     # the first read, while a grandchild keeps stderr open and writes x and y.
@@ -6478,7 +6478,7 @@ def test_process_read_lines_pays_out_a_stream_that_closed_before_the_cursor_firs
             "sys.stdout.write('abc'); sys.stdout.flush()\n"
             f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], stdout=subprocess.DEVNULL,\n"
             "                 stdin=subprocess.DEVNULL)\n"
-            "time.sleep(8)")
+            "time.sleep(12)")
     pid = server.processes.start([sys.executable, "-c", code])["process_id"]
     try:
         assert server.processes.wait(pid, pattern=r"^y$", wait_ms=20000)["reason"] == "matched"
