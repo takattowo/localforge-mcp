@@ -58,8 +58,8 @@ _SHEET_MESSAGE = "spreadsheets aren't supported; export it as PDF"
 
 def detect(path):
     """Return "pdf", "docx", "pptx", "ole" (an Office file extract refuses) or None, by
-    content; the extension only settles unclear cases. Reads the first 1 KB, and for a
-    zip its directory. Raises DocumentError("corrupt") for a damaged Office zip."""
+    content; the extension only settles unclear cases. Reads the first 1 KB, and the zip directory
+    of a zip that looks like Office (by extension or first member name). Raises DocumentError("corrupt") for a damaged Office zip."""
     ext = os.path.splitext(str(path))[1].lower()
     with open(path, "rb") as f:
         head = f.read(1024)
@@ -70,16 +70,15 @@ def detect(path):
         return "ole" if ext in _OLE_EXT else None
     if not head.startswith(b"PK"):
         return None
+    first = head[30:30 + int.from_bytes(head[26:28], "little")]  # the first local header's name
+    if not (ext in _ZIP_EXT or head.startswith(b"PK\x03\x04") and (
+            first == b"[Content_Types].xml" or first.startswith((b"_rels/", b"word/", b"ppt/", b"docProps/")))):
+        return None  # a plain zip: its directory, maybe huge, isn't read
     try:
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
     except (zipfile.BadZipFile, ValueError, EOFError):
-        first = head[30:30 + int.from_bytes(head[26:28], "little")]  # the first local header's name
-        if head.startswith(b"PK\x03\x04") and (
-                first in (b"[Content_Types].xml", b"_rels/.rels")
-                or first.startswith((b"word/", b"ppt/", b"docProps/")) or ext in _ZIP_EXT):
-            raise DocumentError("corrupt", "this file is damaged: its zip directory can't be read") from None
-        return None
+        raise DocumentError("corrupt", "this file is damaged: its zip directory can't be read") from None
     if "[Content_Types].xml" in names:
         if "word/document.xml" in names:
             return "docx"

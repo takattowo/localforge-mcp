@@ -6,7 +6,7 @@ import pytest
 
 from agent_runtime import capabilities, documents
 from agent_runtime.errors import RuntimeFault
-from test_documents import OLE, make_docx, make_pdf, make_pptx, sp, truncate_half, wp
+from test_documents import OLE, make_docx, make_pdf, make_pptx, sp, truncate_half, wp, zipped
 from test_runtime import make
 
 
@@ -121,6 +121,15 @@ def test_ole_and_damaged_office_files_get_their_messages(tmp_path):
     with pytest.raises(RuntimeFault) as e:
         read(server, damaged)
     assert e.value.code == "corrupt"
+
+
+def test_plain_zip_is_not_parsed_and_stays_binary(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    path = zipped(tmp_path / "a.zip", {"readme.txt": "hi"})
+    monkeypatch.setattr(documents.zipfile, "ZipFile", lambda *a, **k: pytest.fail("zip directory read"))
+    with pytest.raises(RuntimeFault) as e:
+        read(server, path)
+    assert e.value.code == "binary_file"
 
 
 def test_big_pdf_is_refused_and_pypdf_warnings_are_quiet(tmp_path, monkeypatch):
