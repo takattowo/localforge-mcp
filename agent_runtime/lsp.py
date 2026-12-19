@@ -1297,7 +1297,7 @@ class LspManager:
                                 except LspError:
                                     pass
             except LspError:
-                pass  # an edit check holds it: a later op closes it
+                pass  # another call holds it: a later op closes it
             raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
 
     def _close(self, s, client, key, gone=False):

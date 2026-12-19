@@ -1591,8 +1591,9 @@ def test_pull_after_a_refresh_is_fresh_before_settle(manager, tmp_path):
 
 def test_an_early_refresh_does_not_make_a_stale_pull_fresh(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    # pulls answer for the old text for 0.6 s after a change, and a refresh comes right after it
-    m = manager({"python": lint_spec(tmp_path, settle=1.0, wait=3, stale_for=0.6, late_refresh=0.02)})
+    # pulls answer for the old text for 0.6 s after a change, and a refresh comes right after it;
+    # settle 2 s leaves 1.4 s between that window and the settled pull
+    m = manager({"python": lint_spec(tmp_path, settle=2.0, wait=3, stale_for=0.6, late_refresh=0.02)})
     ok(m, a)
     assert m.diagnostics(a)["status"] == "ok"
     touch(a, "E1\nE2\n")
@@ -1991,12 +1992,18 @@ def test_check_edit_server_error(manager, tmp_path):
 
 def test_check_edit_times_itself_with_the_manager_clock(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path)}, clock=lambda: 2 * time.monotonic())  # twice as fast
+    me, skew = threading.get_ident(), {"on": False}
+
+    def clock():  # this thread's first reading once on is 100 s early: ms must show it
+        if skew["on"] and threading.get_ident() == me:
+            skew["on"] = False
+            return time.monotonic() - 100
+        return time.monotonic()
+    m = manager({"python": lint_spec(tmp_path)}, clock=clock)
     ok(m, a)
-    started = time.monotonic()
-    r = m.check_edit(a, "E1\n", "E1\nE2\n")
-    took = time.monotonic() - started
-    assert r["status"] == "ok" and r["ms"] >= 1.5 * took * 1000
+    skew["on"] = True
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")  # its deadline passed at once: a timeout, timed all the same
+    assert 100_000 <= r["ms"] < 110_000
 
 
 def test_check_edit_can_time_out_in_the_after_phase_only(manager, tmp_path):
@@ -2063,14 +2070,33 @@ def in_thread(fn, *args):
     return t, out
 
 
-def test_an_op_waits_for_an_edit_check_on_the_same_file(manager, tmp_path):
+def gate(m, monkeypatch):
+    """Hold m's diagnostics waits (inside a check_edit, under the file's lock) until go is set."""
+    entered, go, real = threading.Event(), threading.Event(), m._fresh_diag
+
+    def gated(*args):
+        entered.set()
+        go.wait(10)
+        return real(*args)
+    monkeypatch.setattr(m, "_fresh_diag", gated)
+    return entered, go
+
+
+def test_an_op_waits_for_an_edit_check_on_the_same_file(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "E1\nE3\n")  # the disk differs from new_text, so a sync in between shows
     m = manager({"python": lint_spec(tmp_path)})
     ok(m, a)
+    entered, go = gate(m, monkeypatch)
     t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
-    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))  # the check holds the lock now
-    assert m.hover(a, 1, column=1)["status"] == "ok"
+    assert entered.wait(10)  # the check holds the lock now
+    order = []
+    h, hover = in_thread(lambda: (m.hover(a, 1, column=1), order.append("hover"))[0])
+    time.sleep(0.3)
+    order.append("release")
+    go.set()
     t.join(10)
+    h.join(10)
+    assert order == ["release", "hover"] and hover["r"]["status"] == "ok"
     assert (out["r"]["status"], out["r"]["new_count"]) == ("ok", 1)
     assert changes(tmp_path) == ["E1\nE2\n", "E1\nE3\n"]  # the hover's sync came after the check
 
@@ -2099,13 +2125,15 @@ def test_a_held_file_is_busy_after_twice_edit_wait(manager, tmp_path):
     t.join(10)
 
 
-def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path):
+def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path, monkeypatch):
     a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
-    m = manager({"python": lint_spec(tmp_path, settle=0.6)}, max_open=1)
+    m = manager({"python": lint_spec(tmp_path)}, max_open=1)
     ok(m, a)
+    entered, go = gate(m, monkeypatch)
     t, out = in_thread(m.check_edit, a, "E1\n", "E1\nE2\n")
-    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))
+    assert entered.wait(10)  # a is held
     assert m.sync(b)["status"] == "ok"
+    go.set()
     t.join(10)
     assert (out["r"]["status"], out["r"]["new_count"]) == ("ok", 1)
     assert lsp.path_to_uri(a) not in [e["params"]["textDocument"]["uri"] for e in logged(tmp_path, "textDocument/didClose")]
