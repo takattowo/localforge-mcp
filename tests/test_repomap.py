@@ -335,8 +335,10 @@ def test_built_in_excludes_and_non_source_files_are_skipped(tmp_path):
 
 def test_always_skipped_folders_apply_to_a_files_list(tmp_path):
     write(tmp_path, {"src/ok.py": "def ok(): pass\n", "VENV/lib/x.py": "def x(): pass\n",
-                     "pkg/node_modules/y.js": "export function y() {}\n", "dist/z.py": "def z(): pass\n"})
-    res = build_map(tmp_path, files=["src/ok.py", "VENV/lib/x.py", "pkg/node_modules/y.js", "dist/z.py"])
+                     "pkg/node_modules/y.js": "export function y() {}\n", "dist/z.py": "def z(): pass\n",
+                     ".venv311/Lib/site-packages/w.py": "def w(): pass\n"})
+    res = build_map(tmp_path, files=["src/ok.py", "VENV/lib/x.py", "pkg/node_modules/y.js", "dist/z.py",
+                                     ".venv311/Lib/site-packages/w.py"])
     # dist/ is only skipped by the walk: a caller that lists it wants it
     assert sorted(paths(res)) == ["dist/z.py", "src/ok.py"]
 

@@ -29,7 +29,8 @@ SOURCE_EXTS = frozenset((
     ".ps1", ".psm1", ".gd", ".c", ".h", ".cpp", ".hpp", ".rb", ".php", ".swift"))
 # Never mapped, whatever lists them (compared lowercased).
 ALWAYS_SKIP = frozenset((
-    ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"))
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache",
+    "site-packages"))  # any virtualenv, whatever its folder is called
 # Also pruned by the walk (lowercased); a git list or a caller's list may still name them.
 SKIP_DIRS = ALWAYS_SKIP | frozenset((
     "dist", "build", "target", "bin", "obj", ".next", ".idea", ".vs", ".godot"))
