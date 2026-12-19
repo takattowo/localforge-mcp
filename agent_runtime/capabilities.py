@@ -2209,6 +2209,9 @@ class Capabilities:
         if count and files_only:
             raise RuntimeFault("invalid_arguments", "count and files_only do not go together: count lists files with "
                                                     "their match counts, files_only lists files only.")
+        if count and max_per_file is not None:
+            raise RuntimeFault("invalid_arguments", "count and max_per_file do not go together: count counts every "
+                                                    "matching line in each file.")
         if offset is not None and int(offset) < 0:
             raise RuntimeFault("invalid_arguments", "offset must be 0 or more")
         if max_per_file is not None and int(max_per_file) < 1:
@@ -2265,7 +2268,8 @@ class Capabilities:
             out.update(counts=counts[start:start + maximum], total=sum(c["count"] for c in counts), files=len(counts),
                        truncated=len(counts) > start + maximum)
         elif newest:
-            found = sorted(out["results"], key=lambda e: _mtime(e["path"]), reverse=True)
+            # Path order breaks ties: ripgrep lists files in no stable order, so equal mtimes could swap between pages.
+            found = sorted(out["results"], key=lambda e: (-_mtime(e["path"]), _path_order(e["path"])))
             out.update(results=found[start:start + maximum], truncated=len(found) > start + maximum)
         elif offset is not None:
             out["results"] = out["results"][start:]
@@ -2353,6 +2357,10 @@ class Capabilities:
                                    f"searches[{index}] must be an object with "
                                    "the search tool's arguments")
             specs.append(dict(spec))
+        if ranges:
+            # Ranges are made from matched lines, which these entries don't return.
+            invalid = {**{index: "count and files_only entries can't make ranges" for index, spec in enumerate(specs)
+                          if spec.get("count") or spec.get("files_only")}, **(invalid or {})}
         results: list[dict] = [None] * len(specs)
 
         def run(index, spec):
@@ -2511,7 +2519,7 @@ class Capabilities:
             command += ["-m", "1"]
         elif per_file and not multiline:
             # One more than the cap: the extra match shows that the file has more (see _cap_events).
-            command += ["-m", str(per_file if count else per_file + 1)]
+            command += ["-m", str(per_file + 1)]
         if multiline:
             command += ["-U", "--multiline-dotall"]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
@@ -2628,7 +2636,7 @@ class Capabilities:
             command += ["-m", "1"]
         elif per_file and not multiline:
             # One more than the cap: the extra match shows that the file has more (see _cap_events).
-            command += ["-m", str(per_file if count else per_file + 1)]
+            command += ["-m", str(per_file + 1)]
         if multiline:
             command += ["-U", "--multiline-dotall"]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.

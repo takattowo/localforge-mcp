@@ -156,6 +156,37 @@ def test_ranges_key_files_by_their_real_path(tmp_path):
 
 
 @ENGINES
+def test_sort_mtime_breaks_ties_in_path_order(tmp_path, request, engine):
+    # Equal mtimes must not swap places between offset pages.
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "a").mkdir()
+    stamp = time.time() - 100
+    for name in ("b.txt", "a/z.txt", "c.txt"):
+        (tmp_path / name).write_text("hit\n")
+        os.utime(tmp_path / name, (stamp, stamp))
+    out = server.call("search", {"files_only": True, "sort": "mtime"})
+    assert [Path(e["path"]).as_posix() for e in out["results"]] == ["a/z.txt", "b.txt", "c.txt"]
+
+
+def test_count_refuses_max_per_file(tmp_path):
+    server = make(tmp_path)
+    with pytest.raises(RuntimeFault) as both:
+        server.call("search", {"query": "hit", "count": True, "max_per_file": 1})
+    assert both.value.code == "invalid_arguments" and "max_per_file" in both.value.message
+
+
+def test_ranges_refuse_count_and_files_only_entries(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("alpha\n")
+    out = server.call("multi_search", {"ranges": True, "searches": [
+        {"query": "alpha"}, {"query": "alpha", "count": True}, {"query": "alpha", "files_only": True}]})
+    assert [r["searches"] for r in out["ranges"]] == [[0]]
+    for entry in out["results"][1:]:
+        assert entry["error"]["code"] == "invalid_arguments" and "can't make ranges" in entry["error"]["message"]
+
+
+@ENGINES
 def test_multiline_pages_with_offset(tmp_path, request, engine):
     pick(request, engine)
     server = make(tmp_path)
