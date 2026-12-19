@@ -7,6 +7,7 @@ Only LocalForge's own edits are covered, not files that shell commands change.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -59,20 +60,28 @@ def _one_line(exc):
     return " ".join(f"{type(exc).__name__}: {exc}".split())
 
 
+def _copy_hashed(src, dst=None):
+    """sha256 and size of the file src, written on to the open binary file dst if given."""
+    digest, size = hashlib.sha256(), 0
+    with open(src, "rb") as handle:
+        while chunk := handle.read(CHUNK):
+            digest.update(chunk)
+            size += len(chunk)
+            if dst is not None:
+                dst.write(chunk)
+    return digest.hexdigest(), size
+
+
 def _hash_file(path):
     """sha256 of a file, or None if there is no file there."""
-    digest = hashlib.sha256()
     try:
-        with open(path, "rb") as handle:
-            while chunk := handle.read(CHUNK):
-                digest.update(chunk)
+        return _copy_hashed(path)[0]
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return None
     except PermissionError:
         if os.path.isdir(path):  # Windows says PermissionError for a folder
             return None
         raise
-    return digest.hexdigest()
 
 
 def _replace(src, dst):
@@ -265,6 +274,29 @@ class CheckpointStore:
         self._append({"undone": entry["id"], "by": by})
         entry["undone"] = by
 
+    def _stage_blob(self, path):
+        """Copy path to blobs/.tmp-* while hashing it, outside the lock: big files must not
+        hold up other saves. Returns (temp, sha256, size)."""
+        self._blobs.mkdir(parents=True, exist_ok=True)  # the root may have been deleted
+        fd, temp = tempfile.mkstemp(prefix=".tmp-", dir=self._blobs)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                sha256, size = _copy_hashed(path, out)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+            raise
+        return temp, sha256, size
+
+    def _place_blob(self, temp, sha256):
+        """Under the lock: move a staged copy to its blob path, or drop it if that content is stored."""
+        blob = self._blob(sha256)
+        if blob.exists():
+            os.unlink(temp)
+        else:
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(temp, blob)
+
     def save(self, path, *, group, action):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
         failure returns {"skipped": "error", ...} so the edit still goes ahead."""
@@ -287,15 +319,8 @@ class CheckpointStore:
                 return {"skipped": "too_large", "size": info.st_size}
             sha256 = size = mode = None
             if info is not None:
-                # Copy while hashing, outside the lock: big files must not hold up other saves.
-                digest, size = hashlib.sha256(), 0
-                fd, temp = tempfile.mkstemp(prefix=".tmp-", dir=self._blobs)
-                with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
-                    while chunk := src.read(CHUNK):
-                        digest.update(chunk)
-                        out.write(chunk)
-                        size += len(chunk)
-                sha256, mode = digest.hexdigest(), stat.S_IMODE(info.st_mode)
+                temp, sha256, size = self._stage_blob(path)
+                mode = stat.S_IMODE(info.st_mode)
             with self._lock:
                 self._saves += 1
                 if self._saves >= PRUNE_EVERY:
@@ -306,12 +331,7 @@ class CheckpointStore:
                     except OSError:
                         pass  # the next prune tries again; the save still counts
                 if temp is not None:
-                    blob = self._blob(sha256)
-                    if blob.exists():
-                        os.unlink(temp)
-                    else:
-                        blob.parent.mkdir(exist_ok=True)
-                        os.replace(temp, blob)
+                    self._place_blob(temp, sha256)
                     temp = None
                 now = self.clock()
                 entry = {"id": self._new_id(), "group": group,
@@ -458,9 +478,8 @@ class CheckpointStore:
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(prefix=".localforge-", dir=dest.parent)
         try:
-            with os.fdopen(fd, "wb") as out, open(blob, "rb") as src:
-                while chunk := src.read(CHUNK):
-                    out.write(chunk)
+            with os.fdopen(fd, "wb") as out:
+                _copy_hashed(blob, out)
             if mode is not None:
                 os.chmod(temp, mode)  # the file's permissions from before the edit
             _forcing(lambda: os.replace(temp, dest), dest)

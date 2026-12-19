@@ -361,6 +361,15 @@ def test_prune_caps_the_entry_count_by_whole_groups(tmp_path, work, monkeypatch)
     assert [len(store.list(group=g)) for g in groups] == [0, 1, 2]
 
 
+def test_a_save_recreates_a_deleted_blobs_folder(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    shutil.rmtree(store.root / "blobs")
+    entry = edit(store, f, b"v1")
+    store.restore(entry_id=entry["id"])
+    assert f.read_bytes() == b"v0"
+
+
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", clock=clock)
