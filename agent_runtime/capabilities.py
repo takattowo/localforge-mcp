@@ -25,8 +25,8 @@ import time
 import uuid
 from . import checkpoints, documents, repomap
 from .checkpoints import CheckpointError, CheckpointStore, clear_read_only
-from .lsp_bridge import LspBridge
 from .errors import RuntimeFault
+from .lsp_bridge import LspBridge
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography

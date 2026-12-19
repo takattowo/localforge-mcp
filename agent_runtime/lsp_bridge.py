@@ -48,8 +48,8 @@ def specs_for(cfg):
 class LspBridge:
     def __init__(self, cfg, paths):
         self.cfg, self.paths = cfg, paths
-        self.on = bool(cfg.lsp) and cfg.mode not in NO_PROGRAM_MODES
-        self.specs = specs_for(cfg) if self.on else {}
+        self.specs = specs_for(cfg) if cfg.lsp and cfg.mode not in NO_PROGRAM_MODES else {}
+        self.on = bool(self.specs)  # off with no language left too (lsp_languages: [])
         self._manager = None
         self._closed = False
         self._lock = threading.Lock()

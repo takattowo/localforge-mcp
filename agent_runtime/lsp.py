@@ -1705,7 +1705,8 @@ class LspManager:
                     left.append(e)
             # The rest pair up by code and source when difflib finds the old error's line unchanged at exactly
             # the new error's line: the same error, its message changed by an edit elsewhere (a type it names).
-            # Only worth a diff when both sides have errors left over.
+            # Only worth a diff when both sides have errors left over. +base: a Counter with only zero counts is
+            # truthy, unary + drops them.
             moved = _line_map(_split_lines(before["text"]), _split_lines(after["text"])) if left and +base else {}
             loose, fixed = Counter(), 0
             for e in olds:

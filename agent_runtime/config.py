@@ -4,8 +4,8 @@ from pathlib import Path
 import json
 import os
 import re
-from .security import resolve_shell
 from .lsp import default_specs
+from .security import resolve_shell
 
 MODES = {"READ_ONLY", "WORKSPACE", "DEVELOPMENT", "FULL_ACCESS"}
 # The repo folder: localforge.json there is used when no variable names a config.

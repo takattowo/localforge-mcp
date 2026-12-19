@@ -96,6 +96,7 @@ def test_the_lsp_tool_is_listed_only_when_lsp_can_run(lsp_server, tmp_path):
     assert "lsp" not in names(make(ws))
     assert "lsp" not in names(make(ws, lsp=True, mode="WORKSPACE"))  # a mode that runs no programs runs no servers
     assert "lsp" not in names(make(ws, lsp=True, mode="READ_ONLY"))
+    assert "lsp" not in names(make(ws, lsp=True, lsp_languages=[]))  # no language left: off
     with pytest.raises(RuntimeFault, match="Unknown tool: lsp"):
         make(ws).call("lsp", {"action": "status"})
 
