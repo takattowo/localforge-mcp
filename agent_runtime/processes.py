@@ -99,16 +99,16 @@ def harmless_exit(command, code, stderr_empty):
 
     Told by the program's name (argv[0], or a string command's first word when the string
     chains nothing outside quotes and has no escaped or unpaired quote): rg, grep, findstr
-    exit 1 with empty stderr;
-    robocopy 1..7; git diff --exit-code/--quiet and git grep exit 1.
+    exit 1 with empty stderr; robocopy 1..7; git diff --exit-code/--quiet and git grep exit 1.
     """
     if not code:
         return None
     if isinstance(command, str):
         # |, ||, &&, ;, & or a line break outside quotes: the code is the chain's last command's. A quote left
-        # over, or an escaped one (\" or PowerShell's `"), leaves the quoting unknown: no note either.
+        # over, or an escaped one (\" before more text, or PowerShell's `"), leaves the quoting unknown: no note
+        # either. \" before a space or the end closes a quoted folder ("C:\dir\").
         bare = re.sub(r"\"[^\"]*\"|'[^']*'", "", command.strip())
-        if re.search(r"[|;&\n\"']", bare) or '\\"' in command or '`"' in command:
+        if re.search(r"[|;&\n\"']", bare) or re.search(r'\\"(?=\S)', command) or '`"' in command:
             return None
         try:
             words = [word.strip("\"'") for word in shlex.split(command, posix=False)]

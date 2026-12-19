@@ -6358,6 +6358,14 @@ def test_harmless_exit_gives_no_note_when_quotes_are_escaped_or_unpaired(tmp_pat
     assert harmless_exit("rg 'x;y&z' f", 1, True) == "exit code 1: no matches"
 
 
+def test_harmless_exit_reads_a_backslash_before_a_closing_quote_as_part_of_a_path():
+    from agent_runtime.processes import harmless_exit
+    # \" before a space or the end closes a quoted folder; only \" before more text escapes the quote.
+    assert harmless_exit('rg foo "C:\\dir\\"', 1, True) == "exit code 1: no matches"
+    assert harmless_exit('robocopy "C:\\a\\" "D:\\b\\"', 1, True).startswith("robocopy exit code 1")
+    assert harmless_exit('grep "a\\"b" f', 1, True) is None
+
+
 def test_harmless_exit_skips_git_options_and_their_values():
     from agent_runtime.processes import harmless_exit
     grep = "exit code 1: no matches"
