@@ -433,8 +433,8 @@ class CheckpointStore:
         self._require()
         key = _path_key(path) if path is not None else None
         prefix = _path_key(folder).rstrip(os.sep) + os.sep if folder is not None else None
-        out = []
-        with self._lock:
+        picked = []
+        with self._lock:  # a snapshot: where may be slow (a policy check per path), so it runs outside
             for entry in reversed(self._entries.values()):
                 if key is not None and entry["key"] != key:
                     continue
@@ -442,11 +442,16 @@ class CheckpointStore:
                     continue
                 if group is not None and entry["group"] != group:
                     continue
-                if where is not None and not where(entry["path"]):
-                    continue
-                out.append(self._entry_view(entry))
-                if len(out) >= limit:
+                picked.append(dict(entry))
+                if where is None and len(picked) >= limit:
                     break
+        out = []
+        for entry in picked:
+            if where is not None and not where(entry["path"]):
+                continue
+            out.append(self._entry_view(entry))
+            if len(out) >= limit:
+                break
         return out
 
     def group_paths(self, group):

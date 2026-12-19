@@ -124,6 +124,20 @@ def test_list_filters_by_path_folder_and_group_newest_first(store, work):
     assert store.list()[0]["blob"] is True and store.list()[0]["undone"] is False
 
 
+def test_list_runs_its_where_check_without_holding_up_other_calls(store, work):
+    edit(store, work / "a.txt", b"x")
+    blocked = []
+
+    def where(path):  # a slow policy check: another thread's call must not wait for it
+        other = threading.Thread(target=store.stats)
+        other.start()
+        other.join(5)
+        blocked.append(other.is_alive())
+        return True
+
+    assert len(store.list(where=where)) == 1 and blocked == [False]
+
+
 def test_group_paths_names_each_file_of_a_group_once(store, work):
     a, b = work / "a.txt", work / "b.txt"
     a.write_bytes(b"a")
