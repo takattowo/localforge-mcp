@@ -6222,6 +6222,26 @@ def test_idle_stop_that_times_out_is_retried_and_recorded(tmp_path, monkeypatch)
         server.processes.stop(pid, True)
 
 
+def test_execute_whose_idle_stop_failed_keeps_the_command_as_a_process(tmp_path, monkeypatch):
+    server = make(tmp_path)
+
+    def broken(item, force):
+        raise OSError("taskkill missing")
+    monkeypatch.setattr(server.processes, "_stop", broken)
+    out = server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
+    monkeypatch.undo()
+    try:
+        assert out["error_type"] == "idle_timeout" and "taskkill missing" in out["stop_error"], out
+        assert "may still be running" in out["hint"] and f"process stop {out['process_id']}" in out["hint"], out
+        assert server.call("process", {"action": "status", "process_id": out["process_id"]})["state"] == "running"
+        stopped = server.call("process", {"action": "stop", "process_id": out["process_id"], "force": True})
+        # The stop worked: no stale stop_error next to exited.
+        assert stopped["state"] == "exited" and "stop_error" not in stopped, stopped
+    finally:
+        if "process_id" in out:
+            server.processes.stop(out["process_id"], True)
+
+
 def test_execute_counts_no_match_exits_as_success(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("hay\n")

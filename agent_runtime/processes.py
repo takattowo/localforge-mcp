@@ -722,7 +722,10 @@ class ProcessManager:
             job.terminate()
 
     def stop(self, process_id, force=False):
-        self._stop(self._get(process_id), force)
+        item = self._get(process_id)
+        self._stop(item, force)
+        # This stop worked: an idle stop's earlier failure is no longer news.
+        item.stop_error = None
         return self.status(process_id)
 
     def _stop(self, item, force):

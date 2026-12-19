@@ -3169,8 +3169,12 @@ class Capabilities:
             error_type, hint = "cancelled", "The call was cancelled, so its command was stopped."
         elif item.ended == "idle_timeout":
             error_type = "idle_timeout"
-            hint = (f"no output for {item.idle_timeout:g} s: it may be waiting for input; pass `input`, "
-                    "or start it with `process start` and answer with `process write`")
+            if item.stop_error:
+                hint = (f"no output for {item.idle_timeout:g} s, but stopping it failed (see stop_error): it may still "
+                        f"be running, as process {item.id}; `process stop {item.id}` ends it")
+            else:
+                hint = (f"no output for {item.idle_timeout:g} s: it may be waiting for input; pass `input`, "
+                        "or start it with `process start` and answer with `process write`")
             drain()
         elif running or held(item):
             # Still running, or exited while a process it started holds
@@ -3200,7 +3204,9 @@ class Capabilities:
                              if held(item) else ", so what it left running was stopped.")
         elif proc.returncode != 0:
             error_type = "process_exit"
-        if error_type != "backgrounded":
+        # An idle stop that failed leaves it running: kept, so process stop can end it.
+        stuck = error_type == "idle_timeout" and item.stop_error
+        if error_type != "backgrounded" and not stuck:
             self.processes.discard(item)
         with item.lock:
             chunks, last, dropped = list(item.chunks), item.next_seq - 1, set(item.dropped)
@@ -3236,6 +3242,8 @@ class Capabilities:
             result["stdout_path"] = out_path
         if err_path:
             result["stderr_path"] = err_path
+        if stuck:
+            result.update(process_id=item.id, stop_error=item.stop_error)
         if error_type == "backgrounded":
             result["process_id"] = item.id
             result["next_after"] = last
