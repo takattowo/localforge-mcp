@@ -191,9 +191,9 @@ def test_undo_steps_back_one_edit_per_call_and_survives_a_restart(tmp_path, work
     undone = store.undo(f)
     assert f.read_bytes() == b"v1" and undone["undone"] == second["id"]
     # Reverting the undo makes that edit undoable again; the next undo reverts that revert.
-    store.restore(group=undone["undo_group"])
+    revert = store.restore(group=undone["undo_group"])
     assert f.read_bytes() == b"v2"
-    assert store.undo(f)["undone"] != second["id"] and f.read_bytes() == b"v1"
+    assert store.undo(f)["undone"] == store.list(group=revert["undo_group"])[0]["id"] and f.read_bytes() == b"v1"
     store.close()
     again = CheckpointStore(tmp_path / "ck")
     assert again.undo(f)["undone"] == first["id"] and f.read_bytes() == b"v0"
@@ -700,7 +700,7 @@ def test_a_second_store_on_the_same_root_waits_until_the_first_closes(tmp_path, 
     second = CheckpointStore(tmp_path / "ck")
     assert second.save(f, group=second.begin(), action="write") == {"skipped": "in_use"}
     assert second.settle(kept["id"]) == {"skipped": "in_use"}
-    for call in (second.list, lambda: second.undo(f), lambda: second.restore(entry_id=kept["id"]),
+    for call in (second.list, second.prune, lambda: second.undo(f), lambda: second.restore(entry_id=kept["id"]),
                  lambda: second.group_paths(kept["group"])):
         with pytest.raises(CheckpointError) as caught:
             call()
@@ -990,3 +990,40 @@ def test_a_closed_store_says_it_is_closed(tmp_path, work):
         with pytest.raises(CheckpointError) as caught:
             call()
         assert caught.value.code == "in_use" and "store is closed" in caught.value.message
+
+
+def test_restoring_a_file_changed_back_by_hand_gives_unchanged(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    f.write_bytes(b"v0")
+    assert [r["result"] for r in store.restore(entry_id=entry["id"])["restored"]] == ["unchanged"]
+
+
+def test_a_failed_blob_copy_removes_its_temp_file(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+
+    def broken(src, dst=None):
+        dst.write(b"half")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(checkpoints, "_copy_hashed", broken)
+    assert store.save(f, group=store.begin(), action="write")["skipped"] == "error"
+    assert not list((store.root / "blobs").glob(".tmp-*"))
+
+
+def test_a_restore_whose_mark_cannot_be_written_warns(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    entry = edit(store, f, b"v1")
+    real = store._append
+
+    def no_marks(record):
+        if "undone" in record:
+            raise OSError(28, "No space left on device")
+        return real(record)
+
+    monkeypatch.setattr(store, "_append", no_marks)
+    result = store.restore(entry_id=entry["id"])
+    assert f.read_bytes() == b"v0" and result["warning"].startswith("the restore worked but couldn't be recorded")
