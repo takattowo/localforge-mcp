@@ -729,6 +729,32 @@ def test_time_budget_cuts_the_scan_and_says_so(tmp_path):
     assert any("time budget" in n for n in res["notes"])
 
 
+def test_the_scan_stops_at_three_quarters_of_the_time_budget(tmp_path):
+    # t0 is read at 1 s, then one read per file: files at 1, 2 and 3 s pass, the one at 4 s is past 75% of 4 s.
+    write(tmp_path, {f"f{i}.py": f"def fn{i}(): pass\n" for i in range(10)})
+    res = build_map(tmp_path, time_budget_seconds=4, clock=Tick())
+    assert res["files_scanned"] == 3
+
+
+class Jump:
+    """A clock that stands still for `calls` reads, then jumps far past any budget."""
+    def __init__(self, calls):
+        self.left = calls
+
+    def __call__(self):
+        self.left -= 1
+        return 0.0 if self.left >= 0 else 1e6
+
+
+def test_a_ranking_past_the_deadline_is_cut_and_says_so(tmp_path):
+    write(tmp_path, MIXED)
+    # t0 plus one read per file, so the clock jumps right after the scan
+    res = build_map(tmp_path, clock=Jump(1 + len(MIXED)))
+    assert res["files_scanned"] == len(MIXED)
+    assert "time budget: ranking was cut short" in res["notes"] and res["truncated"]
+    assert res["text"]
+
+
 def test_file_cap(tmp_path):
     write(tmp_path, {f"f{i}.py": f"def fn{i}(): pass\n" for i in range(10)})
     res = build_map(tmp_path, max_files=3)

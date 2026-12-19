@@ -443,13 +443,16 @@ def _list_files(root, files, notes):
 
 # --- ranking -------------------------------------------------------------
 
-def _pagerank(edges, personal, damping=0.85, iterations=30):
+def _pagerank(edges, personal, damping=0.85, iterations=30, stop=None):
+    """Returns (rank, cut): cut is True when `stop()` ended it early."""
     n = len(edges)
     total = sum(personal)
     p = [x / total for x in personal]
     out = [sum(e.values()) for e in edges]
     rank = p[:]
     for _ in range(iterations):
+        if stop is not None and stop():
+            return rank, True
         dangling = sum(rank[i] for i in range(n) if not out[i])
         new = [(1 - damping + damping * dangling) * p[i] for i in range(n)]
         for i, e in enumerate(edges):
@@ -459,9 +462,9 @@ def _pagerank(edges, personal, damping=0.85, iterations=30):
                     new[j] += share * w
         delta = sum(abs(a - b) for a, b in zip(new, rank))
         rank = new
-        if delta < 1e-9:
+        if delta < 1e-6:
             break
-    return rank
+    return rank, False
 
 
 @lru_cache(maxsize=None)
@@ -558,6 +561,8 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     notes, elapsed_ms. `cache` is an optional dict that keeps parsed files between calls.
     """
     t0 = clock()
+    deadline = t0 + time_budget_seconds
+    scan_deadline = t0 + 0.75 * time_budget_seconds  # leave a quarter for edges, ranking and render
     root = os.path.abspath(os.fspath(root))
     notes = []
     found, vendored = _list_files(root, files, notes)
@@ -582,7 +587,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
             if time_cut:
                 break
             for rel, status, key, hit, data in pool.map(fetch, order[lo:lo + READ_CHUNK]):
-                if clock() - t0 > time_budget_seconds:
+                if clock() > scan_deadline:
                     time_cut = True
                     break
                 done += 1
@@ -645,7 +650,11 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     edges = [{} for _ in range(n)]
     damped = [_damped(r) for r in rows]
     nref = Counter()
+    rank_cut = False
     for i in range(n):
+        if i % 1000 == 0 and clock() > deadline:
+            rank_cut = True
+            break
         e = edges[i]
         for name, count in refs_of[i].items():
             ds = definers_all.get(name)
@@ -669,7 +678,10 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
         focused.update(hit_files)
     for i in focused:
         personal[i] = FOCUS_WEIGHT * max(n, 1)
-    score = _pagerank(edges, personal) if n else []
+    score, cut = _pagerank(edges, personal, stop=lambda: clock() > deadline) if n else ([], False)
+    if rank_cut or cut:
+        truncated = True
+        notes.append("time budget: ranking was cut short")
 
     # symbols: best first. A file's k-th best symbol is worth score/(1+k), so one big file can't eat the budget.
     symbols_total = sum(len(d) for d in defs_of)
