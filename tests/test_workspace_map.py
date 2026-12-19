@@ -1,11 +1,14 @@
 """workspace map: the repo map (agent_runtime/repomap.py) wired into the server."""
 import json
+import os
+import shutil
+import subprocess
 
 import pytest
 from agent_runtime import repomap
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
-from test_runtime import make
+from test_runtime import _fsmonitor_hook, _git_repo, make
 
 REPO_MAP_KEYS = ("repo_map_time_budget_seconds", "repo_map_max_files", "repo_map_max_file_bytes")
 
@@ -152,3 +155,57 @@ def test_map_runs_in_batch_and_program(tmp_path):
     assert [r["result"]["text"] for r in results] == [direct, direct]
     reply = server.call("program", {"code": f"return lf.workspace(action='map', path={str(repo)!r})['text']"})
     assert reply["ok"] and reply["value"] == direct
+
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git unavailable")
+
+
+def _ignored_repo(root):
+    """A git repo with one committed file and one .gitignore'd source file."""
+    root.mkdir()
+    _git_repo(root, ["one"])
+    (root / ".gitignore").write_text("generated.py\nhook.sh\n")
+    (root / "kept.py").write_text("def kept_function():\n    pass\n")
+    (root / "generated.py").write_text("def generated_function():\n    pass\n")
+    return root
+
+
+@needs_git
+def test_map_lists_files_through_git_without_running_its_hooks(tmp_path):
+    repo = _ignored_repo(tmp_path / "repo")
+    marker = _fsmonitor_hook(repo)
+    text = _map(make(tmp_path), repo)["text"]
+    assert "kept_function" in text and "generated_function" not in text
+    assert not marker.exists()
+
+
+@needs_git
+@pytest.mark.parametrize("mode", ["READ_ONLY", "WORKSPACE"])
+def test_map_walks_the_folder_where_the_mode_forbids_git(tmp_path, mode):
+    repo = _ignored_repo(tmp_path / "repo")
+    marker = _fsmonitor_hook(repo)
+    text = _map(make(tmp_path, mode=mode), repo)["text"]
+    # A walk does not read .gitignore.
+    assert "kept_function" in text and "generated_function" in text
+    assert not marker.exists()
+
+
+def test_map_leaves_out_files_the_read_policy_refuses(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / "secret").mkdir()
+    (repo / "secret" / "keys.py").write_text("def hidden_function():\n    pass\n")
+    (repo / "token.py").write_text("def hidden_token():\n    pass\n")
+    result = _map(make(tmp_path, denied_paths=[str(repo / "secret"), str(repo / "token.py")]), repo)
+    assert "hidden_" not in result["text"] and result["files_total"] == 2
+    assert "left out 2 files the read policy refuses" in result["notes"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_map_does_not_follow_a_junction_out_of_the_read_roots(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "far.py").write_text("def far_function():\n    pass\n")
+    repo = _repo(tmp_path / "roots" / "repo")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(repo / "link"), str(outside)], check=True, capture_output=True)
+    result = _map(make(tmp_path / "roots"), repo)
+    assert "far_function" not in result["text"]

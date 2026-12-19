@@ -637,6 +637,8 @@ GIT_ROOT_TTL_SECONDS = 30
 # workspace get/set_cwd: per git call, and how many dirty paths to list.
 GIT_STATE_TIMEOUT_SECONDS = 5
 GIT_STATE_MAX_DIRTY = 50
+# workspace map: git ls-files, which takes ~2 s on a 40,000-file repo.
+REPO_MAP_GIT_TIMEOUT_SECONDS = 10
 PATH_LOCK_STRIPES = 256
 # Saved outputs kept in the spill folder; older ones are pruned.
 SPILL_KEEP = 100
@@ -1186,12 +1188,54 @@ class Capabilities:
         if not root.is_dir():
             raise RuntimeFault("not_directory", f"Not a directory: {root}")
         budget = max(100, min(8000, int(1000 if budget_tokens is None else budget_tokens)))
-        result = repomap.build_map(root, budget_tokens=budget, focus=focus,
+        files, refused = self._repo_map_files(root)
+        result = repomap.build_map(root, files=files, budget_tokens=budget, focus=focus,
                                    max_files=int(self.cfg.repo_map_max_files),
                                    max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
                                    time_budget_seconds=int(self.cfg.repo_map_time_budget_seconds))
         result["root"] = str(root)
+        if refused:
+            result["notes"].append(f"left out {refused} files the read policy refuses")
         return result
+
+    def _repo_map_files(self, root):
+        """The source files under root to map, as / paths, and how many the read policy refuses.
+
+        git lists them (tracked plus untracked, not ignored) with the hardened call workspace get uses;
+        where the mode forbids git, or git fails, the folder is walked. Each folder goes through the read
+        policy once, so a junction or link out of the read roots is dropped; each file is checked against
+        denied_paths. Resolving every file would cost seconds on a big repo.
+        """
+        names = None
+        if self._may_run_git(root):
+            env = {**safe_environment(self.cfg), **git_environment(self.cfg, True)}
+            try:
+                listed = subprocess.run(
+                    [_git_program(), "-c", "core.fsmonitor=false", "-C", str(root),
+                     "ls-files", "-z", "-c", "-o", "--exclude-standard"],
+                    capture_output=True, timeout=REPO_MAP_GIT_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL, env=env)
+                if listed.returncode == 0:
+                    names = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
+            except (OSError, subprocess.TimeoutExpired, RuntimeFault):
+                pass
+        if names is None:
+            names = [name.replace(os.sep, "/") for name in repomap._walk_files(str(root))]
+        folders, kept, refused = {}, [], 0
+        for name in names:
+            if os.path.splitext(name)[1].lower() not in repomap.SOURCE_EXTS:
+                continue
+            parent, _, base = name.rpartition("/")
+            if parent not in folders:
+                try:
+                    folders[parent] = self.paths.resolve(root / parent, access="read")
+                except RuntimeFault:
+                    folders[parent] = None
+            folder = folders[parent]
+            if folder is None or any((folder / base).is_relative_to(denied) for denied in self.paths.denied):
+                refused += 1
+            else:
+                kept.append(name)
+        return kept, refused
 
     def _workspace_info(self):
         # One read: a parallel set_cwd must not mix two folders.
