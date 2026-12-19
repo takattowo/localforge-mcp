@@ -889,3 +889,24 @@ def test_undo_reports_a_file_it_cannot_read_instead_of_raising(store, work, monk
     with pytest.raises(CheckpointError) as caught:
         store.undo(f)
     assert caught.value.code == "restore_failed" and str(f) in caught.value.message
+
+
+def test_a_failed_group_restore_names_what_it_did_in_fields_too(store, work, monkeypatch):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b0")
+    group = store.begin()
+    edit(store, a, b"a1", group)
+    edit(store, b, b"b1", group)
+    real_save = store.save
+
+    def save(path, **kwargs):
+        if str(path) == str(b):
+            return {"skipped": "error", "error": "OSError: disk full"}
+        return real_save(path, **kwargs)
+
+    monkeypatch.setattr(store, "save", save)
+    with pytest.raises(CheckpointError) as caught:
+        store.restore(group=group)
+    assert caught.value.restored == [str(a)]
+    assert f"restore group {caught.value.undo_group} puts" in caught.value.message

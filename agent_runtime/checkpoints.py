@@ -45,6 +45,8 @@ class CheckpointError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.restored = []  # a restore that failed midway: the paths it had already put back
+        self.undo_group = None  # and the group that puts those back
 
 
 def default_root():
@@ -505,11 +507,13 @@ class CheckpointStore:
                 try:
                     restored.append(self._restore_one(entry, last[entry["group"], entry["key"]], undo_group, own))
                 except (OSError, CheckpointError) as e:
-                    done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
+                    changed = [r["path"] for r in restored if r["result"] != "unchanged"]
                     code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
                                  else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
-                    raise CheckpointError(code, f"{why}. Restored before it: {done}; "
-                                          f"restore group {undo_group} puts those back.") from e
+                    err = CheckpointError(code, f"{why}. Restored before it: {', '.join(changed) or 'none'}; "
+                                          f"restore group {undo_group} puts those back.")
+                    err.restored, err.undo_group = changed, undo_group
+                    raise err from e
             result = {"restored": restored, "undo_group": undo_group}
             with self._lock:
                 marks, clears = self._marks_for(targets, skipped, revived, pos, by_key)
