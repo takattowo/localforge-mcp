@@ -1275,9 +1275,28 @@ class Capabilities:
         Resolving every file would cost seconds on a big repo.
         """
         names = None
-        listed = self._repo_map_git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
-        if listed is not None and listed.returncode == 0:
-            names = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
+        # Untracked folders come back whole (--directory) and are walked pruned: git itself would follow a junction
+        # loop in one until its timeout.
+        tracked = self._repo_map_git(root, "ls-files", "-z", "-c")
+        others = (self._repo_map_git(root, "ls-files", "-z", "-o", "--directory", "--exclude-standard")
+                  if tracked is not None and tracked.returncode == 0 else None)
+        if tracked is not None and others is not None and others.returncode == 0:
+            names = [name for name in tracked.stdout.decode("utf-8", "replace").split("\0") if name]
+            walked = []
+            for name in others.stdout.decode("utf-8", "replace").split("\0"):
+                if name.endswith("/"):
+                    walked += [name + part.replace(os.sep, "/") for part in repomap.iter_files(str(root / name))]
+                elif name:
+                    names.append(name)
+            if walked:
+                # The walk doesn't know .gitignore: git drops what it ignores.
+                ignored = self._repo_map_git(root, "check-ignore", "--stdin", "-z",
+                                             input="\0".join(walked).encode("utf-8"))
+                if ignored is None or ignored.returncode not in (0, 1):
+                    names = None
+                else:
+                    drop = set(ignored.stdout.decode("utf-8", "replace").split("\0"))
+                    names += [name for name in walked if name not in drop]
         notes = []
         if names == []:
             # Only when git ignores the folder itself, not when it merely ignores the files in it.
@@ -1314,15 +1333,16 @@ class Capabilities:
             notes.append(f"left out {linked} files reached through links")
         return kept, notes
 
-    def _repo_map_git(self, root, *args):
+    def _repo_map_git(self, root, *args, input=None):
         """The hardened git call workspace get uses, run in root; None where the mode forbids git or git can't run."""
         if not self._may_run_git(root):
             return None
         env = {**safe_environment(self.cfg), **git_environment(self.cfg, True)}
+        feed = None if input is not None else subprocess.DEVNULL
         try:
             return subprocess.run([_git_program(), "-c", "core.fsmonitor=false", "-C", str(root), *args],
-                                  capture_output=True, timeout=REPO_MAP_GIT_TIMEOUT_SECONDS,
-                                  stdin=subprocess.DEVNULL, env=env)
+                                  capture_output=True, timeout=REPO_MAP_GIT_TIMEOUT_SECONDS, env=env,
+                                  input=input, stdin=feed)
         except (OSError, subprocess.TimeoutExpired, RuntimeFault):
             return None
 

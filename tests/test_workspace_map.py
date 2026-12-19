@@ -426,6 +426,31 @@ def test_a_git_listing_does_not_follow_junctions(tmp_path):
 
 
 @needs_git
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_git_listing_does_not_walk_a_junction_loop_in_an_untracked_folder(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])("add", "-A")
+    (repo / "new" / "deep").mkdir(parents=True)
+    (repo / "new" / "fresh.py").write_text("def fresh_function():\n    pass\n")
+    (repo / "new" / "gen.py").write_text("def generated_function():\n    pass\n")
+    (repo / ".gitignore").write_text("gen.py\n")
+    _junction(repo / "new" / "deep" / "loop", repo / "new")
+    server = make(tmp_path)
+    seen, real = [], server.cap._repo_map_git
+
+    def spy(root, *args, **kwargs):
+        out = real(root, *args, **kwargs)
+        if out is not None:
+            seen.extend(name for name in out.stdout.decode("utf-8", "replace").split("\0") if name)
+        return out
+    monkeypatch.setattr(server.cap, "_repo_map_git", spy)
+    result = _map(server, repo)
+    # The ignored file in the untracked folder stays out, and git never walks the loop in it.
+    assert _paths(result) == ["app.py", "core/engine.py", "new/fresh.py"], result
+    assert not [name for name in seen if "loop" in name], seen
+
+
+@needs_git
 def test_a_git_listing_that_times_out_falls_back_to_a_walk(tmp_path, monkeypatch):
     repo = _repo(tmp_path / "repo")
     _git_repo(repo, ["one"])
