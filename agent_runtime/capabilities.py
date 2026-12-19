@@ -2289,8 +2289,9 @@ class Capabilities:
             out.update(results=found[start:start + maximum], truncated=len(found) > start + maximum)
         elif offset is not None:
             out["results"] = out["results"][start:]
-        if out.get("exit_code") not in (None, 0, 1):
-            # ripgrep stopped early (see error): matches may be missing, so no next page.
+        if out.get("exit_code") not in (None, 0, 1, 2):
+            # ripgrep stopped early (see error): matches may be missing, so no next page. Exit 2 (files it
+            # could not read, see error) skips the same files on every page, so paging still holds.
             out["incomplete"] = True
         elif offset is not None and out.get("truncated"):
             out["next_offset"] = start + maximum

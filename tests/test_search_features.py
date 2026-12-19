@@ -118,6 +118,31 @@ def test_ripgrep_crash_leaves_the_page_incomplete(tmp_path, monkeypatch):
     assert server.call("search", {"query": "hit", "count": True})["incomplete"] is True
 
 
+def test_unreadable_files_keep_the_page_complete(tmp_path, monkeypatch):
+    # Exit 2: some files could not be read. They are skipped the same way on every page, so paging holds.
+    if not find_rg():
+        pytest.skip("ripgrep unavailable")
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\nhit\n")
+    (tmp_path / "b.txt").write_text("hit\n")
+    real = Capabilities._run_rg
+
+    def unreadable(self, command, cwd=None):
+        result = real(self, command, cwd=cwd)
+        result.returncode, result.stderr = 2, "c.txt: Access is denied. (os error 5)\n"
+        return result
+
+    monkeypatch.setattr(Capabilities, "_run_rg", unreadable)
+    page = server.call("search", {"query": "hit", "offset": 0, "max_results": 1})
+    assert "incomplete" not in page and page["next_offset"] == 1 and "denied" in page["error"]
+    cut = server.call("search", {"query": "hit", "max_results": 1})
+    assert "incomplete" not in cut and "hint" in cut and "denied" in cut["error"]
+    counts = server.call("search", {"query": "hit", "count": True, "offset": 0, "max_results": 1})
+    assert "incomplete" not in counts and counts["next_offset"] == 1 and "denied" in counts["error"]
+    names = server.call("search", {"files_only": True, "offset": 0, "max_results": 1})
+    assert "incomplete" not in names and names["next_offset"] == 1 and "denied" in names["error"]
+
+
 @ENGINES
 def test_multiline_match_is_a_block_of_consecutive_lines(tmp_path, request, engine):
     # ripgrep reports matches on consecutive lines as one: the Python engine does too.
