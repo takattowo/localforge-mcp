@@ -1476,13 +1476,15 @@ class LspManager:
         return {**record, "items": best["diagnostics"], "fresh": True, "at": self.clock()}, True
 
     def diagnostics(self, path, wait=0, max_results=50):
-        """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set;
-        without one, status timeout and stale with the last known set."""
+        """path's diagnostics after a sync from disk, waiting up to max(wait, edit_wait) for a fresh set, the
+        start included; without one, status timeout and stale with the last known set (known false: none)."""
+        started = self.clock()
+
         def work(s, client):
             budget = max(wait, s.spec.edit_wait)
             text = self._read(path)
             self._push(s, client, path, text, True)
-            diag, fresh = self._fresh_diag(s, client, path, self.clock() + budget)
+            diag, fresh = self._fresh_diag(s, client, path, started + budget)  # one deadline, start included
             entries = _diag_entries((diag or {}).get("items"), (diag or {}).get("text"))  # the text it was for
             counts = dict.fromkeys(SEVERITIES, 0)
             for e in entries:
@@ -1502,7 +1504,7 @@ class LspManager:
         """The errors new_text brings over old_text in path, which already holds new_text on disk.
         Never waits for a start: starting or unavailable at once. Else ok, pending (no fresh set while the
         server shows progress), timeout or error, within 2 x edit_wait. path stays open with new_text."""
-        started, key = time.monotonic(), _key(path)
+        started, key = self.clock(), _key(path)
 
         def work(s, client):
             wait = s.spec.edit_wait
@@ -1512,13 +1514,20 @@ class LspManager:
                 fresh = bool(doc.get("hash") == _digest(old_text) and before and before["fresh"]
                              and before["version"] == doc["version"] and before["epoch"] == s.epoch)
             if not fresh:  # with old_text open already (only the epoch moved), this is one fetch, no push
-                self._push(s, client, path, old_text, False)
-                before, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
+                try:
+                    self._push(s, client, path, old_text, False)
+                    before, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
+                except BaseException:
+                    try:  # the document must still end with new_text
+                        self._push(s, client, path, new_text, False)
+                    except LspError:
+                        pass  # the first error is the one to report
+                    raise
             # no didSave though it equals the disk now: basedpyright re-checks on save, ~250 ms per check
             self._push(s, client, path, new_text, False)
             if fresh:
                 after, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
-            ms = round((time.monotonic() - started) * 1000)
+            ms = round((self.clock() - started) * 1000)
             if not fresh:
                 busy = client.progress_active()
                 return {"status": "pending" if busy else "timeout", "ms": ms,

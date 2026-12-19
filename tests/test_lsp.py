@@ -1647,6 +1647,14 @@ def test_no_pull_once_the_deadline_has_passed(manager, tmp_path):
     assert m.diagnostics(a)["status"] == "timeout" and not pulls(tmp_path)
 
 
+def test_diagnostics_has_one_deadline_for_the_start_and_the_fresh_set(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, settle=30, wait=0.5, extra={"start_delay": 1.5})})  # never fresh
+    started = time.monotonic()
+    r = m.diagnostics(a, wait=4)  # the start takes part of the 4 s
+    assert r["status"] == "timeout" and time.monotonic() - started < 4 + 1.2
+
+
 # --- prefetch ---
 
 def test_prefetch_caches_the_baseline_for_check_edit(manager, tmp_path):
@@ -1819,6 +1827,17 @@ def test_check_edit_server_error(manager, tmp_path):
     ok(m, a)
     r = m.check_edit(a, "E1\n", "E2\n")
     assert r["status"] == "error" and "boom" in r["message"]
+    assert m.document(a)["text"] == "E2\n" and changes(tmp_path) == ["E2\n"]  # new_text went out all the same
+
+
+def test_check_edit_times_itself_with_the_manager_clock(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)}, clock=lambda: 2 * time.monotonic())  # twice as fast
+    ok(m, a)
+    started = time.monotonic()
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    took = time.monotonic() - started
+    assert r["status"] == "ok" and r["ms"] >= 1.5 * took * 1000
 
 
 def test_check_edit_two_files_at_once(manager, tmp_path):
