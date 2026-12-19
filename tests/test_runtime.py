@@ -5136,7 +5136,7 @@ def test_execute_kills_a_grandchild_holding_the_pipes_on_kill_on_timeout(tmp_pat
 def _fake_entry(code, pumps=(), job=None, started=None):
     import types
     return types.SimpleNamespace(proc=types.SimpleNamespace(pid=4242, poll=lambda: code), pumps=list(pumps),
-                                 job=job, started=time.time() if started is None else started)
+                                 job=job, started=time.time() if started is None else started, ended=None)
 
 
 def _held_pump():
@@ -5982,3 +5982,62 @@ def test_a_cancelled_execute_stops_its_command(tmp_path):
     assert time.monotonic() - started < 3
     time.sleep(3.5)
     assert not late.exists() and not server.processes.items
+
+
+SILENT = "import time; print('asking', flush=True); time.sleep(30)"
+
+
+def test_execute_stops_a_command_silent_past_its_idle_timeout(tmp_path):
+    server = make(tmp_path)
+    started = time.monotonic()
+    out = server.call("execute", {"command": [sys.executable, "-c", SILENT], "idle_timeout": 1})
+    assert out["success"] is False and out["error_type"] == "idle_timeout", out
+    assert "asking" in out["stdout"] and "no output for 1 s" in out["hint"] and "process write" in out["hint"], out
+    assert time.monotonic() - started < 15 and _exec_entries(server) == []
+    # Output resets the clock: printing every 0.3 s for 2 s outlives a 1 s idle timeout.
+    chatty = server.call("execute", {"command": [sys.executable, "-c", (
+        "import time\nfor n in range(7): print(n, flush=True); time.sleep(0.3)")], "inactivity_timeout": "1"})
+    assert chatty["success"] and chatty["error_type"] is None, chatty
+
+
+def test_idle_timeout_defaults_from_config_and_is_checked(tmp_path):
+    server = make(tmp_path, idle_timeout_seconds=1)
+    assert server.cap.execute([sys.executable, "-c", SILENT])["error_type"] == "idle_timeout"
+    # 0 turns it off for one call.
+    off = server.cap.execute([sys.executable, "-c", "import time; time.sleep(2)"], idle_timeout=0)
+    assert off["success"], off
+    for bad in (-1, 86401, float("inf"), float("nan")):
+        with pytest.raises(RuntimeFault) as exc:
+            server.cap.execute([sys.executable, "-c", "pass"], idle_timeout=bad)
+        assert exc.value.code == "invalid_arguments"
+        with pytest.raises(RuntimeFault) as exc:
+            server.processes.start([sys.executable, "-c", "pass"], idle_timeout=bad)
+        assert exc.value.code == "invalid_arguments"
+    path = tmp_path / "localforge.json"
+    for bad in (-1, 86401, "5", True):
+        path.write_text(json.dumps({"workspace_root": str(tmp_path), "idle_timeout_seconds": bad}))
+        with pytest.raises(ValueError, match="idle_timeout_seconds"):
+            Config.load(str(path))
+    path.write_text(json.dumps({"workspace_root": str(tmp_path), "idle_timeout_seconds": 2.5}))
+    assert Config.load(str(path)).idle_timeout_seconds == 2.5
+
+
+def test_process_ends_a_silent_process_at_its_idle_timeout(tmp_path):
+    server = make(tmp_path)
+    pid = server.call("process", {"action": "start", "command": [sys.executable, "-c", SILENT],
+                                  "idle_timeout": 1})["process_id"]
+    done = server.call("process", {"action": "wait", "process_id": pid, "wait_ms": 20000})
+    assert done["state"] == "exited" and done["ended"] == "idle_timeout", done
+    assert server.processes.status(pid)["ended"] == "idle_timeout"
+    assert server.processes.read(pid)["ended"] == "idle_timeout"
+    # Without one, nothing ends it, and status has no ended key.
+    quiet = server.processes.start([sys.executable, "-c", SILENT])["process_id"]
+    try:
+        assert "ended" not in server.processes.wait(quiet, wait_ms=1500)
+    finally:
+        server.processes.stop(quiet, True)
+    # An execute moved to the background keeps its idle timeout.
+    out = server.cap.execute([sys.executable, "-c", SILENT], timeout=0.5, idle_timeout=2)
+    assert out["error_type"] == "backgrounded", out
+    later = server.processes.wait(out["process_id"], wait_ms=20000)
+    assert later["state"] == "exited" and later["ended"] == "idle_timeout", later

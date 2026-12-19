@@ -26,6 +26,8 @@ class Config:
     # execute with no timeout waits this long in the foreground, then
     # leaves the command running in the background as a process entry.
     execute_background_after_seconds: int = 120
+    # execute and process start stop a command silent this long (seconds); 0 is off.
+    idle_timeout_seconds: float = 0
     max_capture_bytes: int = 1_000_000
     max_file_read_bytes: int = 1_000_000
     max_read_chars: int = 60_000
@@ -147,6 +149,9 @@ class Config:
         if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not (
                 interval == 0 or 0.05 <= interval <= 86400):
             raise ValueError("progress_interval_seconds must be 0 (off) or a number of seconds from 0.05 to 86400")
+        idle = cfg.idle_timeout_seconds
+        if isinstance(idle, bool) or not isinstance(idle, (int, float)) or not 0 <= idle <= 86400:
+            raise ValueError("idle_timeout_seconds must be 0 (off) or a number of seconds up to 86400")
         if not isinstance(cfg.edit_checks, dict) or not all(
                 isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
                 for argv in cfg.edit_checks.values()):

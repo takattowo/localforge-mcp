@@ -2834,7 +2834,7 @@ class Capabilities:
         return shown, full_cut or shown_cut, path
 
     def execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
-                kill_on_timeout=False, cancel=None):
+                kill_on_timeout=False, cancel=None, idle_timeout=None):
         work = self.paths.resolve(cwd or ".", cwd=self.cwd, access="read", must_exist=True)
         command = coerce_command(command)
         stdin_bytes = None
@@ -2857,7 +2857,7 @@ class Capabilities:
             # No input: an empty stdin, not a closed pipe, which tools
             # such as rg read as piped input instead of searching the cwd.
             item = self.processes.spawn(command, str(work), shell, env, f"exec-{uuid.uuid4().hex[:10]}",
-                                        enforce_limit=False,
+                                        enforce_limit=False, idle_timeout=idle_timeout,
                                         stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL)
         except OSError as e:
             return {"success": False, "command": command, "cwd": str(work), "exit_code": None,
@@ -2897,6 +2897,11 @@ class Capabilities:
         running = proc.poll() is None
         if cancelled:
             error_type, hint = "cancelled", "The call was cancelled, so its command was stopped."
+        elif item.ended == "idle_timeout":
+            error_type = "idle_timeout"
+            hint = (f"no output for {item.idle_timeout:g} s: it may be waiting for input; pass `input`, "
+                    "or start it with `process start` and answer with `process write`")
+            drain()
         elif running or held(item):
             # Still running, or exited while a process it started holds
             # its output open: either way it can move to the background.

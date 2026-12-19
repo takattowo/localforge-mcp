@@ -92,6 +92,7 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `allow_shell_commands` | `true` | `false` refuses string commands (`shell_denied`); argv arrays still run. |
 | `default_timeout_seconds` | `600` | Wait for `kill_on_timeout` calls; a longer explicit `timeout` gets a `warning`. |
 | `execute_background_after_seconds` | `120` | Foreground wait of an `execute` without `timeout`; also the time budget of a sequential `batch`. |
+| `idle_timeout_seconds` | `0` | Default `idle_timeout` of `execute` and `process start`: stop a command that prints nothing for this many seconds (0 to 86400; `0` is off). |
 | `max_processes` | `50` | Processes running or still holding output. |
 | `process_ttl_seconds` | `3600` | An exited process stays listed and readable until this long after its start. |
 | `kill_children_on_exit` | `true` | Put children in a kill-on-close Windows job, so they end when the server does. |
@@ -192,7 +193,9 @@ Presets `status`, `diff`, `log`, `show`, `branch`, `root`, plus `run` with any a
 
 ### `execute`
 
-Runs a command and waits. Prefer argv arrays (`{"command": ["npm", "test"], "cwd": "C:\\src\\app"}`); a string runs in `default_shell`. Arguments: `cwd`, `timeout` (seconds), `kill_on_timeout`, `shell`, `env` (per call; nothing carries over), `input` (stdin, max 65536 chars; empty stdin otherwise).
+Runs a command and waits. Prefer argv arrays (`{"command": ["npm", "test"], "cwd": "C:\\src\\app"}`); a string runs in `default_shell`. Arguments: `cwd`, `timeout` (seconds), `kill_on_timeout`, `idle_timeout` (seconds), `shell`, `env` (per call; nothing carries over), `input` (stdin, max 65536 chars; empty stdin otherwise).
+
+- `idle_timeout` (alias `inactivity_timeout`; default `idle_timeout_seconds`, `0` off) stops the command's process tree once it has printed nothing on stdout or stderr for that many seconds, counted from launch and reset by every byte: `success: false`, `error_type: "idle_timeout"`, the output so far, and a `hint` to pass `input` or to run it with `process start` and answer with `process write`. A command moved to the background keeps its idle timeout.
 
 - Each stream returns at most `max_inline_output_bytes`, head and tail; cut output is saved as `stdout_path`/`stderr_path` for `filesystem read` or `search`.
 - A command still running at its timeout (default `execute_background_after_seconds`) keeps running as a process entry: `success: false`, `error_type: "backgrounded"`, `process_id` (`exec-...`), `next_after`. Follow it with `process wait`/`read`, end it with `process stop`. `kill_on_timeout: true` stops it instead (`error_type: "timeout"`). So does a full `max_processes`. A command that exits while something it started holds its output is kept the same way.
@@ -203,7 +206,7 @@ Runs a command and waits. Prefer argv arrays (`{"command": ["npm", "test"], "cwd
 
 ### `process`
 
-Actions `start` (`command`, optional `process_id`, `cwd`, `env`, `shell`), `read` (`after` cursor from `next_after`, `limit_bytes`, `wait_ms` or `timeout` in seconds, `format` `text` or `chunks`), `wait`, `write` (stdin `text`), `status`, `list`, `restart`, `stop` (stops the whole tree; `force` kills it).
+Actions `start` (`command`, optional `process_id`, `cwd`, `env`, `shell`, `idle_timeout`: stop it after that many seconds without output, then `status`, `read` and `wait` show `ended: "idle_timeout"`), `read` (`after` cursor from `next_after`, `limit_bytes`, `wait_ms` or `timeout` in seconds, `format` `text` or `chunks`), `wait`, `write` (stdin `text`), `status`, `list`, `restart`, `stop` (stops the whole tree; `force` kills it).
 
 `wait` blocks until the process exits, a finished output line matches the regex `pattern`, or `wait_ms` passes (default and max 60000; `timeout`, in seconds, works as `wait_ms`), and returns `reason` (`matched`, `exited`, `timeout`), `matched`, `tail` (`tail_lines`, default 40) and `next_after`; a `wait` from that cursor goes on after the matched line. Use it instead of polling `read` during builds and tests. `cursor_lost: true` means older output was dropped from the buffer. Process state is in memory only: a restart forgets it, an exited process is dropped `process_ttl_seconds` after its start (or when `max_processes` is reached), and a lookup of a dropped id says so.
 

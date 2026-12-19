@@ -56,6 +56,11 @@ class Managed:
     # matched line, so a wait from that cursor goes on from there;
     # seqs of the last chunks whose unfinished line it matched at exit).
     marks: dict = field(default_factory=dict)
+    # Seconds without output before the tree is stopped (0: never), the
+    # last output's monotonic time, and why it ended early, if it did.
+    idle_timeout: float = 0
+    last_output: float = field(default_factory=time.monotonic)
+    ended: str | None = None
 
     def __post_init__(self):
         self.chunk_cond = threading.Condition(self.lock)
@@ -68,6 +73,18 @@ def held(item):
     process exited, so it is kept and counted like a running one.
     """
     return any(p.is_alive() for p in item.pumps)
+
+
+def idle_seconds(value, default):
+    """A call's idle_timeout in seconds (None: default); 0 is off."""
+    value = default if value is None else value
+    try:
+        seconds = -1.0 if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        seconds = -1.0
+    if not 0 <= seconds <= 86400:
+        raise RuntimeFault("invalid_arguments", "idle_timeout must be 0 (off) or a number of seconds up to 86400")
+    return seconds
 
 
 # Dropped ids remembered for process_not_found; the oldest go first.
@@ -130,6 +147,7 @@ class ProcessManager:
                 data = os.read(pipe.fileno(), 4096)
                 if not data:
                     break
+                item.last_output = time.monotonic()
                 text = decoder.decode(data)
                 if not text:
                     continue
@@ -154,11 +172,11 @@ class ProcessManager:
                 item.chunk_cond.notify_all()
             pipe.close()
 
-    def start(self, command, cwd=None, shell=False, env=None, process_id=None, base_cwd=None):
-        return self.status(self.spawn(command, cwd, shell, env, process_id, base_cwd).id)
+    def start(self, command, cwd=None, shell=False, env=None, process_id=None, base_cwd=None, idle_timeout=None):
+        return self.status(self.spawn(command, cwd, shell, env, process_id, base_cwd, idle_timeout=idle_timeout).id)
 
     def spawn(self, command, cwd=None, shell=False, env=None, process_id=None, base_cwd=None,
-              enforce_limit=True, stdin=subprocess.PIPE):
+              enforce_limit=True, stdin=subprocess.PIPE, idle_timeout=None):
         """Start a managed process and return its entry.
 
         enforce_limit=False skips the max_processes check; execute
@@ -170,6 +188,7 @@ class ProcessManager:
         # resolves against it, like execute.
         work = self.paths.resolve(cwd or ".", cwd=base_cwd, access="read", must_exist=True)
         command = coerce_command(command)
+        idle = idle_seconds(idle_timeout, self.cfg.idle_timeout_seconds)
         shell = bool(shell or isinstance(command, str))
         self.policy.authorize_command(command, work, shell)
         active = self._gc()
@@ -195,7 +214,8 @@ class ProcessManager:
                 # a clean exit (see agent_runtime/job.py).
                 job_adopt(proc.pid)
             # After job_adopt, so this job nests inside that one.
-            item = Managed(pid, proc, command, str(work), shell, env, time.time(), job=job_track(proc.pid))
+            item = Managed(pid, proc, command, str(work), shell, env, time.time(), job=job_track(proc.pid),
+                           idle_timeout=idle)
             self.items[pid] = item
             # A reused id is live again; a later drop records it as the newest.
             self.gone.pop(pid, None)
@@ -203,7 +223,25 @@ class ProcessManager:
             pump = threading.Thread(target=self._pump, args=(item, pipe, stream), daemon=True)
             item.pumps.append(pump)
             pump.start()
+        if idle:
+            threading.Thread(target=self._watch_idle, args=(item,), daemon=True).start()
         return item
+
+    def _watch_idle(self, item):
+        """Stop item's tree once it has printed nothing for item.idle_timeout seconds."""
+        with item.lock:
+            while item.proc.poll() is None or held(item):
+                left = item.last_output + item.idle_timeout - time.monotonic()
+                if left <= 0:
+                    item.ended = "idle_timeout"
+                    break
+                # Pumps notify on output; the slice catches the exit, which nothing notifies.
+                item.chunk_cond.wait(min(left, 0.25))
+        if item.ended:
+            try:
+                self._stop(item, True)
+            except subprocess.TimeoutExpired:
+                pass
 
     def active(self):
         """Running processes plus exited ones whose output is still held,
@@ -502,7 +540,10 @@ class ProcessManager:
             job.terminate()
 
     def stop(self, process_id, force=False):
-        item = self._get(process_id)
+        self._stop(self._get(process_id), force)
+        return self.status(process_id)
+
+    def _stop(self, item, force):
         self._terminate_tree(item, force)
         try:
             item.proc.wait(timeout=10)
@@ -514,7 +555,6 @@ class ProcessManager:
             # (a graceful close, or taskkill /F finishing late), so end what
             # it left running through its job now that it is gone.
             item.job.terminate()
-        return self.status(process_id)
 
     def restart(self, process_id):
         old = self._get(process_id)
@@ -522,16 +562,19 @@ class ProcessManager:
         self.stop(process_id, True)
         with self.lock:
             self.items.pop(process_id, None)
-        return self.start(command, cwd, shell, env, process_id)
+        return self.start(command, cwd, shell, env, process_id, idle_timeout=old.idle_timeout)
 
     def status(self, process_id):
         item = self._get(process_id)
         code = item.proc.poll()
-        return {
+        result = {
             "process_id": process_id, "pid": item.proc.pid,
             "state": "running" if code is None else "exited", "exit_code": code,
             "command": item.command, "cwd": item.cwd, "started_at": item.started,
         }
+        if item.ended:
+            result["ended"] = item.ended
+        return result
 
     def list(self):
         self._gc()
