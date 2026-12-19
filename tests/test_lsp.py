@@ -1655,6 +1655,27 @@ def test_diagnostics_has_one_deadline_for_the_start_and_the_fresh_set(manager, t
     assert r["status"] == "timeout" and time.monotonic() - started < 4 + 1.2
 
 
+def test_diagnostics_waits_past_edit_wait_when_asked(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, settle=1.0, wait=0.3)})  # a fresh pull needs 1 s
+    ok(m, a)
+    assert m.diagnostics(a)["status"] == "timeout"  # edit_wait alone is too short
+    touch(a, "E1\nE2\n")
+    r = m.diagnostics(a, wait=3)
+    assert (r["status"], r["total"]) == ("ok", 2)
+
+
+def test_an_unchanged_pull_after_a_version_change_keeps_the_items(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1 W2\n")
+    m = manager({"python": lint_spec(tmp_path, settle=0, rid_by_items=True)})  # same items, same resultId
+    ok(m, a)
+    first = m.diagnostics(a)
+    touch(a, "E1 W2\nx\n")  # a new version with the same diagnostics: the pull answers unchanged
+    r = m.diagnostics(a)
+    assert (r["status"], r["total"], r["diagnostics"]) == ("ok", 2, first["diagnostics"])
+    assert pulls(tmp_path)[-1]["previousResultId"].startswith("i")
+
+
 # --- prefetch ---
 
 def test_prefetch_caches_the_baseline_for_check_edit(manager, tmp_path):
@@ -1838,6 +1859,30 @@ def test_check_edit_times_itself_with_the_manager_clock(manager, tmp_path):
     r = m.check_edit(a, "E1\n", "E1\nE2\n")
     took = time.monotonic() - started
     assert r["status"] == "ok" and r["ms"] >= 1.5 * took * 1000
+
+
+def test_check_edit_can_time_out_in_the_after_phase_only(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, settle=1.0, wait=0.4)})  # a fresh pull needs 1 s
+    ok(m, a)
+    assert m.prefetch(a)  # its fetch has the ready_timeout, so it gets fresh
+    wait_until(lambda: ((m.document(a) or {}).get("diag") or {}).get("fresh"), 10)
+    touch(a, "E1\nE2\n")
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], "new_errors" in r) == ("timeout", False)
+    assert changes(tmp_path) == ["E1\nE2\n"]  # the baseline came from the cache
+
+
+def test_check_edit_baseline_is_not_cached_after_set_text(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    assert m.diagnostics(a)["status"] == "ok"  # cached for E1
+    m.set_text(a, "W1\n")  # the server's copy is not old_text any more
+    touch(a, "E1\nE2\n")
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    assert (r["status"], r["new_count"]) == ("ok", 1)
+    assert changes(tmp_path) == ["W1\n", "E1\n", "E1\nE2\n"]  # old_text went out again for the baseline
 
 
 def test_check_edit_two_files_at_once(manager, tmp_path):
