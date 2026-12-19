@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import lsp, repomap
 from .errors import RuntimeFault
+from .security import _env_denied
 
 ACTIONS = ("definition", "references", "implementations", "hover", "symbols", "workspace_symbols", "calls",
            "diagnostics", "status", "restart", "stop")
@@ -66,8 +67,14 @@ class LspBridge:
             if self._manager is None and self.on and not self._closed:
                 self._manager = lsp.LspManager(self._roots, specs=self.specs, overrides=self.cfg.lsp_overrides,
                                                tsserver=self.cfg.lsp_tsserver, opt_in=self.cfg.lsp_opt_in,
-                                               max_open=int(self.cfg.lsp_max_open))
+                                               max_open=int(self.cfg.lsp_max_open), spawn=self._spawn)
             return self._manager
+
+    def _spawn(self, argv, cwd, env):
+        """A server runs repo code (plugins, import hooks, MSBuild): LocalForge's environment minus
+        deny_environment, the rule the MCP hub uses."""
+        env = {k: v for k, v in os.environ.items() if not _env_denied(self.cfg, k)}
+        return lsp.default_spawn(argv, cwd, env)
 
     def close(self):
         with self._lock:

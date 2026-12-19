@@ -199,6 +199,17 @@ def test_lsp_needs_absolute_paths(lsp_server):
     assert e.value.code == "relative_path"
 
 
+@pytest.mark.lsp
+def test_servers_get_the_environment_without_denied_variables(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "not-for-servers")
+    envs, real_spawn = [], lsp.default_spawn
+    monkeypatch.setattr(lsp, "default_spawn", lambda argv, cwd, env: envs.append(env) or real_spawn(argv, cwd, env))
+    started(server, tl.touch(ws / "a.py"))
+    assert envs and envs[0] is not None and "PATH" in {k.upper() for k in envs[0]}
+    assert "AWS_SECRET_ACCESS_KEY" not in {k.upper() for k in envs[0]}
+
+
 def started(server, path):
     """Start path's server through the lsp tool and wait until it is ready."""
     assert server.call("lsp", {"action": "symbols", "path": str(path), "wait": 15})["status"] == "ok"
