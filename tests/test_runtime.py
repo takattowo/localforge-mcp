@@ -2434,7 +2434,8 @@ def _stdio_run(server, monkeypatch, messages, wait_after=0.0):
     """Run server.run_stdio on messages (a number there pauses that many seconds, a function waits until
     it returns true for what has been written so far); returns what was fed and what was written, each
     as [(seconds since start, message)]."""
-    started = time.monotonic()
+    # perf_counter: before 3.13, monotonic on Windows ticks every 15.6 ms, so a reply and the next feed tie.
+    started = time.perf_counter()
     fed = []
 
     def feed():
@@ -2447,7 +2448,7 @@ def _stdio_run(server, monkeypatch, messages, wait_after=0.0):
                 while not message(out.lines) and time.monotonic() < deadline:
                     time.sleep(0.01)
                 continue
-            fed.append((time.monotonic() - started, message))
+            fed.append((time.perf_counter() - started, message))
             yield (json.dumps(message) + "\n").encode()
 
     class _Stdin:
@@ -2457,7 +2458,7 @@ def _stdio_run(server, monkeypatch, messages, wait_after=0.0):
         lines = []
 
         def write(self, text):
-            self.lines.extend((time.monotonic() - started, json.loads(line)) for line in text.splitlines())
+            self.lines.extend((time.perf_counter() - started, json.loads(line)) for line in text.splitlines())
 
         def flush(self):
             pass
