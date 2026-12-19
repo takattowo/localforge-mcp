@@ -296,6 +296,50 @@ def test_docx_tracked_changes_keep_insertions_skip_deletions(tmp_path):
     assert body_of(r) == "keep added"
 
 
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+
+def textbox(text):
+    """A run with a text box as Word writes it: a DrawingML Choice plus a VML Fallback copy."""
+    inner = f"<w:txbxContent>{wp(text)}</w:txbxContent>"
+    return (f'<w:r><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps"><w:drawing>'
+            f'<wps:wsp xmlns:wps="urn:x-wps"><wps:txbx>{inner}</wps:txbx></wps:wsp></w:drawing></mc:Choice>'
+            f'<mc:Fallback><w:pict><v:shape xmlns:v="urn:x-vml"><v:textbox>{inner}</v:textbox></v:shape>'
+            f"</w:pict></mc:Fallback></mc:AlternateContent></w:r>")
+
+
+def omath(text):
+    return f'<m:oMath xmlns:m="{M}"><m:r><m:t>{text}</m:t></m:r></m:oMath>'
+
+
+def sym(font, char):
+    return f'<w:r><w:sym w:font="{font}" w:char="{char}"/></w:r>'
+
+
+def test_docx_text_boxes_are_read_once(tmp_path):
+    body = wp("before", textbox("boxed")) + wp("after") + wtable([wr("cell") + textbox("inbox")])
+    assert body_of(extract(make_docx(tmp_path, body))) == "before\nboxed\nafter\n| cell inbox |"
+
+
+def test_docx_equations_in_place_and_as_blocks(tmp_path):
+    body = wp("so ", omath("x=1"), " holds") + f'<m:oMathPara xmlns:m="{M}">{omath("a+b")}{omath("c")}</m:oMathPara>'
+    assert body_of(extract(make_docx(tmp_path, body))) == "so x=1 holds\na+b\nc"
+
+
+def test_docx_symbols(tmp_path):
+    body = wp(sym("Wingdings", "F0FC"), " done ", sym("Wingdings", "F0FB"), " not ", sym("Symbol", "F0B7"),
+              sym("Arial", "2192"), sym("Webdings", "F021"), sym("Arial", "zz"))
+    assert body_of(extract(make_docx(tmp_path, body))) == "\u2713 done \u2717 not \u2022\u2192[symbol][symbol]"
+
+
+def test_docx_block_level_insertions_kept_deletions_skipped(tmp_path):
+    body = (wp("a") + f'<w:ins w:id="1">{wp("b")}</w:ins>' + f'<w:moveTo w:id="2">{wp("c")}</w:moveTo>'
+            + f'<w:customXml w:element="x">{wp("d", "<w:customXml w:element=\'y\'>" + wr("e") + "</w:customXml>")}</w:customXml>'
+            + f'<w:del w:id="3">{wp("gone")}</w:del>' + f'<w:moveFrom w:id="4">{wp("away")}</w:moveFrom>')
+    assert body_of(extract(make_docx(tmp_path, body))) == "a\nb\nc\nde"
+
+
 def test_docx_footnotes_and_endnotes_appended(tmp_path):
     path = make_docx(tmp_path, wp("main text"), footnotes=[(1, "first foot"), (2, "second foot")], endnotes=[(1, "an end")])
     r = extract(path)

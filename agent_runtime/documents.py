@@ -164,7 +164,10 @@ def _cell(text):
 _BREAK = object()  # an explicit page break in a stream of paragraph text
 _SOFT = object()   # Word's rendered page break: a new page only if this one has something on it
 _PIC = object()    # a picture: content on the page, though not text
-_WRAP = {"ins", "hyperlink", "smartTag", "sdt", "sdtContent", "fldSimple", "moveTo"}
+_WRAP = {"ins", "hyperlink", "smartTag", "sdt", "sdtContent", "fldSimple", "moveTo", "customXml"}
+_BLOCK = {"body", "sdt", "sdtContent", "ins", "moveTo", "customXml"}  # never del or moveFrom
+# Symbol-font glyphs in the private use area, by (font, char)
+_SYMBOLS = {("wingdings", 0xF0FC): "\u2713", ("wingdings", 0xF0FB): "\u2717", ("symbol", 0xF0B7): "\u2022"}
 _STYLE = re.compile(r"heading\s*([1-9])", re.I)
 
 
@@ -180,6 +183,8 @@ def _flow(el):
                     yield part.text or ""
                 elif t == "tab":
                     yield "\t"
+                elif t == "sym":
+                    yield _symbol(part)
                 elif t == "noBreakHyphen":
                     yield "-"
                 elif t == "cr" or (t == "br" and _attr(part, "type") in (None, "textWrapping", "column")):
@@ -190,8 +195,51 @@ def _flow(el):
                     yield _BREAK
                 elif t in ("drawing", "pict", "object", "AlternateContent"):
                     yield _PIC
+        elif tag in ("oMath", "oMathPara"):
+            yield _math(child)
         elif tag in _WRAP:
             yield from _flow(child)
+
+
+def _symbol(el):
+    """A w:sym: its char when that is real Unicode, else a known symbol-font glyph."""
+    try:
+        code = int(_attr(el, "char") or "", 16)
+        if not 0xE000 <= code <= 0xF8FF:
+            return chr(code)
+    except (ValueError, OverflowError):
+        return "[symbol]"
+    return _SYMBOLS.get(((_attr(el, "font") or "").lower(), code), "[symbol]")
+
+
+def _math(el):
+    """m:oMath as its joined m:t texts; m:oMathPara gives one equation per line."""
+    if _local(el) == "oMathPara":
+        return "\n".join(_math(o) for o in el if _local(o) == "oMath")
+    return "".join(t.text or "" for t in el.iter() if _local(t) == "t")
+
+
+def _textboxes(el):  # skips mc:Fallback, a copy of the Choice
+    for c in el:
+        t = _local(c)
+        if t == "Fallback":
+            continue
+        if t == "txbxContent":
+            yield c
+        else:
+            yield from _textboxes(c)
+
+
+def _cell_paras(el):
+    """Paragraphs under el in order, each text box's right after its anchor, each once."""
+    for c in el:
+        t = _local(c)
+        if t == "p":
+            yield c
+            for box in _textboxes(c):
+                yield from _cell_paras(box)
+        elif t not in ("Fallback", "del", "moveFrom"):
+            yield from _cell_paras(c)
 
 
 def _paragraph_prefix(p):
@@ -274,6 +322,8 @@ def _docx_walk(parent, out):
                 else:
                     buf += piece
             flush()
+            for box in _textboxes(el):
+                _docx_walk(box, out)
             ppr = next((c for c in el if _local(c) == "pPr"), None)
             if ppr is not None and any(_local(c) == "sectPr" for c in ppr):
                 out.end_section()
@@ -284,11 +334,15 @@ def _docx_walk(parent, out):
                     if any(_local(x) == "lastRenderedPageBreak" or (_local(x) == "br" and _attr(x, "type") == "page")
                            for x in tr.iter()):
                         out.new_page(soft=True)
-                    cells = [_cell(" ".join(_flat(p) for p in tc.iter() if _local(p) == "p"))
+                    cells = [_cell(" ".join(_flat(p) for p in _cell_paras(tc)))
                              for tc in tr if _local(tc) == "tc"]
                     if cells:
                         out.line("| " + " | ".join(cells) + " |")
-        elif tag in ("sdt", "sdtContent", "body"):
+        elif tag in ("oMath", "oMathPara"):
+            text = _math(el).strip()
+            if text:
+                out.line(text)
+        elif tag in _BLOCK:
             _docx_walk(el, out)
 
 
@@ -304,7 +358,7 @@ def _docx_notes(zf, part, tag, heading):
     for n in root:
         if _local(n) != tag or _attr(n, "type") not in (None, "normal"):
             continue
-        text = " ".join(t for t in (_flat(p).strip() for p in n.iter() if _local(p) == "p") if t)
+        text = " ".join(t for t in (_flat(p).strip() for p in _cell_paras(n)) if t)
         if text:
             items.append(f"[{_attr(n, 'id')}] {text}")
     return f"\n\n--- {heading} ---\n" + "\n".join(items) if items else ""
