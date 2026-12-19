@@ -474,13 +474,53 @@ def _pagerank(edges, personal, damping=0.85, iterations=30, stop=None):
     return rank, False
 
 
-@lru_cache(maxsize=None)
+_CAMEL = re.compile(r"[a-z][A-Z]")
+
+
 def _name_weight(name):
     """Long snake_case/CamelCase names say more than `count` or `run` (Aider does the same)."""
     if name.startswith("module:"):
         return 5.0
-    w = 10.0 if len(name) >= 8 and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name)) else 1.0
+    w = 10.0 if len(name) >= 8 and ("_" in name.strip("_") or _CAMEL.search(name)) else 1.0
     return w * 0.1 if name.startswith("_") else w
+
+
+def _edges(rows, defs_of, refs_of, stop):
+    """Who defines what, and edge i -> j when i refers to names j defines.
+
+    Returns (definers, edges, nref, damped, cut): nref counts the files referring to each
+    linking name; cut is True when `stop()` ended the build early (checked every 1,000 files).
+    """
+    n = len(rows)
+    definers = defaultdict(list)
+    for i in range(n):
+        for name in {d[0] for d in defs_of[i] if len(d[0]) >= 3}:
+            definers[name].append(i)
+        if rows[i].endswith(".py"):
+            stem = os.path.splitext(os.path.basename(rows[i]))[0]
+            if stem == "__init__":
+                stem = os.path.basename(os.path.dirname(rows[i]))
+            if stem:
+                definers["module:" + stem].append(i)
+    weight = {name: _name_weight(name) for name in definers}
+    edges = [{} for _ in range(n)]
+    damped = [_damped(r) for r in rows]
+    nref = Counter()
+    for i in range(n):
+        if i % 1000 == 0 and stop():
+            return definers, edges, nref, damped, True
+        e = edges[i]
+        for name, count in refs_of[i].items():
+            ds = definers.get(name)
+            if ds is None or len(ds) > MAX_DEFINERS:
+                continue
+            nref[name] += 1
+            # sqrt: one file calling a name 500 times is not 500 votes
+            w = math.sqrt(count) * weight[name] / len(ds)
+            for j in ds:
+                if j != i:
+                    e[j] = e.get(j, 0.0) + (w * TEST_WEIGHT if damped[j] else w)
+    return definers, edges, nref, damped, False
 
 
 _TESTY = re.compile(
@@ -599,7 +639,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     rows, defs_of, refs_of = [], [], []
     parsed_now, too_big, errors, time_cut, special, minified, done = 0, [], [], False, 0, 0, 0
     fetch = partial(_fetch, root, cache, max_file_bytes)
-    # Reads wait on the disk (and virus scanners), so a few threads read ahead while this thread parses.
+    # reads run ahead within each round of 64 files
     with ThreadPoolExecutor(READ_THREADS) as pool:
         for lo in range(0, len(order), READ_CHUNK):
             if time_cut:
@@ -652,38 +692,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
     if errors:
         notes.append(f"{len(errors)} Python files read by patterns (syntax error): " + ", ".join(errors[:3]) + (f", +{len(errors) - 3} more" if len(errors) > 3 else ""))
 
-    # who defines what
-    definers_all = defaultdict(list)
-    for i in range(n):
-        for name in {d[0] for d in defs_of[i] if len(d[0]) >= 3}:
-            definers_all[name].append(i)
-        if rows[i].endswith(".py"):
-            stem = os.path.splitext(os.path.basename(rows[i]))[0]
-            if stem == "__init__":
-                stem = os.path.basename(os.path.dirname(rows[i]))
-            if stem:
-                definers_all["module:" + stem].append(i)
-
-    # edge i -> j: i refers to names j defines
-    edges = [{} for _ in range(n)]
-    damped = [_damped(r) for r in rows]
-    nref = Counter()
-    rank_cut = False
-    for i in range(n):
-        if i % 1000 == 0 and clock() > deadline:
-            rank_cut = True
-            break
-        e = edges[i]
-        for name, count in refs_of[i].items():
-            ds = definers_all.get(name)
-            if ds is None or len(ds) > MAX_DEFINERS:
-                continue
-            nref[name] += 1
-            # sqrt: one file calling a name 500 times is not 500 votes
-            w = math.sqrt(count) * _name_weight(name) / len(ds)
-            for j in ds:
-                if j != i:
-                    e[j] = e.get(j, 0.0) + (w * TEST_WEIGHT if damped[j] else w)
+    definers_all, edges, nref, damped, rank_cut = _edges(rows, defs_of, refs_of, lambda: clock() > deadline)
 
     # focus: teleport mostly to the focused files and to files defining focused names
     personal = [TEST_WEIGHT if damped[i] else ENTRY_WEIGHT if _ENTRY.search(rows[i]) else 1.0 for i in range(n)]
@@ -710,8 +719,8 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
         if not defs:
             continue
         refs = refs_of[i]
-        ext = [nref[d[0]] - (1 if d[0] in refs else 0) for d in defs]
-        for rank, k in enumerate(sorted(range(len(defs)), key=lambda k: (-ext[k], k))):
+        outside_refs = [nref[d[0]] - (1 if d[0] in refs else 0) for d in defs]
+        for rank, k in enumerate(sorted(range(len(defs)), key=lambda k: (-outside_refs[k], k))):
             ranked.append((-score[i] / (1 + rank), i, k))
     # no line is shorter than 3 characters, so only limit/3 symbols can ever fit
     top = heapq.nsmallest(limit // 3 + 1, ranked) if len(ranked) > limit // 3 + 1 else sorted(ranked)
