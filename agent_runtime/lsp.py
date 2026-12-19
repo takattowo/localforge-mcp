@@ -1120,3 +1120,28 @@ class LspManager:
                               **_place(where.get("uri", ""), (where.get("range") or {}).get("start") or {}, line_of)})
             return {"symbols": found[:MAX_LOCATIONS], "total": len(found), "truncated": len(found) > MAX_LOCATIONS}
         return self._run(path, wait, text, work, target)
+
+    def calls(self, path, line, *, symbol=None, column=None, occurrence=1, direction="incoming", wait=0):
+        """Callers (incoming) or callees (outgoing) of the item at a position, through the call hierarchy."""
+        if direction not in ("incoming", "outgoing"):
+            raise LspInputError(f"direction must be incoming or outgoing, not {direction!r}")
+        text = self._read(path)
+        position = _position(text, line, symbol, column, occurrence)
+
+        def work(s, text):
+            self._push(s, path, text, True)
+            items = self._request(s, "textDocument/prepareCallHierarchy",
+                                  {"textDocument": {"uri": path_to_uri(path)}, "position": position}) or []
+            if not items:
+                return {"item": None, "calls": [], "total": 0, "truncated": False}
+            line_of = _line_reader()
+            found = []
+            for call in self._request(s, f"callHierarchy/{direction}Calls", {"item": items[0]}) or []:
+                other = call.get("from" if direction == "incoming" else "to") or {}
+                where = other.get("selectionRange") or other.get("range") or {}
+                found.append({"name": other.get("name"), "kind": _kind(other.get("kind")),
+                              **_place(other.get("uri", ""), where.get("start") or {}, line_of),
+                              "call_lines": sorted({r["start"]["line"] + 1 for r in call.get("fromRanges") or []})})
+            return {"item": items[0].get("name"), "calls": found[:MAX_LOCATIONS], "total": len(found),
+                    "truncated": len(found) > MAX_LOCATIONS}
+        return self._run(path, wait, text, work)

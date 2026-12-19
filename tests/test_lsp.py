@@ -879,3 +879,68 @@ def test_workspace_symbols_by_file_or_root(manager, tmp_path):
     assert m.workspace_symbols("foo", root=tmp_path, language="python")["total"] == 2
     with pytest.raises(lsp.LspInputError, match="root"):
         m.workspace_symbols("foo")
+
+
+def test_calls_incoming_and_outgoing(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "def foo(): pass\n")
+    b = touch(tmp_path / "b.py", "def bar():\n    foo(); foo()\n")
+    ua, ub = lsp.path_to_uri(a), lsp.path_to_uri(b)
+    item = {"name": "foo", "kind": 12, "uri": ua, "range": span(0, 0), "selectionRange": rng(0, 4)}
+    bar = {"name": "bar", "kind": 12, "uri": ub, "range": span(0, 1), "selectionRange": rng(0, 4)}
+    m = manager({"python": fake_spec(tmp_path, responses={
+        "textDocument/prepareCallHierarchy": [item],
+        "callHierarchy/incomingCalls": [{"from": bar, "fromRanges": [rng(1, 10), rng(1, 4)]}],
+        "callHierarchy/outgoingCalls": [{"to": bar, "fromRanges": [rng(0, 0)]}]})})
+    ok(m, a)
+    r = m.calls(a, 1, symbol="foo")
+    assert (r["status"], r["item"]) == ("ok", "foo")
+    assert r["calls"] == [{"name": "bar", "kind": "function", "path": real(b), "line": 1, "column": 5,
+                           "preview": "def bar():", "call_lines": [2]}]
+    assert logged(tmp_path, "callHierarchy/incomingCalls")[0]["params"] == {"item": item}
+    out = m.calls(a, 1, symbol="foo", direction="outgoing")
+    assert out["calls"][0]["name"] == "bar" and out["calls"][0]["call_lines"] == [1]
+    assert logged(tmp_path, "callHierarchy/outgoingCalls")
+    with pytest.raises(lsp.LspInputError, match="direction"):
+        m.calls(a, 1, symbol="foo", direction="sideways")
+
+
+def test_calls_with_nothing_to_prepare(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "foo\n")
+    m = manager({"python": fake_spec(tmp_path)})
+    ok(m, a)
+    r = m.calls(a, 1, symbol="foo")
+    assert (r["status"], r["item"], r["calls"]) == ("ok", None, [])
+    assert not logged(tmp_path, "callHierarchy/incomingCalls")
+
+
+def test_one_restart_after_a_crash_then_failed_until_restart(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path, crash_after=2, stderr=["boom"])})  # dies on the didOpen
+    a = touch(tmp_path / "a.py", "foo\n")
+    ok(m, a)
+    assert m.definition(a, 1, symbol="foo")["status"] == "starting"  # restarted once
+    ok(m, a)
+    r = m.definition(a, 1, symbol="foo")
+    assert (r["status"], r["state"]) == ("unavailable", "failed")
+    assert "crashed twice" in r["reason"] and r["stderr"] == ["boom"]
+    assert m.ensure(a)["state"] == "failed" and len(logged(tmp_path, "initialize")) == 2
+    m.restart(language="python")
+    assert m.ensure(a)["status"] == "starting"
+    wait_until(lambda: len(logged(tmp_path, "initialize")) == 3)
+
+
+def test_status_fields(manager, tmp_path):
+    clock = Clock()
+    m = manager({"python": fake_spec(tmp_path, pull=True, stderr=["warming"],
+                                     after_initialized=[progress("t", {"kind": "begin", "title": "Indexing"})])},
+                clock=clock)
+    a = touch(tmp_path / "a.py")
+    wait_until(lambda: m.ensure(a)["state"] == "loading")
+    clock.now = 100  # past ready_timeout
+    assert m.sync(a)["status"] == "ok"
+    wait_until(lambda: m.status()[0]["pull_diagnostics"] and m.status()[0]["stderr"])
+    st = m.status()[0]
+    assert set(st) == {"language", "root", "state", "pid", "uptime_s", "open_docs", "progress", "reason",
+                       "stderr", "pull_diagnostics"}
+    assert (st["language"], st["root"], st["state"], st["open_docs"], st["progress"], st["reason"]) == (
+        "python", real(tmp_path), "ready", 1, "Indexing", None)
+    assert isinstance(st["pid"], int) and st["uptime_s"] == 100 and st["stderr"] == ["warming"]
