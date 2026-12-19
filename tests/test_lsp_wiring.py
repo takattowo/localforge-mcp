@@ -536,6 +536,23 @@ def test_apply_patch_on_a_server_still_starting_skips_the_rest_and_says_so(lsp_s
 
 
 @pytest.mark.lsp
+def test_apply_patch_skips_a_file_whose_server_was_never_started_after_a_starting_answer(lsp_server, tmp_path):
+    ts = tl.touch(tmp_path / "ts5" / "tsserver.js", "")
+    server, ws = lsp_server(tl.lint_spec(tmp_path, extra={"delays": {"initialize": 3}}), lsp_tsserver=str(ts))
+    bridge = server.cap.lsp
+    bridge.specs["typescript"] = tl.fake_spec(tmp_path, "typescript", [".ts"])  # a second language, no server yet
+    bridge._extensions.add(".ts")
+    paths = [tl.touch(ws / "a.py", "x = 1\n"), tl.touch(ws / "b.ts", "x = 1\n")]
+    items = [(p, bridge.before(p)) for p in paths]
+    for p in paths:
+        p.write_text("x = 2\n")
+    blocks, note = bridge.after_patch(items)  # the python server answers starting: the .ts file is not checked
+    assert blocks[0]["status"] == "starting" and blocks[1] == {"status": "skipped"}
+    assert note == "edit checks skipped for 1 file (server busy or not answering); call lsp diagnostics for them"
+    assert [s["language"] for s in bridge.existing().status()] == ["python"]  # and none was started for it
+
+
+@pytest.mark.lsp
 def test_apply_patch_skips_what_is_left_once_the_deadline_passes_after_ok_results(lsp_server, monkeypatch):
     server, ws = lsp_server()
     bridge = server.cap.lsp

@@ -845,7 +845,22 @@ def test_lazy_start_then_wait_until_ready(manager, tmp_path):
     assert len(logged(tmp_path, "initialize")) == 1
 
 
+def test_served_is_true_for_a_server_a_check_would_start_and_starts_none(manager, tmp_path):
+    ts = touch(tmp_path / "ts5" / "tsserver.js", "")
+    cs_spec, repo, cs = csharp_repo(tmp_path)
+    m = manager({"python": fake_spec(tmp_path), "typescript": fake_spec(tmp_path, "typescript", [".ts"]),
+                 "csharp": cs_spec}, tsserver=str(ts))
+    assert m.served(touch(tmp_path / "a.py")) and m.served(touch(tmp_path / "a.ts"))
+    assert not m.served(cs)  # opt-in is not given for the repo
+    assert not m.served(touch(tmp_path / "notes.xyz"))  # no spec for it
+    assert m.status() == [] and not logged(tmp_path, "initialize")  # nothing was created or started
+    assert manager({"csharp": cs_spec}, opt_in={"csharp": [str(repo)]}).served(cs)
+    assert not manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).served(tmp_path / "a.ts")  # no tsserver
+    assert not manager({"python": missing_spec()}).served(tmp_path / "a.py")  # no command
+
+
 def csharp_repo(tmp_path):
+
     spec = fake_spec(tmp_path, "csharp", [".cs"], ["*.sln"])
     spec.opt_in = True
     repo = tmp_path / "repo"

@@ -1306,14 +1306,24 @@ class LspManager:
             return s.client if s is not None and s.state == "running" and not s.client.dead else None
 
     def served(self, path):
-        """True when path's server would answer a check: starting, running, or stopped (a check starts it again).
-        False with none known yet, one unavailable or failed, or after close_all. Never starts one."""
+        """True when path's server would answer a check: starting, running, or stopped (a check starts it again), or
+        not made yet but one would start: path has a spec, opt-in allows it and its command (for typescript, its
+        tsserver too) resolves. False for one unavailable or failed, or after close_all. Never starts one."""
         spec, root = self.route(path)
         if spec is None:
             return False
         with self._lock:
+            if self._closed.is_set():
+                return False
             s = self._servers.get((spec.language, _key(root)))
-            return not self._closed.is_set() and s is not None and s.state in ("starting", "running", "stopped")
+            if s is not None:
+                return s.state in ("starting", "running", "stopped")
+        if spec.opt_in and not any(_inside(root, p) for p in self.opt_in.get(spec.language, [])):
+            return False
+        try:
+            return self._resolve(_Server(spec, root))[2] is None  # not stored: no entry, nothing started
+        except Exception:  # noqa: BLE001 - as _acquire: an unreadable root is no server for this call
+            return False
 
     def files_changed(self, changes):
         """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted.
