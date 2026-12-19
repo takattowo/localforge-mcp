@@ -1,5 +1,6 @@
 """File checkpoints: backups taken before LocalForge changes a file, undo and restore."""
 import hashlib
+import json
 import os
 import shutil
 import threading
@@ -176,10 +177,10 @@ def test_undo_steps_back_one_edit_per_call_and_survives_a_restart(tmp_path, work
     second = edit(store, f, b"v2")
     undone = store.undo(f)
     assert f.read_bytes() == b"v1" and undone["undone"] == second["id"]
-    # Reverting the undo makes that edit undoable again.
+    # Reverting the undo makes that edit undoable again; the next undo reverts that revert.
     store.restore(group=undone["undo_group"])
     assert f.read_bytes() == b"v2"
-    assert store.undo(f)["undone"] == second["id"] and f.read_bytes() == b"v1"
+    assert store.undo(f)["undone"] != second["id"] and f.read_bytes() == b"v1"
     store.close()
     again = CheckpointStore(tmp_path / "ck")
     assert again.undo(f)["undone"] == first["id"] and f.read_bytes() == b"v0"
@@ -275,8 +276,10 @@ def test_prune_drops_entries_past_the_age_limit_and_their_blobs(tmp_path, work):
     assert [e["id"] for e in store.list()] == [keep_new["id"], keep_shared["id"]]
     assert blob_files(store) == sorted([sha(b"both"), sha(b"new only")])
     # The rewritten index holds just the kept entries, settled state and undo marks included.
+    new.write_bytes(b"edited")
     store.settle(keep_new["id"])
     store.undo(new)
+    assert new.read_bytes() == b"new only"
     clock.now += DAY
     store.prune()
     store.close()
@@ -441,6 +444,89 @@ def test_a_prune_due_during_a_group_restore_waits_until_it_ends(tmp_path, work, 
     assert len(store.restore(group=group)["restored"]) == 3
     assert [f.read_bytes() for f in files] == [b"0000", b"1111", b"2222"]
     store.close()
+
+
+def test_undo_after_a_restore_undoes_the_restore_then_steps_back(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    e1 = edit(store, f, b"v1")
+    edit(store, f, b"v2")
+    store.restore(entry_id=e1["id"])
+    assert f.read_bytes() == b"v0"
+    seen = []
+    for _ in range(3):
+        store.undo(f)
+        seen.append(f.read_bytes())
+    assert seen == [b"v2", b"v1", b"v0"]
+    with pytest.raises(CheckpointError):
+        store.undo(f)
+
+
+def test_undo_after_a_group_restore_reverts_only_that_file(store, work):
+    a, b = work / "a.txt", work / "b.txt"
+    a.write_bytes(b"a0")
+    b.write_bytes(b"b0")
+    group = store.begin()
+    edit(store, a, b"a1", group)
+    edit(store, b, b"b1", group)
+    store.restore(group=group)
+    store.undo(a)
+    assert (a.read_bytes(), b.read_bytes()) == (b"a1", b"b0")
+    assert [e["undone"] for e in store.list(group=group)] == [True, False]  # b's entry, then a's
+
+
+def test_undo_skips_a_checkpoint_whose_edit_never_happened(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    e1 = edit(store, f, b"v1")
+    e2 = store.save(f, group=store.begin(), action="replace_text")  # its edit then failed
+    assert store.undo(f)["undone"] == e1["id"] and f.read_bytes() == b"v0"
+    records = [json.loads(line) for line in (store.root / "index.jsonl").read_text().splitlines()]
+    marks = [r for r in records if "undone" in r]
+    assert len(marks) == 1 and {e1["id"], e2["id"]} <= set(marks[0]["undone"])
+
+
+def test_undo_with_nothing_to_change_marks_nothing(store, work):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    store.save(f, group=store.begin(), action="write")  # its edit failed
+    with pytest.raises(CheckpointError) as caught:
+        store.undo(f)
+    assert caught.value.code == "not_found" and "matches it as it is now" in caught.value.message
+    assert store.list()[0]["undone"] is False
+
+
+def test_the_index_reads_both_forms_of_undo_mark(tmp_path, work):
+    store = CheckpointStore(tmp_path / "ck")
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    a = store.save(f, group=store.begin(), action="write")
+    b = store.save(f, group=store.begin(), action="write")
+    store.close()
+    with open(store.root / "index.jsonl", "a") as handle:
+        handle.write(json.dumps({"undone": a["id"], "by": "g1"}) + "\n" + json.dumps({"undone": [b["id"]], "by": "g2"}) + "\n")
+    again = CheckpointStore(tmp_path / "ck")
+    assert [e["undone"] for e in again.list()] == [True, True] and again.stats()["bad_lines"] == 0
+    again.close()
+
+
+def test_an_undo_whose_mark_cannot_be_written_warns_and_the_next_undo_skips_it(store, work, monkeypatch):
+    f = work / "a.txt"
+    f.write_bytes(b"v0")
+    e1 = edit(store, f, b"v1")
+    edit(store, f, b"v2")
+    real = store._append
+
+    def no_marks(record):
+        if "undone" in record:
+            raise OSError(28, "No space left on device")
+        return real(record)
+
+    monkeypatch.setattr(store, "_append", no_marks)
+    result = store.undo(f)
+    assert f.read_bytes() == b"v1" and "couldn't be recorded" in result["warning"]
+    monkeypatch.undo()
+    assert store.undo(f)["undone"] == e1["id"] and f.read_bytes() == b"v0"
 
 
 def test_a_new_store_prunes_and_saves_prune_every_200(tmp_path, work):

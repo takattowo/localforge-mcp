@@ -190,8 +190,10 @@ class CheckpointStore:
                     if record["settle"] in self._entries:
                         self._entries[record["settle"]].update(after_sha256=record["after_sha256"], settled=True)
                 elif "undone" in record:
-                    if record["undone"] in self._entries:
-                        self._entries[record["undone"]]["undone"] = record["by"]
+                    ids = record["undone"]
+                    for i in [ids] if isinstance(ids, str) else ids:  # a list, or one id (older indexes)
+                        if i in self._entries:
+                            self._entries[i]["undone"] = record["by"]
                 else:
                     raise ValueError("unknown record")
             except (ValueError, TypeError, KeyError, AttributeError):
@@ -272,9 +274,12 @@ class CheckpointStore:
             handle.write(lead + json.dumps(record, separators=(",", ":")) + "\n")
         self._needs_newline = False
 
-    def _mark(self, entry, by):
-        self._append({"undone": entry["id"], "by": by})
-        entry["undone"] = by
+    def _mark(self, ids, by):
+        """Record entries as undone by group by (None: undoable again), in one index record."""
+        if ids:
+            self._append({"undone": ids, "by": by})
+            for i in ids:
+                self._entries[i]["undone"] = by
 
     def _stage_blob(self, path):
         """Copy path to blobs/.tmp-* while hashing it, outside the lock: big files must not
@@ -311,9 +316,10 @@ class CheckpointStore:
         except OSError:
             pass  # the next prune tries again; the save still counts
 
-    def save(self, path, *, group, action):
+    def save(self, path, *, group, action, _undone=None):
         """Back up path just before an edit changes it. Never raises for I/O trouble: a
-        failure returns {"skipped": "error", ...} so the edit still goes ahead."""
+        failure returns {"skipped": "error", ...} so the edit still goes ahead.
+        _undone: an undo's own backups are saved already undone, so undo never redoes."""
         if action not in ACTIONS:
             raise CheckpointError("invalid_arguments", f"Unknown checkpoint action: {action}")
         if not group:
@@ -349,7 +355,7 @@ class CheckpointStore:
                          "time": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds"),
                          "path": path, "key": _key(path), "action": action, "existed": info is not None,
                          "size": size, "sha256": sha256, "mode": mode, "after_sha256": None,
-                         "settled": False, "undone": None}
+                         "settled": False, "undone": _undone}
                 if group in self._labels:
                     entry["label"] = self._labels[group]
                 self._append({"entry": entry})
@@ -418,13 +424,23 @@ class CheckpointStore:
             if entry_id is not None:
                 targets = [self._get(entry_id)]
             else:
-                firsts = {}
-                for entry in self._entries.values():
-                    if entry["group"] == group:
-                        firsts.setdefault(entry["key"], entry)
-                if not firsts:
+                targets = list(self._firsts(group).values())
+                if not targets:
                     raise CheckpointError("not_found", f"No checkpoints in group {group}")
-                targets = list(firsts.values())
+            return self._restore(targets)
+
+    def _firsts(self, group):
+        """The earliest entry per file of a group: what a group restore writes back."""
+        firsts = {}
+        for entry in self._entries.values():
+            if entry["group"] == group:
+                firsts.setdefault(entry["key"], entry)
+        return firsts
+
+    def _restore(self, targets, skipped=None):
+        """Write targets back, every check done first, then mark what that undid in one record.
+        skipped is set for an undo: the ids it skipped, marked along with its target."""
+        with self._lock:
             missing = [e["path"] for e in targets if e["existed"] and not self._blob(e["sha256"]).is_file()]
             if missing:
                 raise CheckpointError("blob_missing", "Backup content is gone (pruned or deleted) for: "
@@ -435,25 +451,41 @@ class CheckpointStore:
                                       + "; nothing was restored")
             for entry in targets:
                 self._check_target(entry["path"])
-            undo_group = self.begin("restore")
+            undo_group = self.begin("restore" if skipped is None else "undo")
+            own = undo_group if skipped is not None else None
             restored = []
             self._prune_paused += 1  # a prune now could drop the blobs this restore reads
             try:
                 for entry in targets:
                     try:
-                        restored.append(self._restore_one(entry, undo_group))
+                        restored.append(self._restore_one(entry, undo_group, own))
                     except (OSError, CheckpointError) as e:
                         done = ", ".join(r["path"] for r in restored if r["result"] != "unchanged") or "none"
                         code, why = ((e.code, e.message) if isinstance(e, CheckpointError)
                                      else ("restore_failed", f"{entry['path']}: {_one_line(e)}"))
                         raise CheckpointError(code, f"{why}. Restored before it: {done}; "
                                               f"restore group {undo_group} puts those back.") from e
-                if group is not None:
-                    # Reverting an undo: the edits it undid can be undone again.
-                    for entry in self._entries.values():
-                        if entry["undone"] == group:
-                            self._mark(entry, None)
-                return {"restored": restored, "undo_group": undo_group}
+                result = {"restored": restored, "undo_group": undo_group}
+                ids = list(self._entries)
+                marks, clears = list(skipped or ()), []
+                for t in targets:
+                    if t["action"] == "restore":
+                        # Reverting restore G brings back, for this file, the edits G undid.
+                        clears += [e["id"] for e in self._entries.values() if e["key"] == t["key"]
+                                   and e["undone"] == t["group"] and e["group"] != t["group"]]
+                        if skipped is not None:
+                            marks.append(t["id"])
+                    else:
+                        # The file is back before t: t and its later edits are undone.
+                        marks += [i for i in ids[ids.index(t["id"]):] if self._entries[i]["key"] == t["key"]
+                                  and self._entries[i]["action"] != "restore" and self._entries[i]["undone"] is None]
+                try:
+                    self._mark(clears, None)
+                    self._mark(list(dict.fromkeys(marks)), undo_group)
+                except OSError as e:
+                    what = "restore" if skipped is None else "undo"
+                    result["warning"] = f"the {what} worked but couldn't be recorded: {_one_line(e)}"
+                return result
             finally:
                 self._prune_paused -= 1
                 if not self._prune_paused and self._prune_due:
@@ -478,19 +510,25 @@ class CheckpointStore:
                                   "put back; nothing was restored")
 
     def undo(self, path):
-        """Restore the newest edit of path not yet undone; again steps further back."""
+        """Revert the newest change of path not yet undone, an explicit restore included; again
+        steps further back. Checkpoints whose restore would change nothing are skipped."""
         self._require()
         key = _key(path)
         with self._lock:
-            entry = next((e for e in reversed(self._entries.values()) if e["key"] == key
-                          and e["action"] != "restore" and e["undone"] is None), None)
-            if entry is None:
+            candidates = [e for e in reversed(self._entries.values()) if e["key"] == key and e["undone"] is None]
+            if not candidates:
                 raise CheckpointError("not_found", f"No edit of {path} left to undo")
-            result = self.restore(entry_id=entry["id"])
-            self._mark(entry, result["undo_group"])
-            return {**result, "undone": entry["id"]}
+            current = _hash_file(candidates[0]["path"])
+            skipped = []
+            for target in candidates:
+                if target["sha256"] != current:  # both None means no file either way
+                    break
+                skipped.append(target["id"])
+            else:
+                raise CheckpointError("not_found", f"nothing to undo: every checkpoint of {path} matches it as it is now")
+            return {**self._restore([target], skipped), "undone": target["id"]}
 
-    def _restore_one(self, entry, undo_group):
+    def _restore_one(self, entry, undo_group, own=None):
         path = entry["path"]
         current = _hash_file(path)
         item = {"path": path, "entry_id": entry["id"]}
@@ -498,7 +536,7 @@ class CheckpointStore:
             item["overwrote_later_changes"] = True
         if current == entry["sha256"]:  # both None: still no file
             return {**item, "result": "unchanged"}
-        backup = self.save(path, group=undo_group, action="restore")
+        backup = self.save(path, group=undo_group, action="restore", _undone=own)
         if "skipped" in backup:  # writing anyway would lose the current content
             raise CheckpointError("restore_failed", f"{path}: couldn't back up the current file first "
                                   f"({backup.get('error') or backup['skipped']}), so it was left as it is")
