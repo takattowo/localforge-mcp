@@ -1,0 +1,152 @@
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_runtime import lsp
+
+
+# --- specs and resolution ---
+
+def test_default_specs_cover_the_three_languages():
+    specs = lsp.default_specs()
+    py, ts, cs = specs["python"], specs["typescript"], specs["csharp"]
+    assert py.argv == ["basedpyright-langserver", "--stdio"]
+    assert py.extensions == [".py", ".pyi"]
+    assert (py.startup_timeout, py.ready_timeout, py.edit_wait, py.query_timeout, py.idle_timeout) == (15, 30, 3, 5, 600)
+    assert ts.argv == ["typescript-language-server", "--stdio"]
+    assert ".tsx" in ts.extensions and ".cts" in ts.extensions
+    assert (ts.ready_timeout, ts.edit_wait, ts.idle_timeout) == (60, 2, 300)
+    assert cs.argv == ["csharp-ls"] and cs.extensions == [".cs"]
+    assert (cs.ready_timeout, cs.query_timeout, cs.idle_timeout) == (90, 15, 300)
+    assert cs.opt_in and not py.opt_in and not ts.opt_in
+    assert "*.sln" in cs.root_markers and "pyproject.toml" in py.root_markers
+
+
+def test_resolve_command_missing_program_is_unavailable():
+    spec = lsp.ServerSpec(language="x", argv=["no-such-langserver-xyz", "--stdio"], install_hint="pip install xyz")
+    argv, reason = lsp.resolve_command(spec)
+    assert argv is None
+    assert "no-such-langserver-xyz" in reason and "pip install xyz" in reason
+
+
+def test_resolve_command_override_path(tmp_path):
+    exe = tmp_path / ("server.exe" if os.name == "nt" else "server")
+    exe.write_text("")
+    spec = lsp.ServerSpec(language="x", argv=["server", "--stdio"])
+    argv, reason = lsp.resolve_command(spec, {"x": str(exe)})
+    assert reason is None
+    assert argv == [str(exe), "--stdio"]
+
+
+def test_resolve_command_override_missing_file(tmp_path):
+    spec = lsp.ServerSpec(language="x", argv=["server"])
+    argv, reason = lsp.resolve_command(spec, {"x": str(tmp_path / "nope.exe")})
+    assert argv is None and "nope.exe" in reason
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows only")
+def test_resolve_command_cmd_shim_runs_through_cmd(tmp_path):
+    shim = tmp_path / "server.cmd"
+    shim.write_text("@echo off\n")
+    ok, reason = lsp.resolve_command(lsp.ServerSpec(language="x", argv=["server", "--stdio"]), {"x": str(shim)})
+    assert reason is None
+    assert ok[:2] == ["cmd.exe", "/c"] and ok[2:] == [str(shim), "--stdio"]
+    for bad in ["a&b", "a|b", "a<b", "a>b", "a^b", "%PATH%", 'a"b']:
+        argv, reason = lsp.resolve_command(lsp.ServerSpec(language="x", argv=["server", bad]), {"x": str(shim)})
+        assert argv is None and "cmd.exe" in reason, bad
+
+
+def test_resolve_tsserver_walks_up_then_configured(tmp_path):
+    project = tmp_path / "repo" / "packages" / "app"
+    project.mkdir(parents=True)
+    configured = tmp_path / "ts5" / "tsserver.js"
+    configured.parent.mkdir()
+    configured.write_text("")
+    # nothing in node_modules: the configured path
+    path, reason = lsp.resolve_tsserver(project, configured)
+    assert (path, reason) == (str(configured), None)
+    # node_modules higher up wins over the configured path
+    found = tmp_path / "repo" / "node_modules" / "typescript" / "lib" / "tsserver.js"
+    found.parent.mkdir(parents=True)
+    found.write_text("")
+    path, reason = lsp.resolve_tsserver(project, configured)
+    assert Path(path) == found and reason is None
+
+
+def test_resolve_tsserver_unavailable(tmp_path):
+    path, reason = lsp.resolve_tsserver(tmp_path, tmp_path / "missing.js")
+    assert path is None
+    assert "install TypeScript 5.x in the project or set a tsserver path" in reason
+
+
+SDKS = "10.0.105 [C:\\dotnet\\sdk]\n10.0.204 [C:\\dotnet\\sdk]\n11.0.101 [C:\\dotnet\\sdk]\n"
+
+
+def _global_json(folder, version, roll=None):
+    sdk = {"version": version}
+    if roll:
+        sdk["rollForward"] = roll
+    (folder / "global.json").write_text(json.dumps({"sdk": sdk}))
+
+
+def test_check_dotnet_sdk_latest_feature_within_major(tmp_path):
+    _global_json(tmp_path, "10.0.100", "latestFeature")
+    sub = tmp_path / "src"
+    sub.mkdir()
+    calls = []
+    version, reason = lsp.check_dotnet_sdk(sub, lambda argv: calls.append(argv) or SDKS)
+    assert (version, reason) == ("10.0.204", None)
+    assert calls == [["dotnet", "--list-sdks"]]
+
+
+def test_check_dotnet_sdk_major_mismatch(tmp_path):
+    _global_json(tmp_path, "10.0.100", "latestFeature")
+    version, reason = lsp.check_dotnet_sdk(tmp_path, lambda argv: "11.0.101 [C:\\dotnet\\sdk]\n")
+    assert version is None
+    assert "10.0.100" in reason and "11.0.101" in reason and "latestFeature" in reason
+
+
+@pytest.mark.parametrize("roll, want", [
+    (None, "10.0.105"),            # latestPatch: same feature band only
+    ("patch", "10.0.105"),
+    ("feature", "10.0.105"),       # lowest band at or above, then its latest patch
+    ("latestMinor", "10.0.204"),
+    ("major", "10.0.105"),
+    ("latestMajor", "11.0.101"),
+    ("disable", None),
+])
+def test_check_dotnet_sdk_roll_forward(tmp_path, roll, want):
+    _global_json(tmp_path, "10.0.101", roll)
+    version, reason = lsp.check_dotnet_sdk(tmp_path, lambda argv: SDKS)
+    assert version == want
+    assert (reason is None) == (want is not None)
+
+
+def test_check_dotnet_sdk_exact_patch_and_nearest_global_json(tmp_path):
+    _global_json(tmp_path, "11.0.101")
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    _global_json(inner, "10.0.105", "patch")
+    assert lsp.check_dotnet_sdk(inner, lambda argv: SDKS) == ("10.0.105", None)
+
+
+def test_check_dotnet_sdk_without_global_json_or_dotnet(tmp_path):
+    assert lsp.check_dotnet_sdk(tmp_path, lambda argv: SDKS) == ("11.0.101", None)
+
+    def missing(argv):
+        raise FileNotFoundError("dotnet")
+    version, reason = lsp.check_dotnet_sdk(tmp_path, missing)
+    assert version is None and "dotnet" in reason
+
+
+def test_find_solution(tmp_path):
+    assert lsp.find_solution(tmp_path) is None
+    (tmp_path / "App.csproj").write_text("")
+    assert lsp.find_solution(tmp_path) is None
+    (tmp_path / "App.slnx").write_text("")
+    assert lsp.find_solution(tmp_path) == tmp_path / "App.slnx"
