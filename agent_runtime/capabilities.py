@@ -1644,6 +1644,8 @@ class Capabilities:
                     return store.undo(target)
             result = self._run_locked(find, run)
         except CheckpointError as e:
+            for p in e.restored:
+                self._remember(p)  # what it put back before it failed
             data = {"restored": e.restored, "undo_group": e.undo_group} if e.undo_group else None
             raise RuntimeFault(e.code, e.message, data) from e
         for item in result["restored"]:

@@ -499,12 +499,14 @@ def test_a_restore_that_fails_midway_names_what_it_did_in_the_fault_data(tmp_pat
     error.restored, error.undo_group = [str(tmp_path / "a.txt")], "g1"
 
     def failing(**kwargs):
+        (tmp_path / "a.txt").write_text("put back, then it failed")
         raise error
 
     monkeypatch.setattr(server.cap.checkpoints, "restore", failing)
     with pytest.raises(RuntimeFault) as caught:
         fs(server, action="restore", checkpoint=done["checkpoint"])
     assert (caught.value.code, caught.value.data) == ("restore_failed", {"restored": [str(tmp_path / "a.txt")], "undo_group": "g1"})
+    assert "changed_since_read" not in fs(server, action="write", path="a.txt", content="y")  # what it put back is known
 
 
 def test_undo_restore_and_checkpoints_work_through_batch_and_program(tmp_path):
