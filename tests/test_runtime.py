@@ -5232,8 +5232,12 @@ def _exec_entries(server):
 
 def test_execute_moves_to_background_on_timeout(tmp_path):
     server = make(tmp_path)
-    code = "import time\nprint('started', flush=True)\ntime.sleep(5)\nprint('later', flush=True)\ntime.sleep(30)"
-    out = server.cap.execute([sys.executable, "-c", code], timeout=3)
+    # A loaded PC can take seconds to start a Python child, so the timeout comes from what a start costs now
+    # (at least 3 s), and 'later' comes 2 s past it.
+    timeout = max(3, int(3 * _start_seconds(server)) + 1)
+    code = (f"import time\nprint('started', flush=True)\ntime.sleep({timeout + 2})\n"
+            "print('later', flush=True)\ntime.sleep(30)")
+    out = server.cap.execute([sys.executable, "-c", code], timeout=timeout)
     pid = out.get("process_id")
     try:
         assert out["success"] is False and out["error_type"] == "backgrounded" and out["exit_code"] is None
@@ -5241,7 +5245,7 @@ def test_execute_moves_to_background_on_timeout(tmp_path):
         assert pid and pid in out["hint"] and "process" in out["hint"]
         assert server.processes.status(pid)["state"] == "running"
         # Output keeps flowing; next_after skips what the result already showed.
-        page = server.processes.read(pid, after=out["next_after"], wait_ms=10000)
+        page = server.processes.read(pid, after=out["next_after"], wait_ms=1000 * (timeout + 10))
         assert "later" in page["stdout"] and "started" not in page["stdout"]
     finally:
         if pid:
