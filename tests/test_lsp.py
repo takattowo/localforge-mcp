@@ -2376,6 +2376,45 @@ def test_an_oversize_new_text_leaves_the_document_alone(manager, tmp_path):
     assert changes(tmp_path) == [] and m.document(a)["text"] == "x = 1\n"
 
 
+def test_a_prefetch_frees_its_file_when_its_thread_fails_or_ends(manager, tmp_path, monkeypatch):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)})
+    ok(m, a)
+    real_start, starts = threading.Thread.start, []
+
+    def start(self):
+        starts.append(self)
+        if len(starts) == 1:
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    assert m.prefetch(a) is False
+    assert m.prefetch(a) is True  # the failed start left nothing behind
+    wait_until(lambda: not m._prefetching, 10)
+    assert m.prefetch(a) is True  # nor does a worker that ended
+
+
+def test_prefetch_skips_ignored_folders_below_the_root_in_any_case(manager, tmp_path):
+    root = tmp_path / "venv" / "proj"
+    a = touch(root / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path)}, [root])
+    ok(m, a)
+    assert m.prefetch(a)  # venv is above the root: not ignored
+    assert not m.prefetch(touch(root / "Node_Modules" / "x.py", "E1\n"))
+
+
+def test_a_disk_change_under_an_open_doc_moves_the_epoch_on_close(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
+    m = manager({"python": fake_spec(tmp_path)}, max_open=1)
+    ok(m, a)
+    m.sync(a)
+    touch(a, "y = 2\n")  # written behind the open doc
+    m.files_changed([(a, 2)])
+    epoch = server_of(m).epoch
+    m.sync(b)  # the LRU closes a, whose open text the disk no longer holds
+    assert server_of(m).epoch == epoch + 1
+
+
 def test_concurrent_checks_on_one_server_stay_exact(manager, tmp_path):
     a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
     m = manager({"python": lint_spec(tmp_path, wait=3, cross=True,

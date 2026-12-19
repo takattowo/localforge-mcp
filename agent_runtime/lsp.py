@@ -1284,6 +1284,10 @@ class LspManager:
             with self._lock:  # a change other files may see, as a didChange is
                 if s.client is not client:
                     continue  # restarted meanwhile: the new server reads the disk
+                for e in events:  # the disk no longer holds an open doc's text: closing it changes what others see
+                    doc = s.docs.get(uri_key(e["uri"]))
+                    if doc is not None and e["type"] in (1, 2):
+                        doc["on_disk"] = False
                 # an open file's content is ours, not the disk's (LSP): only a closed one changes what others see
                 closed = any(uri_key(e["uri"]) not in s.docs for e in events)
                 mark = {"at": self.clock(), "refreshed": client.diagnostics_refreshed,
@@ -1706,11 +1710,9 @@ class LspManager:
     def prefetch(self, path):
         """Warm path's diagnostics in the background when a ready server already serves it, so the next
         check_edit has a cached baseline. Never starts a server and never blocks; True when it started.
-        One worker per file and PREFETCH_WORKERS per manager at most; ignored folders are skipped."""
-        if IGNORED_PARTS.intersection(Path(path).parts):
-            return False
+        One worker per file and PREFETCH_WORKERS per manager at most; ignored folders under the root are skipped."""
         spec, root = self.route(path)
-        if spec is None:
+        if spec is None or IGNORED_PARTS.intersection(p.lower() for p in Path(path).resolve().relative_to(root).parts):
             return False
         key = _key(path)
         with self._lock:
@@ -1720,7 +1722,12 @@ class LspManager:
                     or len(self._prefetching) >= PREFETCH_WORKERS):
                 return False
             self._prefetching.add(key)
-        threading.Thread(target=self._prefetch, args=(s, client, path, key), daemon=True).start()
+        try:
+            threading.Thread(target=self._prefetch, args=(s, client, path, key), daemon=True).start()
+        except RuntimeError:  # no thread to be had: free the file for a later prefetch
+            with self._lock:
+                self._prefetching.discard(key)
+            return False
         return True
 
     def _prefetch(self, s, client, path, key):
