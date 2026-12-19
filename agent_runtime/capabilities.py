@@ -1240,6 +1240,10 @@ class Capabilities:
                     names = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
             except (OSError, subprocess.TimeoutExpired, RuntimeFault):
                 pass
+        notes = []
+        if names == [] and any(os.path.splitext(name)[1].lower() in repomap.SOURCE_EXTS
+                               for _, _, found in os.walk(root) for name in found):
+            notes.append("this folder is ignored by git; nothing to map")
         # Only the files a map would read go on, so the rest cost nothing below.
         names, vendored = repomap.list_files(str(root), names)
         folders, kept, refused, linked = {}, [], 0, 0
@@ -1260,7 +1264,8 @@ class Capabilities:
                 refused += 1
             else:
                 kept.append(name)
-        notes = [f"{vendored} vendored files left out"] if vendored else []
+        if vendored:
+            notes.append(f"{vendored} vendored files left out")
         if refused:
             notes.append(f"left out {refused} files the read policy refuses")
         if linked:

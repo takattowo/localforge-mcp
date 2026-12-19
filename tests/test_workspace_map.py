@@ -234,6 +234,18 @@ def test_map_walks_the_folder_where_the_mode_forbids_git(tmp_path, mode):
     assert not marker.exists()
 
 
+@needs_git
+def test_a_folder_git_ignores_is_not_mapped_and_says_so(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    _git_repo(repo, ["one"])
+    (repo / ".gitignore").write_text("build/\n")
+    (repo / "build").mkdir()
+    (repo / "build" / "out.py").write_text("def built_function():\n    pass\n")
+    result = _map(make(tmp_path), repo / "build")
+    assert result["files_total"] == 0 and "built_function" not in result["text"]
+    assert "this folder is ignored by git; nothing to map" in result["notes"]
+
+
 def test_map_leaves_out_files_the_read_policy_refuses(tmp_path):
     repo = _repo(tmp_path / "repo")
     (repo / "secret").mkdir()
