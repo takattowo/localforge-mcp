@@ -1540,17 +1540,22 @@ class Capabilities:
         files. out gets checkpoint_group, plus checkpoint_skipped and a note when a file has
         no backup. Returns each file's entry id (None where skipped), to settle. A move's ends
         come as (move_source, move_destination) pairs: a source with no backup gets no
-        destination entry either (its undo would delete the only copy), and no checkpoint_group."""
+        destination entry either (its undo would delete the only copy), and no checkpoint_group;
+        a file the move replaces there is still saved, as a delete, so undo can bring it back."""
         if self.checkpoints is None:
             return []
-        group, ids, whole, lost = self.checkpoints.begin(label), [], True, False
+        group, ids, whole, lost, replaced = self.checkpoints.begin(label), [], True, False, False
         for path, action in items:
+            swapped = False
             if lost and action == "move_destination":
-                ids.append(None)
                 lost = False
-                continue
+                if not os.path.isfile(path):
+                    ids.append(None)
+                    continue
+                action, swapped = "delete", True
             one = {}
             ids.append(self._checkpoint(one, path, action, group))
+            replaced = replaced or (swapped and ids[-1] is not None)
             lost = action == "move_source" and "checkpoint_skipped" in one
             whole = whole and not lost
             if "checkpoint_skipped" in one and "checkpoint_skipped" not in out:
@@ -1558,6 +1563,8 @@ class Capabilities:
                 self._noted(out, one["note"])
         if any(ids) and whole:
             out["checkpoint_group"] = group
+        if replaced:
+            self._noted(out, "The file it replaced was backed up: filesystem undo of the destination brings it back.")
         return ids
 
     def _checkpoint_folder(self, out, folder, label, ends, sized=True):

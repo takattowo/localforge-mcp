@@ -234,6 +234,34 @@ def test_a_move_whose_source_has_no_backup_offers_no_undo_that_deletes_it(tmp_pa
     assert (tmp_path / "b.txt").read_bytes() == b"only copy" and server.cap.checkpoints.list() == []
 
 
+def test_an_overwrite_move_whose_source_backup_fails_still_saves_what_it_replaced(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"moved")
+    (tmp_path / "b.txt").write_bytes(b"old")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "a.txt")
+    done = fs(server, action="move", path="a.txt", destination="b.txt", overwrite=True)
+    assert done["checkpoint_skipped"] == "error" and "checkpoint_group" not in done and "checkpoint" not in done
+    assert "replaced was backed up" in done["note"]
+    back = fs(server, action="undo", path="b.txt")
+    assert (tmp_path / "b.txt").read_bytes() == b"old"
+    fs(server, action="restore", group=back["undo_group"])  # the moved content was saved before the undo
+    assert (tmp_path / "b.txt").read_bytes() == b"moved"
+
+
+def test_an_overwrite_move_of_a_source_too_large_to_back_up_still_saves_what_it_replaced(tmp_path):
+    server = make(tmp_path, checkpoint_max_bytes=10, checkpoint_max_file_bytes=5)
+    (tmp_path / "a.txt").write_bytes(b"123456")
+    (tmp_path / "b.txt").write_bytes(b"old")
+    done = fs(server, action="move", path="a.txt", destination="b.txt", overwrite=True)
+    assert done["checkpoint_skipped"] == "too_large" and "checkpoint_group" not in done
+    with pytest.raises(RuntimeFault, match="too large to back up"):
+        fs(server, action="undo", path="b.txt")  # it can't save the moved file first, so it leaves it
+    assert (tmp_path / "b.txt").read_bytes() == b"123456"
+    (tmp_path / "b.txt").rename(tmp_path / "kept.txt")
+    fs(server, action="undo", path="b.txt")
+    assert (tmp_path / "b.txt").read_bytes() == b"old" and (tmp_path / "kept.txt").read_bytes() == b"123456"
+
+
 def test_a_folder_move_with_a_file_not_backed_up_never_deletes_that_file(tmp_path, monkeypatch):
     server = make(tmp_path)
     tree(tmp_path / "d")
