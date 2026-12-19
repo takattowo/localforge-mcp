@@ -2005,6 +2005,23 @@ def test_line_map_keeps_a_repeated_line_whose_neighbours_all_changed():
     assert 3 not in moved  # a changed line stays unmapped
 
 
+def test_line_map_never_pairs_by_index_across_a_shift():
+    # difflib maps A, B three lines down; "}" sits at the same index in both texts but behind A, B in the old one
+    moved = lsp._line_map(["A", "B", "}", "C"], ["x", "y", "}", "A", "B", "C"])
+    assert moved == {1: 4, 2: 5, 4: 6}  # the old "}" stays unmapped: pairing it with new line 3 would cross
+    assert [moved[k] for k in sorted(moved)] == sorted(moved.values())
+
+
+def test_line_map_index_pair_skips_a_new_line_another_old_line_took():
+    # the first old "}" maps to new line 3; the second sits at index 3 of both texts, whose new line is taken
+    assert lsp._line_map(["}", "p", "}"], ["a", "b", "}", "q"]) == {1: 3}
+
+
+def test_line_map_index_pair_needs_the_mapped_line_below_to_land_above():
+    # the old "}" would pair with new line 3, but the A, B below it map to new lines 1 and 2
+    assert lsp._line_map(["x", "y", "}", "A", "B"], ["A", "B", "}", "z", "w"]) == {4: 1, 5: 2}
+
+
 def test_a_clean_check_never_maps_lines(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path)})

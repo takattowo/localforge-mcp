@@ -3,6 +3,7 @@
 LspManager runs one LspClient per (language, root): lazy start, idle stop, crash restart,
 document sync and the query operations.
 """
+import bisect
 import difflib
 import hashlib
 import itertools
@@ -950,10 +951,18 @@ def _line_map(old_lines, new_lines):
         if tag == "equal":
             out.update((pre + i1 + k + 1, pre + j1 + k + 1) for k in range(i2 - i1))
     # a junked line (`}`, `return None`) with every neighbour changed matches nothing: pair it by index when equal
-    taken = set(out.values())
+    # and the map stays monotonic: the nearest mapped old line above lands above it, the one below lands below it.
+    # That also keeps a new line another old line took out of the pairing.
+    olds = sorted(out)
     for i in range(pre, min(len(old_lines) - suf, len(new_lines))):
-        if i + 1 not in out and i + 1 not in taken and old_lines[i] == new_lines[i]:
-            out[i + 1] = i + 1
+        n = i + 1
+        if n in out or old_lines[i] != new_lines[i]:
+            continue
+        k = bisect.bisect_left(olds, n)
+        if (k and out[olds[k - 1]] >= n) or (k < len(olds) and out[olds[k]] <= n):
+            continue
+        out[n] = n
+        olds.insert(k, n)
     return out
 
 
