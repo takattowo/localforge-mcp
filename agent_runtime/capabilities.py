@@ -126,6 +126,7 @@ def _replace_retrying(src, dest, seconds=None, pause=0.25):
 def _refuse_link(path, work_dir):
     """Refuse a symlink or junction as the path to delete or move: resolving it would act on what it points to."""
     raw = os.path.abspath(os.path.join(work_dir, os.path.expandvars(os.path.expanduser(str(path)))))
+    # Its own lstat, not repomap._is_link: an entry it can't read is not refused as a link, where that walk prunes it.
     try:
         st = os.lstat(raw)
     except OSError:
