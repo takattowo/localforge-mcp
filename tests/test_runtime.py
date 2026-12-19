@@ -1231,6 +1231,26 @@ def test_delete_and_move_refuse_a_junction_and_leave_its_folder_alone(tmp_path):
     server.cap.filesystem("delete", "real", recursive=True)
     assert not (tmp_path / "real").exists()
 
+def test_a_failed_patch_write_still_tells_the_servers_about_the_files_written(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    for name in "abc":
+        (tmp_path / f"{name}.txt").write_text("old\n")
+    patch = "".join(f"--- a/{n}.txt\n+++ b/{n}.txt\n@@ -1 +1 @@\n-old\n+new\n" for n in "abc")
+    told, writes, real = [], [], server.cap._atomic_write
+
+    def third_fails(target, *args, **kwargs):
+        writes.append(target)
+        if len(writes) == 3:
+            raise OSError(errno.EIO, "disk gone", str(target))
+        return real(target, *args, **kwargs)
+    monkeypatch.setattr(server.cap, "_atomic_write", third_fails)
+    monkeypatch.setattr(server.cap.lsp, "before", lambda path: "before")
+    monkeypatch.setattr(server.cap.lsp, "after_edit",
+                        lambda path, before, check=True: told.append((Path(path).name, before, check)))
+    with pytest.raises(RuntimeFault):
+        server.cap.filesystem("apply_patch", ".", patch=patch)
+    assert told == [("a.txt", "before", False), ("b.txt", "before", False)]
+
 def test_move_across_drives_skips_a_file_deleted_while_checking_for_links(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "proj").mkdir()

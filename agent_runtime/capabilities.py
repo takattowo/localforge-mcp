@@ -2149,6 +2149,9 @@ class Capabilities:
                         # so the result is written verbatim.
                         written = self._atomic_write(dest, updated, codec, bom=bom)
                     except OSError as e:
+                        # The servers still hear about the files already written.
+                        for entry in results:
+                            self.lsp.after_edit(Path(entry["path"]), lsp_befores.get(entry["path"]), check=False)
                         _fs_error("apply_patch", dest, e)
                     self._remember(dest)
                     self._settle(entry_id)
