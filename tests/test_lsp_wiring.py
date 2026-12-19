@@ -735,6 +735,19 @@ def test_a_tree_of_empty_folders_stops_the_walk_at_the_entry_cap(lsp_server, mon
 
 
 @pytest.mark.lsp
+def test_a_walk_past_walk_seconds_stops_there_and_says_so(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    for name in ("pkg/a.py", "pkg/b.py", "pkg/c.py"):
+        tl.touch(ws / name)
+    seen = spy(server, ws, monkeypatch)
+    ticks = iter(range(1000))  # one second per look at the clock: the deadline is 0 + WALK_SECONDS
+    monkeypatch.setattr(lsp_bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    r = fs(server, "delete", ws / "pkg", recursive=True)
+    # Looks 1 (folder pkg) and 2 (a.py) are in time, 3 (b.py) is past it.
+    assert "language servers may be stale" in r["note"] and seen == [[("pkg/a.py", 3)]]
+
+
+@pytest.mark.lsp
 def test_no_walk_without_a_manager_and_no_failure_from_one(lsp_server, monkeypatch):
     server, ws = lsp_server()
     tl.touch(ws / "pkg" / "a.py")

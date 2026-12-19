@@ -118,18 +118,19 @@ class LspBridge:
         try:
             if not Path(path).is_dir():
                 return [""], False, None
-            found, walked, end = [], [0, False], time.monotonic() + WALK_SECONDS
+            found, walked, cut, end = [], 0, False, time.monotonic() + WALK_SECONDS
 
             def over():  # the entry cap and the time cap, counted by iter_files for every folder and file
-                walked[1] = walked[1] or walked[0] > MAX_FOLDER_WALK or time.monotonic() > end
-                walked[0] += 1
-                return walked[1]
+                nonlocal walked, cut
+                cut = cut or walked > MAX_FOLDER_WALK or time.monotonic() > end
+                walked += 1
+                return cut
             for rel in repomap.iter_files(path, on_entry=over):
                 if Path(rel).suffix.lower() in self._extensions:
                     if len(found) >= MAX_FOLDER_FILES:
                         return found, True, None
                     found.append(rel)
-            return found, walked[1], None
+            return found, cut, None
         except Exception as e:  # noqa: BLE001 - reported by notify; the call goes on
             return [], False, e
 
