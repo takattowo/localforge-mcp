@@ -358,6 +358,17 @@ def test_a_folder_delete_with_a_junction_in_it_says_undo_will_not_recreate_the_l
     assert files_under(root / "d") == ["a.txt", "sub/b.txt"] and not os.path.lexists(root / "d" / "j")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
+def test_a_folder_that_is_itself_a_link_is_not_backed_up(tmp_path):
+    from test_workspace_map import _junction
+    tree(tmp_path / "real")
+    _junction(tmp_path / "j", tmp_path / "real")
+    server, out = make(tmp_path), {}
+    assert server.cap._checkpoint_folder(out, tmp_path / "j", "delete", lambda f: [(f, "delete")]) == []
+    assert out["checkpoint_skipped"] == "link" and "can't be undone" in out["note"]
+    assert server.cap.checkpoints.list() == []
+
+
 def test_a_folder_past_the_file_cap_is_deleted_without_a_checkpoint(tmp_path, monkeypatch):
     from agent_runtime import capabilities
     assert capabilities.FOLDER_CHECKPOINT_FILES == 500
