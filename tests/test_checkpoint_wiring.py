@@ -222,7 +222,7 @@ def fail_backup_of(monkeypatch, store, path):
     monkeypatch.setattr(store, "_stage_blob", stage)
 
 
-def test_a_patch_whose_backups_do_not_all_fit_gives_no_checkpoint_group(tmp_path):
+def test_a_patch_whose_backups_do_not_all_fit_still_gives_the_group_of_those_saved(tmp_path):
     server = make(tmp_path, checkpoint_max_bytes=12, checkpoint_max_file_bytes=12)
     patch = ""
     for name in "abcd":
@@ -230,7 +230,12 @@ def test_a_patch_whose_backups_do_not_all_fit_gives_no_checkpoint_group(tmp_path
         patch += f"--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1 +1 @@\n-{name * 3}\n+new\n"
     done = fs(server, action="apply_patch", path=".", patch=patch)
     assert [f.get("checkpoint_skipped") for f in done["files"]] == [None, None, None, "too_large_group"]
-    assert "checkpoint_group" not in done and "No checkpoint" in done["files"][3]["note"]
+    assert "note" not in done["files"][3] and "why" not in done["files"][3]
+    assert done["note"].startswith("1 file not backed up (d.txt: ") and "with filesystem undo" not in done["note"]
+    group = done["checkpoint_group"]
+    assert done["note"].endswith(f"The other 3 were saved: filesystem restore group={group} puts them back.")
+    fs(server, action="restore", group=group)
+    assert [(tmp_path / f"{name}.txt").read_bytes() for name in "abcd"] == [b"aaa\n", b"bbb\n", b"ccc\n", b"new\n"]
 
 
 def test_a_move_whose_destination_backup_fails_gives_no_checkpoint_group(tmp_path, monkeypatch):
@@ -339,6 +344,21 @@ def test_a_folder_delete_backs_up_each_file_and_a_group_restore_brings_them_back
     assert done["checkpoint_files"] == 2 and "checkpoint_skipped" not in done
     server.cap.checkpoints.restore(group=done["checkpoint_group"])
     assert files_under(tmp_path / "d") == ["a.txt", "sub/b.txt"] and (tmp_path / "d" / "sub" / "b.txt").read_bytes() == b"bb"
+
+
+def test_a_folder_delete_with_a_file_not_backed_up_still_restores_the_rest_by_group(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    (tmp_path / "d" / "c.txt").write_bytes(b"c")
+    fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "d" / "a.txt")
+    done = fs(server, action="delete", path="d", recursive=True)
+    assert done["checkpoint_skipped"] == "error" and done["checkpoint_files"] == 2
+    assert done["note"].startswith("1 file not backed up (a.txt: the backup failed (")
+    assert "with filesystem undo" not in done["note"] and "leaves it behind" not in done["note"]
+    group = done["checkpoint_group"]
+    assert done["note"].endswith(f"The other 2 were saved: filesystem restore group={group} puts them back.")
+    fs(server, action="restore", group=group)
+    assert files_under(tmp_path / "d") == ["c.txt", "sub/b.txt"]
 
 
 def test_a_folder_move_and_copy_are_put_back_by_their_group(tmp_path):

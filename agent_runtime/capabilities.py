@@ -1542,26 +1542,41 @@ class Capabilities:
     def _skip_note(self, out, why):
         self._noted(out, f"No checkpoint: {why}; this edit can't be undone with filesystem undo.")
 
-    def _checkpoint_files(self, out, items, label):
+    @staticmethod
+    def _partial_note(unsaved, saved, group):
+        """The one note for a call whose group saved some files: unsaved holds (name, why) pairs."""
+        many, more = len(unsaved) > 1, f" +{len(unsaved) - 5} more" if len(unsaved) > 5 else ""
+        names = "; ".join(f"{name}: {why}" for name, why in unsaved[:5]) + more
+        return (f"{len(unsaved)} file{'s' if many else ''} not backed up ({names}); {'they' if many else 'it'} "
+                f"can't be undone. The other {saved} {'were' if saved > 1 else 'was'} saved: filesystem restore "
+                f"group={group} puts {'them' if saved > 1 else 'it'} back.")
+
+    def _checkpoint_files(self, out, items, label, whys=None):
         """Back up several (path, action) files as one group: a move's two ends, a folder's
-        files. out gets checkpoint_group only when every file was backed up, else
-        checkpoint_skipped and a note. Returns each file's entry id (None where skipped), to settle. A move's ends
-        come as (move_source, move_destination) pairs: a source with no backup gets no
-        destination entry either (its undo would delete the only copy), and no checkpoint_group;
-        a file the move replaces there is still saved, as a delete, so undo can bring it back."""
+        files. out gets checkpoint_group once any file was saved (for a move, only when every
+        file was), and checkpoint_skipped for the first file not saved; a note only when there
+        is no group (the caller notes a partial one). whys, if given, gets each file's skip
+        reason (None where saved). Returns each file's entry id (None where skipped), to settle.
+        A move's ends come as (move_source, move_destination) pairs: a source with no backup
+        gets no destination entry either (its undo would delete the only copy); a file the move
+        replaces there is still saved, as a delete, so undo can bring it back."""
         if self.checkpoints is None:
             return []
         group, ids, whole, lost, replaced, skip = self.checkpoints.begin(label), [], True, False, None, None
+        moving = any(action == "move_source" for _, action in items)
+        whys = [] if whys is None else whys
         for path, action in items:
             swapped = False
             if lost and action == "move_destination":
                 lost = False
                 if not os.path.isfile(path):
                     ids.append(None)
+                    whys.append(None)
                     continue
                 action, swapped = "delete", True
             one = {}
             ids.append(self._checkpoint(one, path, action, group, note=False))
+            whys.append(one.get("why"))
             if swapped and ids[-1] is not None:
                 replaced = path
             lost = action == "move_source" and "checkpoint_skipped" in one
@@ -1569,7 +1584,7 @@ class Capabilities:
             if "checkpoint_skipped" in one and skip is None:
                 skip = one
                 out["checkpoint_skipped"] = one["checkpoint_skipped"]
-        if any(ids) and whole:
+        if any(ids) and (whole or not moving):  # a group restore never touches a file it didn't save
             out["checkpoint_group"] = group
         if replaced:  # one note: the move as a whole can't be undone, the file it replaced can
             self._noted(out, f"No backup of the moved file ({skip['why']}), so the move can't be undone as a "
@@ -1577,7 +1592,7 @@ class Capabilities:
                              "and keeps the moved file in the undo_group."
                              + (" The moved file is over checkpoint_max_file_bytes, so move it aside first; "
                                 "undo refuses while it sits there." if skip["checkpoint_skipped"] == "too_large" else ""))
-        elif skip:
+        elif skip and "checkpoint_group" not in out:
             self._skip_note(out, skip["why"])
         return ids
 
@@ -1623,16 +1638,19 @@ class Capabilities:
             out["checkpoint_files"] = 0
             return []
         pairs = [ends(f) for f in files]
-        ids = self._checkpoint_files(out, [item for p in pairs for item in p], label)
+        whys = []
+        ids = self._checkpoint_files(out, [item for p in pairs for item in p], label, whys)
         unsaved, at = [], 0
         for f, p in zip(files, pairs):
             if not all(ids[at:at + len(p)]):
-                unsaved.append(f.relative_to(folder).as_posix())
+                unsaved.append((f.relative_to(folder).as_posix(), next((w for w in whys[at:at + len(p)] if w), "not saved")))
             at += len(p)
         out["checkpoint_files"] = len(files) - len(unsaved)
-        if unsaved and out["checkpoint_files"]:
+        if unsaved and "checkpoint_group" in out:
+            self._noted(out, self._partial_note(unsaved, out["checkpoint_files"], out["checkpoint_group"]))
+        elif unsaved and out["checkpoint_files"]:
             many = len(unsaved) > 1
-            names = ", ".join(unsaved[:5]) + (f" +{len(unsaved) - 5} more" if len(unsaved) > 5 else "")
+            names = ", ".join(name for name, _ in unsaved[:5]) + (f" +{len(unsaved) - 5} more" if len(unsaved) > 5 else "")
             self._noted(out, f"{len(unsaved)} file{'s' if many else ''} not backed up ({names}); "
                              f"an undo of the rest leaves {'them' if many else 'it'} behind.")
         return ids
@@ -2089,7 +2107,7 @@ class Capabilities:
                 for dest, updated, creating, bom, codec, original, info in planned:
                     try:
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        entry_id = self._checkpoint(info, dest, "apply_patch", group)
+                        entry_id = self._checkpoint(info, dest, "apply_patch", group, note=False)
                         # build_new keeps untouched lines byte-exact,
                         # so the result is written verbatim.
                         written = self._atomic_write(dest, updated, codec, bom=bom)
@@ -2105,8 +2123,21 @@ class Capabilities:
                     self._add_diff(entry, *change)
                 self._add_check(entry, Path(entry["path"]))
             done = {"base": str(target), "files": results}
-            if any("checkpoint" in entry for entry in results) and not any("checkpoint_skipped" in entry for entry in results):
+            saved = sum("checkpoint" in entry for entry in results)
+            unsaved = []
+            if saved:  # a group restore never touches a file it didn't save
                 done["checkpoint_group"] = group
+            for entry in results:
+                if "checkpoint_skipped" in entry:
+                    why = entry.pop("why")
+                    if not saved:
+                        self._skip_note(entry, why)
+                    name = entry["path"]
+                    with contextlib.suppress(ValueError):  # another drive than the base
+                        name = os.path.relpath(name, target)
+                    unsaved.append((name, why))
+            if saved and unsaved:
+                self._noted(done, self._partial_note(unsaved, saved, group))
             return done
         if action == "mkdir":
             with self._locked_paths([target]):
