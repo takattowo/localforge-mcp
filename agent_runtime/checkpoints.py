@@ -800,8 +800,10 @@ class CheckpointStore:
                 last[e["group"]] = i
             order = sorted(members, key=last.get)  # oldest first, by each group's newest entry
 
+            mono = self._monotonic()  # once per prune, so every group is judged at the same instant
+
             def busy(g):  # the group saved to last, or saved to in the last monotonic minute: a call may still be saving
-                return g == order[-1] or self._monotonic() - members[g][-1].get("_mono", float("-inf")) < 60
+                return g == order[-1] or mono - members[g][-1].get("_mono", float("-inf")) < 60
 
             cutoff = self.clock() - self.max_age_seconds
             aged_busy = {g for g in order[:-1] if max(e["_ts"] for e in members[g]) < cutoff and busy(g)}

@@ -1398,6 +1398,21 @@ def test_an_aged_group_kept_for_being_busy_is_pruned_at_the_first_save_after_a_m
     store.close()
 
 
+def test_a_prune_reads_the_monotonic_source_once(tmp_path, work):
+    clock, reads = Clock(), []
+    store = CheckpointStore(tmp_path / "ck", max_bytes=10, clock=clock,
+                            monotonic=lambda: reads.append(1) or clock.monotonic())
+    for name in ("a", "b", "c", "d"):
+        (work / name).write_bytes(name.encode() * 6)
+        store.save(work / name, group=store.begin(), action="write")
+        clock.advance(1)
+    clock.advance(61)
+    reads.clear()
+    assert store.prune()["entries_removed"] == 3  # busy was asked about every older group
+    assert len(reads) == 1
+    store.close()
+
+
 def test_a_group_saved_to_before_and_after_a_clock_step_back_stays_busy(tmp_path, work):
     clock = Clock()
     store = CheckpointStore(tmp_path / "ck", max_bytes=20, clock=clock, monotonic=clock.monotonic)
