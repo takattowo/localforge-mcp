@@ -413,7 +413,7 @@ SCHEMAS = {
         "include_hidden": {"type": "boolean", "description": "Search hidden files, default false."},
         "max_file_size_bytes": {"type": "integer", "description": "Skip larger files, default 1000000, must be positive."},
         "count": {"type": "boolean", "description": "Per-file match counts instead of lines: counts [{path, count}] (most first), total, files; max_results caps the files listed. Not with files_only."},
-        "multiline": {"type": "boolean", "description": "Let a regex span lines (. matches a line break too; a break in the query matches LF, so CRLF files need \\r?\\n). Each match has line (its first), end_line and text (the matched lines); context_lines go around the whole match."},
+        "multiline": {"type": "boolean", "description": "Let a regex span lines (. matches a line break too; a break in the query matches LF, so CRLF files need \\r?\\n). A match is a block of consecutive matching lines (a match on the same or the next line joins it), with line (its first), end_line and text (the block's lines); context_lines go around the whole block."},
         "offset": {"type": "integer", "description": "Page through every match in path order, then line order (no round-robin spread): skip this many (files with files_only or count), return up to max_results, and next_offset when more remain. 0 or more."},
         "sort": {"enum": ["path", "mtime"], "description": "files_only order: path (default) or mtime, newest first (to find recent work). mtime without files_only is refused."},
         "max_per_file": {"type": "integer", "description": "At most this many matches per file, 1 or more; a file cut short gets more_in_file: true."}}},

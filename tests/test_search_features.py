@@ -118,6 +118,40 @@ def test_ripgrep_crash_leaves_the_page_incomplete(tmp_path, monkeypatch):
     assert server.call("search", {"query": "hit", "count": True})["incomplete"] is True
 
 
+@ENGINES
+def test_multiline_match_is_a_block_of_consecutive_lines(tmp_path, request, engine):
+    # ripgrep reports matches on consecutive lines as one: the Python engine does too.
+    pick(request, engine)
+    server = make(tmp_path)
+    args = {"query": "start.*?end", "fixed_string": False, "multiline": True}
+
+    def blocks(**more):
+        found = server.call("search", {**args, **more})["results"][0]
+        return [(m["line"], m["end_line"]) for m in found["matches"]], found.get("more_in_file")
+
+    (tmp_path / "a.txt").write_bytes(b"start\nend\nstart\nend\n")
+    assert blocks() == ([(1, 4)], None) and blocks(max_per_file=1) == ([(1, 4)], None)
+    assert server.call("search", {**args, "count": True})["total"] == 1
+    # A line between them keeps them apart.
+    (tmp_path / "a.txt").write_bytes(b"start\nend\nx\nstart\nend\n")
+    assert blocks() == ([(1, 2), (4, 5)], None) and blocks(max_per_file=1) == ([(1, 2)], True)
+    assert server.call("search", {**args, "count": True})["total"] == 2
+
+
+@ENGINES
+def test_multiline_pages_with_offset(tmp_path, request, engine):
+    pick(request, engine)
+    server = make(tmp_path)
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_bytes(b"start\nend\nx\nstart\nend\n")
+    args = {"query": "start.*?end", "fixed_string": False, "multiline": True, "max_results": 3}
+    page = server.call("search", {**args, "offset": 0})
+    assert flat(page) == [("a.txt", 1), ("a.txt", 4), ("b.txt", 1)] and page["next_offset"] == 3
+    last = server.call("search", {**args, "offset": 3})
+    assert flat(last) == [("b.txt", 4)] and last["results"][0]["matches"][0]["end_line"] == 5
+    assert "next_offset" not in last
+
+
 def flat(out):
     return [(Path(entry["path"]).as_posix(), m["line"]) for entry in out["results"] for m in entry["matches"]]
 

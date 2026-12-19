@@ -2549,8 +2549,8 @@ class Capabilities:
     @staticmethod
     def _rg_counts(result, notes, excludes, events=None):
         """A count search's result: {path: matching lines} from rg --count's path:N lines, or from
-        the match events of a multiline search, where --count counts matches that share a line
-        apart but a page shows them as one."""
+        the match events of a multiline search (one per block of consecutive matching lines), where
+        --count counts the matches in one block apart but a page shows them as one."""
         counts = {}
         for event in events or []:
             if event.get("type") == "match":
@@ -2699,8 +2699,8 @@ class Capabilities:
         for m in pattern.finditer(text):
             start = bisect.bisect_right(starts, m.start())
             end = max(start, bisect.bisect_right(starts, m.end() - 1))
-            if first is not None and start <= last:
-                # Matches sharing a line are one event, as in ripgrep.
+            if first is not None and start <= last + 1:
+                # Matches on the same or consecutive lines are one block, as ripgrep reports them.
                 last = max(last, end)
                 continue
             if first is not None:
