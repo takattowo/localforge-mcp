@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from collections import Counter, OrderedDict, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -1517,8 +1517,8 @@ class LspManager:
 
         def work(s, client):
             budget = max(wait, s.spec.edit_wait)
-            text = self._read(path)
-            self._push(s, client, path, text, True)
+            with self._hold(path, self.clock() + 2 * s.spec.edit_wait + 1):  # only the push, as _prefetch does
+                self._push(s, client, path, self._read(path), True)
             diag, fresh = self._fresh_diag(s, client, path, started + budget)  # one deadline, start included
             rec = diag or {}
             entries = _diag_entries(rec.get("items"), rec.get("text"))[:max_results]  # the text it was for
@@ -1532,7 +1532,7 @@ class LspManager:
                               message=f"no fresh diagnostics within {budget:g} s: these are the last known")
             return result
         self._read(path)  # a missing file is refused before any server is asked
-        return self._run(path, wait, work)
+        return self._run(path, wait, work, hold=lambda s: nullcontext())  # the wait for a fresh set holds no lock
 
     def check_edit(self, path, old_text, new_text):
         """The errors new_text brings over old_text in path, which already holds new_text on disk.

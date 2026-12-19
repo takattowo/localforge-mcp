@@ -1993,10 +1993,10 @@ def test_other_files_do_not_wait_for_an_edit_check(manager, tmp_path):
 
 def test_a_held_file_is_busy_after_twice_edit_wait(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, wait=0.2, extra={"delays": {"textDocument/diagnostic": 30}})})
+    m = manager({"python": lint_spec(tmp_path, wait=0.2, extra={"delays": {"textDocument/hover": 30}})})
     ok(m, a)
-    t, _ = in_thread(m.diagnostics, a, 4)  # holds the lock for its 4 s wait
-    wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))
+    t, _ = in_thread(lambda: m.hover(a, 1, column=1))  # holds the lock for its 2 s query_timeout
+    wait_until(lambda: logged(tmp_path, "textDocument/hover"))
     started = time.monotonic()
     r = m.hover(a, 1, column=1)
     assert (r["status"], r["message"], r["busy"]) == ("timeout", "busy: another call holds this file", True)
@@ -2014,6 +2014,16 @@ def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path):
     t.join(10)
     assert (out["r"]["status"], out["r"]["new_count"]) == ("ok", 1)
     assert lsp.path_to_uri(a) not in [e["params"]["textDocument"]["uri"] for e in logged(tmp_path, "textDocument/didClose")]
+
+
+def test_diagnostics_waits_for_a_fresh_set_without_the_lock(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 30}})})
+    ok(m, a)
+    in_thread(m.diagnostics, a, 30)
+    wait_until(lambda: pulls(tmp_path))  # it waits for the pull now
+    started = time.monotonic()
+    assert m.hover(a, 1, column=1)["status"] == "ok" and time.monotonic() - started < 1.5
 
 
 def test_check_edit_lock_waits_come_out_of_its_deadline(manager, tmp_path):
