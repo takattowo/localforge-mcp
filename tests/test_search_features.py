@@ -144,6 +144,18 @@ def test_unreadable_files_keep_the_page_complete(tmp_path, monkeypatch):
 
 
 @ENGINES
+def test_line_end_anchor_matches_on_crlf_files(tmp_path, request, engine):
+    # Single-line mode: $ matches before a CRLF too, in both engines (ripgrep needs --crlf for that).
+    pick(request, engine)
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"foo\r\nbar foo\r\nx\r\n")
+    out = server.call("search", {"query": "foo$", "fixed_string": False, "context_lines": 1})
+    assert [(m["line"], m["text"]) for m in out["results"][0]["matches"]] == [(1, "foo"), (2, "bar foo")], out
+    assert out["results"][0]["matches"][1]["after"] == ["3\tx"]
+    assert server.call("search", {"query": "foo$", "fixed_string": False, "count": True})["total"] == 2
+
+
+@ENGINES
 def test_max_per_file_flags_the_file_the_spread_limit_stops_in(tmp_path, request, engine):
     # 6 x 7 + 3 = 45 kept before c.txt; the spread limit (10 x 5 = 50) stops after 5 of its 12.
     pick(request, engine)

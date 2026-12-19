@@ -2531,12 +2531,16 @@ class Capabilities:
         # Never -m with -U: ripgrep 15.1.0's --json then panics and loses every match; _cap_events caps those.
         if multiline:
             command += ["-U", "--multiline-dotall"]
-        elif first_only:
-            # One match per file: the caller lists files, like rg -l.
-            command += ["-m", "1"]
-        elif per_file:
-            # One more than the cap: the extra match shows that the file has more (see _cap_events).
-            command += ["-m", str(per_file + 1)]
+        else:
+            # A line ends before its CR too, as in the Python engine: foo$ matches on a CRLF file. Not with -U,
+            # where the Python engine's $ ends a line before LF only.
+            command.append("--crlf")
+            if first_only:
+                # One match per file: the caller lists files, like rg -l.
+                command += ["-m", "1"]
+            elif per_file:
+                # One more than the cap: the extra match shows that the file has more (see _cap_events).
+                command += ["-m", str(per_file + 1)]
         # -e: a query starting with - (--verbose, -1) is a pattern, not an option.
         command += ["-e", query, str(target)]
         notes = []
