@@ -1,3 +1,4 @@
+import os
 import re
 import sys
 import zipfile
@@ -102,6 +103,8 @@ def test_detect_none_for_plain_zip_xlsx_and_text(tmp_path):
     t = tmp_path / "c.txt"
     t.write_text("just text")
     assert detect(str(t)) is None
+    t.write_text("PKZIP notes, not a zip")
+    assert detect(str(t)) is None
     # a zip with a docx part but no content types file is not a docx
     assert detect(zipped(tmp_path / "d.zip", {"word/document.xml": "<x/>"})) is None
 
@@ -176,6 +179,15 @@ def test_io_errors_are_not_called_corrupt(tmp_path, monkeypatch):
         detect(path)
 
 
+def test_unexpected_errors_become_corrupt(tmp_path, monkeypatch):
+    def broken(*a):
+        raise KeyError("x")
+    monkeypatch.setattr(documents, "_docx_walk", broken)
+    with pytest.raises(DocumentError) as e:
+        extract(make_docx(tmp_path, wp("x")))
+    assert e.value.code == "corrupt" and "can't read this docx: KeyError" in e.value.message
+
+
 def test_corrupt_xml_is_corrupt(tmp_path):
     path = zipped(tmp_path / "bad.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": "<w:document"})
     with pytest.raises(DocumentError) as e:
@@ -222,8 +234,13 @@ def test_encrypted_member_is_unsupported(tmp_path):
 
 def test_deep_docx_nesting_is_corrupt(tmp_path):
     body = "<w:sdt><w:sdtContent>" * 3000 + wp("deep") + "</w:sdtContent></w:sdt>" * 3000
-    with pytest.raises(DocumentError) as e:
-        extract(make_docx(tmp_path, body))
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)  # 3000 levels must overflow, whatever limit the runner set
+    try:
+        with pytest.raises(DocumentError) as e:
+            extract(make_docx(tmp_path, body))
+    finally:
+        sys.setrecursionlimit(old)
     assert e.value.code == "corrupt" and "can't read this docx: RecursionError" in e.value.message
 
 
@@ -289,6 +306,13 @@ def test_invalid_selectors(three_pages, spec):
     with pytest.raises(DocumentError) as e:
         extract(three_pages, pages=spec)
     assert e.value.code == "invalid_arguments"
+
+
+@pytest.mark.parametrize("spec,message", [("1," * 150 + "1", "is too long"), ("12345678", "at most 7 digits")])
+def test_selector_length_and_digit_caps(three_pages, spec, message):
+    with pytest.raises(DocumentError) as e:
+        extract(three_pages, pages=spec)
+    assert e.value.code == "invalid_arguments" and message in e.value.message
 
 
 @pytest.mark.parametrize("spec", ["1-21", "1-10,11-21", "1-1000000"])
@@ -454,6 +478,12 @@ def test_docx_picture_only_page_is_kept_and_noted(tmp_path):
     assert body_of(extract(path, pages="3")) == "b"
 
 
+@pytest.mark.parametrize("val", ["0", "false", "off"])
+def test_docx_page_break_before_switched_off(tmp_path, val):
+    body = wp("a") + wp("b", extra=f'<w:pageBreakBefore w:val="{val}"/>')
+    assert extract(make_docx(tmp_path, body))["pages_total"] == 1
+
+
 def test_docx_page_break_before_on_first_paragraph_adds_no_page(tmp_path):
     assert extract(make_docx(tmp_path, wp("x", before=True) + wp("y")))["pages_total"] == 1
 
@@ -536,6 +566,16 @@ def test_cached_pptx_read_after_chdir(tmp_path, monkeypatch):
     (tmp_path / "elsewhere").mkdir()
     monkeypatch.chdir(tmp_path / "elsewhere")
     assert body_of(extract(path, pages="2")) == "b"
+
+
+def test_docx_parsed_again_when_only_mtime_changes(tmp_path):
+    path = make_docx(tmp_path, wp("aaa"))
+    assert body_of(extract(path)) == "aaa"
+    st = os.stat(path)
+    make_docx(tmp_path, wp("bbb"))
+    assert os.stat(path).st_size == st.st_size  # same size, so only the mtime tells them apart
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5 * 10**9))
+    assert body_of(extract(path)) == "bbb"
 
 
 def test_zip_member_over_50mb_refused(tmp_path):
@@ -679,8 +719,13 @@ def test_pptx_with_no_slides(tmp_path):
 
 def test_deep_pptx_group_nesting_is_corrupt(tmp_path):
     shapes = "<p:grpSp>" * 1500 + sp("deep") + "</p:grpSp>" * 1500
-    with pytest.raises(DocumentError) as e:
-        extract(make_pptx(tmp_path, [{"shapes": shapes}]))
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    try:
+        with pytest.raises(DocumentError) as e:
+            extract(make_pptx(tmp_path, [{"shapes": shapes}]))
+    finally:
+        sys.setrecursionlimit(old)
     assert e.value.code == "corrupt" and "RecursionError" in e.value.message
 
 
@@ -702,6 +747,12 @@ def test_pptx_smartart_text_one_line_per_point(tmp_path):
     path = make_pptx(tmp_path, [{"shapes": shapes, "rels": rel("rId5", "diagramData", "../diagrams/data1.xml")}],
                      extra={"ppt/diagrams/data1.xml": data})
     assert body_of(extract(path)) == "Steps\nPlan\nBuild"
+
+
+def test_pptx_smartart_without_its_data_part_gets_a_note(tmp_path):
+    ids = f'<dgm:relIds xmlns:dgm="{DGM}" r:dm="rId5"/>'
+    path = make_pptx(tmp_path, [{"shapes": frame(DGM, ids), "rels": rel("rId5", "diagramData", "../diagrams/data1.xml")}])
+    assert extract(path)["notes"] == ["slide 1 has a SmartArt that couldn't be read"]
 
 
 def test_pptx_chart_titles_and_unreadable_chart(tmp_path):
@@ -883,7 +934,7 @@ def test_pdf_aes_without_cryptography_is_missing_extra(tmp_path, pypdf_mod, monk
 
     def no_crypto(*a, **k):
         raise DependencyError("AES needs a library")
-    locked = encrypted_copy(pdf_of(tmp_path, 2), tmp_path / "e.pdf", "")
+    locked = encrypted_copy(pdf_of(tmp_path, 2), tmp_path / "e.pdf", "", "AES-256")
     plain = make_pdf(tmp_path / "p.pdf", ["x"])
     for cls, name, path in ((pypdf_mod.PdfReader, "decrypt", locked),       # AES-256 fails here
                             (pypdf_mod.PageObject, "extract_text", plain)):  # AES-128 fails here
