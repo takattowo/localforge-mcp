@@ -509,12 +509,12 @@ def test_apply_patch_skips_what_is_left_once_the_deadline_passes_after_ok_result
     bridge = server.cap.lsp
     a, b = tl.touch(ws / "a.py", "x = 1\n"), tl.touch(ws / "b.py", "y = 1\n")
     started(server, a)
-    bridge.specs["python"].edit_wait = 1  # a deadline of 2 s on the clock below
+    bridge.specs["python"].edit_wait = 30  # a deadline of 60 s on the clock below: a stalled box can't time the check out
     items = [(p, bridge.before(p)) for p in (a, b)]
     for p in (a, b):
         p.write_text("z = 2\n")
     ticks = iter([0, 1])  # the deadline, then the first file: inside it; every later reading is past it
-    monkeypatch.setattr(lsp_bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks, 9)))
+    monkeypatch.setattr(lsp_bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks, 99)))
     blocks, note = bridge.after_patch(items)
     assert blocks == ["ok", {"status": "skipped"}]
     assert note == "edit checks skipped for 1 file (time budget); call lsp diagnostics for them"
