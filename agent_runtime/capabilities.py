@@ -1583,6 +1583,48 @@ class Capabilities:
         out["checkpoint_files"] = len(files)
         return self._checkpoint_files(out, [item for f in files for item in ends(f)], label) if files else []
 
+    def _checkpoint_call(self, action, path, checkpoint, group, limit, cwd):
+        """filesystem checkpoints (list), restore (checkpoint or group) and undo (path)."""
+        work_dir = self._call_cwd(cwd)
+        self.policy.authorize_path(action)
+        store = self.checkpoints
+        if store is None:
+            if action == "checkpoints":
+                return {"checkpoints": [], "note": "checkpoints is off in the config"}
+            raise RuntimeFault("invalid_arguments", f"checkpoints is off in the config, so there is nothing to {action}")
+        try:
+            if action == "checkpoints":
+                file = folder = None
+                if path is not None:
+                    where = self.paths.resolve(path, cwd=work_dir, access="read", must_exist=False)
+                    # A deleted folder still lists: a gone path with no entries of its own is taken as one.
+                    file, folder = ((None, where) if where.is_dir() or (not where.exists() and not store.list(path=where, limit=1))
+                                    else (where, None))
+                entries = store.list(path=file, folder=folder, group=group, limit=max(1, min(int(limit), 1000)))
+                stats = store.stats()
+                return {"checkpoints": entries, "root": stats["root"], "entries": stats["entries"], "bytes": stats["bytes"]}
+            if action == "restore":
+                if (checkpoint is None) == (group is None):
+                    raise RuntimeFault("invalid_arguments", "restore takes checkpoint or group, not both or neither")
+                paths = store.group_paths(group) if group is not None else [store.get(checkpoint)["path"]]
+                run = lambda: store.restore(entry_id=checkpoint, group=group)  # noqa: E731
+            else:
+                if path is None:
+                    raise RuntimeFault("invalid_arguments", "undo requires path")
+                target = self.paths.resolve(path, cwd=work_dir, access="write", must_exist=False)
+                paths = store.undo_paths(target)  # a move is undone whole: both its ends
+                run = lambda: store.undo(target)  # noqa: E731
+            # The write policy as it is now, not as it was at the edit; the locks keep an edit in flight out.
+            targets = [self.paths.resolve(p, access="write", must_exist=False) for p in paths]
+            with self._locked_paths(targets):
+                result = run()
+        except CheckpointError as e:
+            data = {"restored": e.restored, "undo_group": e.undo_group} if e.undo_group else None
+            raise RuntimeFault(e.code, e.message, data) from e
+        for item in result["restored"]:
+            self._remember(item["path"])
+        return result
+
     def _settle(self, entry_id):
         """Record the file's state after a finished edit. The edit is done either way: a lost
         settle only costs the overwrote_later_changes flag of a later restore."""
@@ -1637,11 +1679,14 @@ class Capabilities:
         return (f"\nThe folder {child} does not exist; the nearest folder that does is {parent}."
                 + _did_you_mean(similar(parent, child.name, lambda n: str(parent / n))))
 
-    def filesystem(self, action, path=".", content=None, destination=None, recursive=False,
+    def filesystem(self, action, path=None, content=None, destination=None, recursive=False,
                    encoding="utf-8", offset=0, max_bytes=None, expected_occurrences=None,
                    old_text=None, new_text=None, edits=None, line_start=None, line_end=None,
                    limit=200, glob=None, include_hidden=False, patch=None, overwrite=False, replace_all=False, cwd=None,
-                   pages=None, max_chars=None):
+                   pages=None, max_chars=None, checkpoint=None, group=None):
+        if action in ("checkpoints", "restore", "undo"):
+            return self._checkpoint_call(action, path, checkpoint, group, limit, cwd)
+        path = "." if path is None else path
         work_dir = self._call_cwd(cwd)
         if action == "copy":
             if not destination:

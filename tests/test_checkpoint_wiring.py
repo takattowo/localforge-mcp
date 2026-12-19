@@ -258,3 +258,151 @@ def test_a_folder_over_half_of_checkpoint_max_bytes_is_not_backed_up(tmp_path):
     (tmp_path / "d" / "c.txt").write_bytes(b"c")
     done = server.call("filesystem", {"action": "delete", "path": "d", "recursive": True})
     assert done["checkpoint_skipped"] == "too_large_group" and server.cap.checkpoints.list() == []
+
+
+def fs(server, **arguments):
+    return server.call("filesystem", arguments)
+
+
+def test_undo_steps_back_through_writes_and_restore_of_its_undo_group_redoes(tmp_path):
+    server = make(tmp_path)
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"v0")
+    first = fs(server, action="write", path="a.txt", content="v1")
+    fs(server, action="write", path="a.txt", content="v2")
+    back = fs(server, action="undo", path="a.txt")
+    assert f.read_bytes() == b"v1" and back["restored"][0]["result"] == "written" and back["undo_group"]
+    assert fs(server, action="undo", path="a.txt")["undone"] == first["checkpoint"] and f.read_bytes() == b"v0"
+    redo = fs(server, action="restore", group=back["undo_group"])
+    assert f.read_bytes() == b"v2" and redo["undo_group"]
+
+
+def test_restore_by_group_puts_a_patch_back_and_undo_puts_a_delete_back(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"one\n")
+    patched = fs(server, action="apply_patch", path=".", patch=PATCH)
+    fs(server, action="restore", group=patched["checkpoint_group"])
+    assert (tmp_path / "a.txt").read_bytes() == b"one\n" and not (tmp_path / "new.txt").exists()
+    fs(server, action="delete", path="a.txt")
+    fs(server, action="undo", path="a.txt")
+    assert (tmp_path / "a.txt").read_bytes() == b"one\n"
+
+
+@pytest.mark.parametrize("end", ["a.txt", "b.txt"])
+def test_undo_of_either_end_of_a_move_puts_it_back_with_both_ends_locked(tmp_path, monkeypatch, end):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"a")
+    fs(server, action="move", path="a.txt", destination="b.txt")
+    store, real, held = server.cap.checkpoints, server.cap.checkpoints.undo, []
+
+    def watched(path):
+        held.append([server.cap._path_lock(tmp_path.resolve() / n).locked() for n in ("a.txt", "b.txt")])
+        return real(path)
+
+    monkeypatch.setattr(store, "undo", watched)
+    fs(server, action="undo", path=end)
+    assert held == [[True, True]]
+    assert (tmp_path / "a.txt").read_bytes() == b"a" and not (tmp_path / "b.txt").exists()
+
+
+def test_restore_holds_the_lock_of_every_file_it_writes(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"one\n")
+    patched = fs(server, action="apply_patch", path=".", patch=PATCH)
+    store, real, held = server.cap.checkpoints, server.cap.checkpoints.restore, []
+
+    def watched(**kwargs):
+        held.append([server.cap._path_lock(tmp_path.resolve() / n).locked() for n in ("a.txt", "new.txt")])
+        return real(**kwargs)
+
+    monkeypatch.setattr(store, "restore", watched)
+    fs(server, action="restore", group=patched["checkpoint_group"])
+    fs(server, action="restore", checkpoint=patched["files"][0]["checkpoint"])
+    assert held[0] == [True, True] and held[1][0]  # new.txt may share a.txt's lock stripe: not checked
+
+
+def test_checkpoints_lists_by_file_folder_and_group(tmp_path):
+    server = make(tmp_path)
+    tree(tmp_path / "d")
+    one = fs(server, action="write", path="d/a.txt", content="x")
+    two = fs(server, action="write", path="d/sub/b.txt", content="y")
+    fs(server, action="write", path="top.txt", content="z")
+    listed = fs(server, action="checkpoints")
+    assert len(listed["checkpoints"]) == listed["entries"] == 3 and listed["bytes"] == 3 and listed["root"]
+    assert [e["id"] for e in fs(server, action="checkpoints", path="d")["checkpoints"]] == [two["checkpoint"], one["checkpoint"]]
+    assert [e["id"] for e in fs(server, action="checkpoints", path="d/a.txt")["checkpoints"]] == [one["checkpoint"]]
+    group = server.cap.checkpoints.get(two["checkpoint"])["group"]
+    assert [e["id"] for e in fs(server, action="checkpoints", group=group)["checkpoints"]] == [two["checkpoint"]]
+    assert len(fs(server, action="checkpoints", limit=1)["checkpoints"]) == 1
+    fs(server, action="delete", path="d", recursive=True)
+    assert len(fs(server, action="checkpoints", path="d")["checkpoints"]) == 4  # a deleted folder still lists
+
+
+def test_restore_needs_one_of_checkpoint_or_group_and_says_when_checkpoints_is_off(tmp_path):
+    server = make(tmp_path)
+    for arguments in ({}, {"checkpoint": "x", "group": "y"}):
+        with pytest.raises(RuntimeFault) as caught:
+            fs(server, action="restore", **arguments)
+        assert caught.value.code == "invalid_arguments"
+    with pytest.raises(RuntimeFault) as caught:
+        fs(server, action="undo", path="never.txt")
+    assert caught.value.code == "not_found"
+    off = make(tmp_path, checkpoints=False)
+    assert fs(off, action="checkpoints") == {"checkpoints": [], "note": "checkpoints is off in the config"}
+    with pytest.raises(RuntimeFault, match="checkpoints is off"):
+        fs(off, action="undo", path="a.txt")
+
+
+def test_read_only_mode_lists_checkpoints_but_cannot_restore(tmp_path):
+    ck = str(beside(tmp_path, "-shared"))
+    dev = make(tmp_path, checkpoint_dir=ck)
+    done = fs(dev, action="write", path="a.txt", content="x")
+    dev.cleanup()
+    readonly = make(tmp_path, "READ_ONLY", checkpoint_dir=ck, require_absolute_paths=True)
+    assert [e["id"] for e in fs(readonly, action="checkpoints")["checkpoints"]] == [done["checkpoint"]]
+    for arguments in ({"action": "restore", "checkpoint": done["checkpoint"]}, {"action": "undo", "path": str(tmp_path / "a.txt")}):
+        with pytest.raises(RuntimeFault) as caught:
+            fs(readonly, **arguments)
+        assert caught.value.code == "permission_denied"
+    assert (tmp_path / "a.txt").read_text() == "x"
+
+
+def test_a_restore_outside_the_write_roots_is_refused(tmp_path):
+    ck = str(beside(tmp_path, "-shared"))
+    dev = make(tmp_path, checkpoint_dir=ck)
+    (tmp_path / "sub").mkdir()
+    done = fs(dev, action="write", path="a.txt", content="x")
+    dev.cleanup()
+    from agent_runtime.server import Server
+    narrow = Server(Config(str(tmp_path), allowed_read_roots=[str(tmp_path)], allowed_write_roots=[str(tmp_path / "sub")],
+                           checkpoint_dir=ck, require_absolute_paths=False))
+    for arguments in ({"action": "restore", "checkpoint": done["checkpoint"]}, {"action": "undo", "path": "a.txt"}):
+        with pytest.raises(RuntimeFault):
+            fs(narrow, **arguments)
+    assert (tmp_path / "a.txt").read_text() == "x"
+
+
+def test_with_absolute_paths_required_checkpoints_and_restore_need_no_path_but_undo_does(tmp_path):
+    server = make(tmp_path, require_absolute_paths=True)
+    done = fs(server, action="write", path=str(tmp_path / "a.txt"), content="x")
+    assert fs(server, action="checkpoints")["checkpoints"]
+    with pytest.raises(RuntimeFault) as caught:
+        fs(server, action="undo", path="a.txt")
+    assert caught.value.code == "relative_path"
+    fs(server, action="restore", checkpoint=done["checkpoint"])
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_a_restore_that_fails_midway_names_what_it_did_in_the_fault_data(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    done = fs(server, action="write", path="a.txt", content="x")
+    error = CheckpointError("restore_failed", "boom")
+    error.restored, error.undo_group = [str(tmp_path / "a.txt")], "g1"
+
+    def failing(**kwargs):
+        raise error
+
+    monkeypatch.setattr(server.cap.checkpoints, "restore", failing)
+    with pytest.raises(RuntimeFault) as caught:
+        fs(server, action="restore", checkpoint=done["checkpoint"])
+    assert (caught.value.code, caught.value.data) == ("restore_failed", {"restored": [str(tmp_path / "a.txt")], "undo_group": "g1"})

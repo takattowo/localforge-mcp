@@ -77,7 +77,7 @@ class PathPolicy:
         return p
 
 # The filesystem actions READ_ONLY mode allows; the absolute-path guard in server.py skips the rest there.
-READ_ACTIONS = frozenset({"read", "list", "stat"})
+READ_ACTIONS = frozenset({"read", "list", "stat", "checkpoints"})
 
 class Policy:
     NETWORK_TOOLS = {"curl", "curl.exe", "wget", "git", "git.exe", "npm", "npm.cmd", "npx", "npx.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd", "pip", "pip3", "python", "python.exe", "py", "docker", "docker.exe", "gh", "gh.exe"}
