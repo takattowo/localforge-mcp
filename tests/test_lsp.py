@@ -1986,6 +1986,15 @@ def test_line_map_of_a_middle_of_repeated_lines_is_fast():
     assert time.monotonic() - started < 1
 
 
+def test_line_map_of_a_long_old_middle_against_a_short_new_one_is_fast():
+    old = [f"l{k % 7}" for k in range(1_000)]  # a short new middle never autojunks, so the cost cap bounds it
+    new = [f"l{k % 7}" for k in range(199)]
+    new[0] = "changed"
+    started = time.monotonic()
+    assert lsp._line_map(["a"] + old, ["a"] + new) == {}  # 1000 x 199 is over the cost cap
+    assert time.monotonic() - started < 0.5
+
+
 def test_a_clean_check_never_maps_lines(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path)})
