@@ -51,7 +51,7 @@ def default_root():
     return Path.home() / ".localforge" / "checkpoints"
 
 
-def _key(path):
+def _path_key(path):
     """Resolved path, case-folded on Windows: one key per file however it is spelled."""
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
@@ -118,7 +118,7 @@ def _clear_read_only(path):
     return True
 
 
-def _forcing(operation, path):
+def _writable(operation, path):
     """Run operation(); on PermissionError clear path's read-only attribute and retry once,
     putting the attribute back if the retry fails too."""
     try:
@@ -353,7 +353,7 @@ class CheckpointStore:
                 now = self.clock()
                 entry = {"id": self._new_id(), "group": group,
                          "time": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds"),
-                         "path": path, "key": _key(path), "action": action, "existed": info is not None,
+                         "path": path, "key": _path_key(path), "action": action, "existed": info is not None,
                          "size": size, "sha256": sha256, "mode": mode, "after_sha256": None,
                          "settled": False, "undone": _undone}
                 if group in self._labels:
@@ -361,7 +361,7 @@ class CheckpointStore:
                 self._append({"entry": entry})
                 entry["_ts"] = now
                 self._entries[entry["id"]] = entry
-                return self._public(entry)
+                return self._entry_view(entry)
         except Exception as e:
             return {"skipped": "error", "error": _one_line(e)}
         finally:
@@ -373,7 +373,7 @@ class CheckpointStore:
 
     # reading ---------------------------------------------------------
 
-    def _public(self, entry):
+    def _entry_view(self, entry):
         out = {k: v for k, v in entry.items() if not k.startswith("_") and k not in ("settled", "mode")}
         out["undone"] = entry["undone"] is not None
         out["blob"] = self._blob(entry["sha256"]).is_file() if entry["existed"] else None
@@ -390,8 +390,8 @@ class CheckpointStore:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise CheckpointError("invalid_arguments", "limit must be a positive integer")
         self._require()
-        key = _key(path) if path is not None else None
-        prefix = _key(folder).rstrip(os.sep) + os.sep if folder is not None else None
+        key = _path_key(path) if path is not None else None
+        prefix = _path_key(folder).rstrip(os.sep) + os.sep if folder is not None else None
         out = []
         with self._lock:
             for entry in reversed(self._entries.values()):
@@ -401,7 +401,7 @@ class CheckpointStore:
                     continue
                 if group is not None and entry["group"] != group:
                     continue
-                out.append(self._public(entry))
+                out.append(self._entry_view(entry))
                 if len(out) >= limit:
                     break
         return out
@@ -514,7 +514,7 @@ class CheckpointStore:
         """Revert the newest change of path not yet undone, an explicit restore included; again
         steps further back. Checkpoints whose restore would change nothing are skipped."""
         self._require()
-        key = _key(path)
+        key = _path_key(path)
         with self._lock:
             candidates = [e for e in reversed(self._entries.values()) if e["key"] == key and e["undone"] is None]
             if not candidates:
@@ -552,7 +552,7 @@ class CheckpointStore:
             self._write_back(Path(path), self._blob(entry["sha256"]), entry["sha256"], entry.get("mode"))
             result = "written"
         else:
-            _forcing(lambda: os.unlink(path), path)
+            _writable(lambda: os.unlink(path), path)
             result = "deleted"
         if "id" in backup:
             self.settle(backup["id"])
@@ -573,7 +573,7 @@ class CheckpointStore:
             if mode is not None:
                 os.chmod(temp, mode)  # the file's permissions from before the edit
             try:
-                _forcing(lambda: os.replace(temp, dest), dest)
+                _writable(lambda: os.replace(temp, dest), dest)
             except PermissionError:
                 _replace(temp, dest)  # a virus scanner may still hold the file an edit just wrote
         finally:
@@ -592,7 +592,7 @@ class CheckpointStore:
             with self._lock:
                 self._append({"settle": entry_id, "after_sha256": after})
                 entry["after_sha256"], entry["settled"] = after, True
-                return self._public(entry)
+                return self._entry_view(entry)
         except OSError as e:
             return {"skipped": "error", "error": _one_line(e)}  # the entry stays unsettled
 
