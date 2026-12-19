@@ -1598,8 +1598,23 @@ class Capabilities:
                     out["checkpoint_skipped"] = why
                     self._skip_note(out, why)
                     return []
-        out["checkpoint_files"] = len(files)
-        return self._checkpoint_files(out, [item for f in files for item in ends(f)], label) if files else []
+        if not files:
+            out["checkpoint_files"] = 0
+            return []
+        pairs = [ends(f) for f in files]
+        ids = self._checkpoint_files(out, [item for p in pairs for item in p], label)
+        unsaved, at = [], 0
+        for f, p in zip(files, pairs):
+            if not all(ids[at:at + len(p)]):
+                unsaved.append(f.relative_to(folder).as_posix())
+            at += len(p)
+        out["checkpoint_files"] = len(files) - len(unsaved)
+        if unsaved and out["checkpoint_files"]:
+            many = len(unsaved) > 1
+            names = ", ".join(unsaved[:5]) + (f" +{len(unsaved) - 5} more" if len(unsaved) > 5 else "")
+            self._noted(out, f"{len(unsaved)} file{'s' if many else ''} not backed up ({names}); "
+                             f"an undo of the rest leaves {'them' if many else 'it'} behind.")
+        return ids
 
     def _checkpoint_call(self, action, path, checkpoint, group, limit, cwd):
         """filesystem checkpoints (list), restore (checkpoint or group) and undo (path)."""

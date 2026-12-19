@@ -268,11 +268,31 @@ def test_a_folder_move_with_a_file_not_backed_up_never_deletes_that_file(tmp_pat
     fail_backup_of(monkeypatch, server.cap.checkpoints, tmp_path / "d" / "a.txt")
     done = server.call("filesystem", {"action": "move", "path": "d", "destination": "m"})
     assert done["checkpoint_skipped"] == "error" and "checkpoint_group" not in done
+    assert done["checkpoint_files"] == 1 and "1 file not backed up (a.txt)" in done["note"]
+    assert "an undo of the rest leaves it behind" in done["note"]
     with pytest.raises(RuntimeFault):
         server.call("filesystem", {"action": "undo", "path": "m/a.txt"})
     server.call("filesystem", {"action": "undo", "path": "m/sub/b.txt"})  # the file that was backed up goes back
     assert (tmp_path / "m" / "a.txt").read_bytes() == b"a" and (tmp_path / "d" / "sub" / "b.txt").read_bytes() == b"bb"
     assert str((tmp_path / "m" / "a.txt").resolve()) not in {e["path"] for e in server.cap.checkpoints.list()}
+
+
+def test_a_folder_move_names_at_most_five_files_it_could_not_back_up(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "d").mkdir()
+    for name in ("f1", "f2", "f3", "f4", "f5", "f6", "f7", "ok"):
+        (tmp_path / "d" / name).write_bytes(name.encode())
+    store, real = server.cap.checkpoints, server.cap.checkpoints._stage_blob
+
+    def stage(p):
+        if Path(p).name.startswith("f"):
+            raise OSError(28, "No space left on device")
+        return real(p)
+
+    monkeypatch.setattr(store, "_stage_blob", stage)
+    done = fs(server, action="move", path="d", destination="m")
+    assert done["checkpoint_files"] == 1 and "7 files not backed up (f1, f2, f3, f4, f5 +2 more)" in done["note"]
+    assert "an undo of the rest leaves them behind" in done["note"]
 
 
 def tree(root):
