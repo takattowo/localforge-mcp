@@ -1999,7 +1999,7 @@ def test_a_held_file_is_busy_after_twice_edit_wait(manager, tmp_path):
     wait_until(lambda: logged(tmp_path, "textDocument/didOpen"))
     started = time.monotonic()
     r = m.hover(a, 1, column=1)
-    assert (r["status"], r["message"]) == ("timeout", "busy: an edit check holds this file")
+    assert (r["status"], r["message"], r["busy"]) == ("timeout", "busy: another call holds this file", True)
     assert 1.3 < time.monotonic() - started < 3.5  # 2 x 0.2 + 1 s
     t.join(10)
 
@@ -2014,3 +2014,35 @@ def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path):
     t.join(10)
     assert (out["r"]["status"], out["r"]["new_count"]) == ("ok", 1)
     assert lsp.path_to_uri(a) not in [e["params"]["textDocument"]["uri"] for e in logged(tmp_path, "textDocument/didClose")]
+
+
+def test_check_edit_lock_waits_come_out_of_its_deadline(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "E1\n")
+    m = manager({"python": lint_spec(tmp_path, settle=1.2, wait=1.0, extra={"delays": {"textDocument/hover": 1.5}})})
+    ok(m, a)
+    in_thread(lambda: m.hover(a, 1, column=1))  # holds a's lock for 1.5 x edit_wait
+    wait_until(lambda: logged(tmp_path, "textDocument/hover"))
+    started = time.monotonic()
+    r = m.check_edit(a, "E1\n", "E1\nE2\n")
+    took = time.monotonic() - started
+    assert r["status"] == "ok" or (r["status"], r.get("busy")) == ("timeout", True)
+    assert took < 2 * 1.0 + 0.4 and r["ms"] < 2 * 1000 + 400  # one deadline: 2 x edit_wait, the lock wait included
+
+
+def test_concurrent_checks_on_one_server_stay_exact(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py", "E1\n"), touch(tmp_path / "b.py", "x\n")
+    m = manager({"python": lint_spec(tmp_path, wait=3, cross=True,
+                                     extra={"delays": {"textDocument/diagnostic": 0.6}})})
+    ok(m, a)
+    m.sync(a)
+    m.sync(b)
+    assert m.diagnostics(b)["status"] == "ok"  # b's baseline is cached
+    before = len(pulls(tmp_path))
+    ta, outa = in_thread(m.check_edit, a, "E1\n", "E1\nx\n")
+    wait_until(lambda: len(pulls(tmp_path)) > before)  # a's baseline pull is out
+    touch(b, "X1\n")  # b's edit adds an error in a (cross)
+    tb, outb = in_thread(m.check_edit, b, "x\n", "X1\n")
+    ta.join(10)
+    tb.join(10)
+    assert (outa["r"]["status"], outa["r"]["new_count"]) == ("ok", 0)  # b's error is not a's edit's
+    assert outb["r"]["status"] == "ok"

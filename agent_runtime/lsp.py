@@ -288,7 +288,8 @@ MAX_QUEUED = 1000  # outgoing messages; more means the server stopped reading it
 
 
 class LspError(Exception):
-    """kind: timeout, dead (the server is gone), or error (it answered with an error; code holds its code)."""
+    """kind: timeout, dead (the server is gone), error (it answered with an error; code holds its code), or busy
+    (the manager gave up waiting for a lock)."""
 
     def __init__(self, kind, message, code=None):
         super().__init__(message)
@@ -937,6 +938,8 @@ class _Server:
         # Bumped by every change other files may see (a didChange, a didOpen of memory text, files_changed);
         # marks are the last one's {at, refreshed, seq, epoch}, as each doc keeps its own last change's.
         self.epoch, self.marks = 0, {"at": 0.0, "refreshed": 0, "seq": 0, "epoch": 0}
+        # check_edits on one server run one at a time: another check's change would look like this one's
+        self.check_lock = threading.Lock()
 
 
 class _DocLock:
@@ -1247,7 +1250,7 @@ class LspManager:
             return Path(path).read_bytes().decode("utf-8-sig", "replace")
         except OSError as e:
             try:
-                with self._hold(path, 1):
+                with self._hold(path, self.clock() + 1):
                     key = _key(path)
                     with self._lock:
                         for s in self._servers.values():
@@ -1316,15 +1319,16 @@ class LspManager:
         s.marks = {**mark, "epoch": s.epoch}
         return s.marks
 
-    def _run(self, path, wait, work, target=None):
-        """Get path's (or target's) ready server, then work(server, client) -> result fields while holding
-        path's document lock; errors become a status."""
+    def _run(self, path, wait, work, target=None, hold=None):
+        """Get path's (or target's) ready server, then work(server, client) -> result fields inside hold(server),
+        by default path's document lock given up after 2 x edit_wait + 1 s; errors become a status."""
         s, client, early = self._acquire(path, wait, target)
         if early:
             return early
+        hold = hold or (lambda s: self._hold(path, self.clock() + 2 * s.spec.edit_wait + 1))
         result = {"status": "ok", "language": s.language, "root": str(s.root)}
         try:
-            with self._hold(path, 2 * s.spec.edit_wait + 1):
+            with hold(s):
                 result.update(work(s, client))
         except LspInputError:
             raise
@@ -1332,7 +1336,9 @@ class LspManager:
             if e.kind == "dead":  # restart once, or failed: see _check_crash
                 _, _, early = self._acquire(path, 0, target)
                 return early or {**result, "status": "error", "message": e.message}
-            result.update(status="timeout" if e.kind == "timeout" else "error", message=e.message)
+            result.update(status="error" if e.kind == "error" else "timeout", message=e.message)
+            if e.kind == "busy":
+                result["busy"] = True
         except Exception as e:  # noqa: BLE001 - a malformed reply, such as [null] for definition
             result.update(status="error", message=f"unexpected reply: {type(e).__name__}: {e}")
         s.last_used = self.clock()
@@ -1369,22 +1375,32 @@ class LspManager:
 
     # --- diagnostics ---
 
+    def _take(self, lock, deadline):
+        """Acquire lock by deadline (self.clock): False at once, True after a wait, None when it ran out."""
+        if lock.acquire(blocking=False):
+            return False
+        while self.clock() < deadline:  # short polls, so the deadline is on the manager clock
+            if lock.acquire(timeout=min(0.05, max(0.001, deadline - self.clock()))):
+                return True
+        return None
+
     @contextmanager
-    def _hold(self, path, timeout):
-        """path's document lock (nothing without a path); held or awaited files are never LRU-closed.
-        A waiter gives up after timeout: ops pass 2 x edit_wait + 1 s, the longest a check_edit holds it."""
+    def _hold(self, path, deadline):
+        """path's document lock (nothing without a path), yielding whether it had to wait; held or awaited
+        files are never LRU-closed. A waiter gives up at deadline (self.clock) with LspError busy."""
         if path is None:
-            yield
+            yield False
             return
         key = _key(path)
         with self._lock:
             entry = self._doc_locks.setdefault(key, _DocLock())
             entry.users += 1
         try:
-            if not entry.lock.acquire(timeout=timeout):
-                raise LspError("timeout", "busy: an edit check holds this file")
+            waited = self._take(entry.lock, deadline)
+            if waited is None:
+                raise LspError("busy", "busy: another call holds this file")
             try:
-                yield
+                yield waited
             finally:
                 entry.lock.release()
         finally:
@@ -1521,11 +1537,25 @@ class LspManager:
     def check_edit(self, path, old_text, new_text):
         """The errors new_text brings over old_text in path, which already holds new_text on disk.
         Never waits for a start: starting or unavailable at once. Else ok, pending (no fresh set while the
-        server shows progress), timeout or error, within 2 x edit_wait. path stays open with new_text."""
-        started, key = self.clock(), _key(path)
+        server shows progress), timeout or error by started + 2 x edit_wait, the waits for the server's check
+        lock and path's lock included (busy true when it waited for one). path stays open with new_text."""
+        started, key, held = self.clock(), _key(path), {}
+
+        @contextmanager
+        def hold(s):  # the server's check lock, then path's: every wait comes out of the one deadline
+            deadline = held["deadline"] = started + 2 * s.spec.edit_wait
+            waited = self._take(s.check_lock, deadline)
+            if waited is None:
+                raise LspError("busy", "busy: another edit check runs on this server")
+            try:
+                with self._hold(path, deadline) as doc_waited:
+                    held["waited"] = waited or doc_waited
+                    yield
+            finally:
+                s.check_lock.release()
 
         def work(s, client):
-            wait = s.spec.edit_wait
+            wait, deadline = s.spec.edit_wait, held["deadline"]
             with self._lock:
                 doc = s.docs.get(key) or {}
                 before = doc.get("diag")
@@ -1534,7 +1564,7 @@ class LspManager:
             if not fresh:  # with old_text open already (only the epoch moved), this is one fetch, no push
                 try:
                     self._push(s, client, path, old_text, False)
-                    before, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
+                    before, fresh = self._fresh_diag(s, client, path, min(self.clock() + wait, deadline))
                 except BaseException:
                     try:  # the document must still end with new_text
                         self._push(s, client, path, new_text, False)
@@ -1544,13 +1574,16 @@ class LspManager:
             # no didSave though it equals the disk now: basedpyright re-checks on save, ~250 ms per check
             self._push(s, client, path, new_text, False)
             if fresh:
-                after, fresh = self._fresh_diag(s, client, path, self.clock() + wait)
+                after, fresh = self._fresh_diag(s, client, path, deadline)
             ms = round((self.clock() - started) * 1000)
             if not fresh:
                 busy = client.progress_active()
-                return {"status": "pending" if busy else "timeout", "ms": ms,
-                        "message": ("the server is still working" if busy else "no fresh diagnostics")
-                        + f" after {wait:g} s; new errors unknown"}
+                out = {"status": "pending" if busy else "timeout", "ms": ms,
+                       "message": ("the server is still working" if busy else "no fresh diagnostics")
+                       + f" within {2 * wait:g} s; new errors unknown"}
+                if held["waited"]:  # the time went on waiting for another call
+                    out.update(status="timeout", busy=True)
+                return out
             # shortcut: only path's own errors count, not the ones the edit causes in other files.
             olds = [e for e in _diag_entries(before["items"], before["text"]) if e["severity"] == "error"]
             errors = [e for e in _diag_entries(after["items"], after["text"]) if e["severity"] == "error"]
@@ -1577,7 +1610,7 @@ class LspManager:
                     new.append({k: e[k] for k in ("line", "column", "end_line", "message", "code", "source")})
             return {"new_errors": new[:MAX_NEW_ERRORS], "new_count": len(new), "fixed_count": sum(loose.values()),
                     "error_count": len(errors), "ms": ms}
-        return self._run(path, 0, work)
+        return self._run(path, 0, work, hold=hold)
 
     def prefetch(self, path):
         """Warm path's diagnostics in the background when a ready server already serves it, so the next
@@ -1595,7 +1628,7 @@ class LspManager:
 
     def _prefetch(self, s, client, path):
         try:
-            with self._hold(path, 2 * s.spec.edit_wait + 1):  # only the push: a slow pull must not make checks busy
+            with self._hold(path, self.clock() + 2 * s.spec.edit_wait + 1):  # only the push: a slow pull must not make checks busy
                 self._push(s, client, path, self._read(path), True)
             self._fresh_diag(s, client, path, self.clock() + s.spec.ready_timeout)  # stored if still current
         except Exception:  # noqa: BLE001 - a warm-up only: the next real call reports any problem
