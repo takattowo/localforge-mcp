@@ -2306,9 +2306,12 @@ class Capabilities:
             if entry["path"] in more:
                 entry["more_in_file"] = True
         if int(max_results) > MAX_SEARCH_RESULTS and out.get("truncated"):
+            order = ("the files with the most matches" if count else "the newest files" if newest else
+                     "the first ones in path order" if offset is not None else
+                     "the first ones in file order (spread across files when several match)")
             out = self._noted(out, f"max_results {int(max_results)} is over the cap of {MAX_SEARCH_RESULTS}, so this page "
-                                   f"holds {MAX_SEARCH_RESULTS}: the first ones in file order (spread across files when "
-                                   "several match). Split the search by path, glob or time range for the rest.")
+                                   f"holds {MAX_SEARCH_RESULTS}: {order}. Split the search by path, glob or time range "
+                                   "for the rest.")
         if by_content:
             for entry in out["results"]:
                 entry.pop("matches", None)
@@ -2771,7 +2774,7 @@ class Capabilities:
                 for name in files:
                     yield base / name
 
-        # Paging walks in path order, so it can stop once the page is full.
+        # Paging sorts the whole walk into path order first; only the file reading stops once the page is full.
         for item in sorted(walk(), key=_path_order) if ordered else walk():
             if time.monotonic() > deadline:
                 raise _search_timed_out()

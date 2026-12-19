@@ -353,3 +353,10 @@ def test_new_search_arguments_work_through_program(tmp_path):
     (tmp_path / "a.txt").write_text("hit\nhit\n")
     body = server.call("program", {"code": "return lf.search(query='hit', count=True)['total']"})
     assert body["value"] == 2
+
+
+def test_over_the_cap_note_names_the_page_order(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n" * 5001)
+    paged = server.call("search", {"query": "hit", "max_results": 6000, "offset": 0})
+    assert "the first ones in path order" in paged["note"] and paged["next_offset"] == 5000
