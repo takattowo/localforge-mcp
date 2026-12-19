@@ -766,16 +766,24 @@ def test_unavailable_without_a_spec_or_a_command(manager, tmp_path):
     m = manager({"python": missing_spec()})
     r = m.ensure(touch(tmp_path / "notes.xyz", ""))
     assert r["status"] == "unavailable" and "no language server for .xyz" in r["reason"]
-    r = settled(m, touch(tmp_path / "a.py"))
+    r = m.ensure(touch(tmp_path / "a.py"))  # resolved inline: unavailable on the first call
     assert (r["status"], r["state"], r["language"]) == ("unavailable", "unavailable", "python")
     assert "no-such-langserver-xyz" in r["reason"]
     assert m.ensure(tmp_path / "a.py")["reason"] == r["reason"]  # kept until restart
 
 
 def test_typescript_without_tsserver_is_unavailable(manager, tmp_path):
-    r = settled(manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}), touch(tmp_path / "a.ts"))
+    r = manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).ensure(touch(tmp_path / "a.ts"))
     assert r["status"] == "unavailable" and "tsserver" in r["reason"]
     assert not logged(tmp_path, "initialize")
+
+
+def test_an_error_while_resolving_is_unavailable_at_once(manager, tmp_path, monkeypatch):
+    def unreadable(root, configured=None):
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(lsp, "resolve_tsserver", unreadable)
+    r = manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).ensure(touch(tmp_path / "a.ts"))
+    assert (r["status"], r["reason"]) == ("unavailable", "PermissionError: [Errno 13] Access is denied")
 
 
 def test_tsserver_path_goes_in_initialization_options(manager, tmp_path):
@@ -1774,8 +1782,7 @@ def test_check_edit_unavailable(manager, tmp_path):
     m = manager({"python": missing_spec()})
     r = m.check_edit(touch(tmp_path / "notes.xyz", ""), "", "x")
     assert r["status"] == "unavailable" and "no language server" in r["reason"]
-    settled(m, touch(tmp_path / "a.py"))  # the command is resolved on the launch thread
-    r = m.check_edit(tmp_path / "a.py", "", "x")
+    r = m.check_edit(touch(tmp_path / "a.py"), "", "x")  # the first call already knows
     assert r["status"] == "unavailable" and "no-such-langserver-xyz" in r["reason"]
 
 

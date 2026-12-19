@@ -989,9 +989,13 @@ class LspManager:
             s = self._servers.setdefault((spec.language, _key(root)), _Server(spec, root))
             self._check_crash(s)
             if s.state == "stopped":
-                s.state, s.reason = "starting", None
-                s.launches += 1
-                threading.Thread(target=self._launch, args=(s, s.launches), daemon=True).start()
+                argv, init, reason = self._resolve(s)  # milliseconds: a missing server is unavailable at once
+                if reason:
+                    s.state, s.reason = "unavailable", reason
+                else:
+                    s.state, s.reason = "starting", None
+                    s.launches += 1
+                    threading.Thread(target=self._launch, args=(s, s.launches, argv, init), daemon=True).start()
         if wait:
             self._wait_ready(s, wait)
         with self._lock:  # one hold with the state check, so a reap can't slip in between
@@ -1006,21 +1010,28 @@ class LspManager:
         return None, None, {"status": "starting", **base, "state": state,
                             "progress": client.progress_text() if client else ""}
 
-    def _launch(self, s, launch):
-        """On its own thread: resolve the command (the SDK check runs dotnet), then start the client.
-        A resolution error leaves s unavailable, a start error failed, each with a reason."""
-        spec, root = s.spec, s.root
+    def _resolve(self, s):
+        """(argv, initialization options, None) for s's server, or (None, None, reason). Cheap: no dotnet."""
         try:
-            argv, reason = resolve_command(spec, self.overrides)
-            init = json.loads(json.dumps(spec.initialization_options))  # a copy per server
-            if argv and spec.language == "typescript":
-                ts, reason = resolve_tsserver(root, self.tsserver)
+            argv, reason = resolve_command(s.spec, self.overrides)
+            init = json.loads(json.dumps(s.spec.initialization_options))  # a copy per server
+            if argv and s.language == "typescript":
+                ts, reason = resolve_tsserver(s.root, self.tsserver)
                 init.setdefault("tsserver", {})["path"] = ts
-            if argv and not reason and spec.language == "csharp":
+            return argv, init, reason
+        except Exception as e:  # noqa: BLE001 - e.g. an unreadable root: unavailable, never stuck starting
+            return None, None, f"{type(e).__name__}: {e}"
+
+    def _launch(self, s, launch, argv, init):
+        """On its own thread: csharp's SDK check (it runs dotnet, seconds), then start the client with what
+        _resolve gave. A check error leaves s unavailable, a start error failed, each with a reason."""
+        spec, root, reason = s.spec, s.root, None
+        try:
+            if spec.language == "csharp":
                 _, reason = check_dotnet_sdk(root, self.run)
                 solution = None if reason else find_solution(root)
                 if solution:
-                    argv += ["--solution", str(solution)]
+                    argv = argv + ["--solution", str(solution)]
         except Exception as e:  # noqa: BLE001 - e.g. an unreadable root: the server must not stay starting
             reason = f"{type(e).__name__}: {e}"
         with self._lock:
