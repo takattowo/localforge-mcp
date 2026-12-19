@@ -76,6 +76,17 @@ _JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 # How long a cross-drive move retries putting a file's copy in place: antivirus or the search
 # indexer can hold a file for a moment after it is written (npm retries the same way).
 REPLACE_RETRY_SECONDS = 2
+# Most files a folder delete, move or copy backs up; past it the call has no checkpoint.
+FOLDER_CHECKPOINT_FILES = 500
+# Why an edit has no checkpoint, by its checkpoint_skipped, for the result's note.
+SKIPPED_WHY = {
+    "too_large": "the file is over checkpoint_max_file_bytes",
+    "too_large_group": "the folder's files total over half of checkpoint_max_bytes",
+    "too_many_files": f"the folder holds over {FOLDER_CHECKPOINT_FILES} files",
+    "directory": "folders are not backed up",
+    "error": "the backup failed",
+    "in_use": "another LocalForge process uses the checkpoint folder (set checkpoint_dir to give each its own)",
+}
 
 
 def _delete(path, recursive=True):
@@ -1508,6 +1519,28 @@ class Capabilities:
             result["changed_since_read"] = True
             self._noted(result, CHANGED_NOTE)
 
+    def _checkpoint(self, out, path, action, group=None):
+        """Back up path just before an edit changes it; out gets checkpoint (the entry id) or
+        checkpoint_skipped and a note. Returns the id to settle once the edit is done, or None."""
+        if self.checkpoints is None:
+            return None
+        saved = self.checkpoints.save(path, group=group or self.checkpoints.begin(action), action=action)
+        if "id" in saved:
+            out["checkpoint"] = saved["id"]
+            return saved["id"]
+        out["checkpoint_skipped"] = saved["skipped"]
+        self._noted(out, f"No checkpoint: {SKIPPED_WHY.get(saved['skipped'], saved['skipped'])}"
+                         + (f" ({saved['error']})" if saved.get("error") else "")
+                         + "; this edit can't be undone with filesystem undo.")
+        return None
+
+    def _settle(self, entry_id):
+        """Record the file's state after a finished edit. The edit is done either way: a lost
+        settle only costs the overwrote_later_changes flag of a later restore."""
+        if entry_id:
+            with contextlib.suppress(CheckpointError, OSError):
+                self.checkpoints.settle(entry_id)
+
     def _missing_hint(self, path, cwd=None):
         """"Did you mean" text for a missing path, or "".
 
@@ -1697,10 +1730,12 @@ class Capabilities:
                     # its line endings, whatever the content starts with; a
                     # file without one gets it only from the content.
                     data, own_bom = _split_bom(data)
+                    entry_id = self._checkpoint(flagged, target, "write")
                     written = self._atomic_write(target, data, codec, eol, bom or own_bom)
                 except OSError as e:
                     _fs_error("write", target, e)
                 self._remember(target)
+                self._settle(entry_id)
             result = {"path": str(target), "bytes": written, **flagged}
             if eol is not None:
                 # Tells the agent its line endings were kept; delete
@@ -1738,10 +1773,12 @@ class Capabilities:
                                              + (" Pass expected_occurrences (or replace_all: true) to replace all of "
                                                 "them at once." if found else "")) + hint))
                 try:
+                    entry_id = self._checkpoint(flagged, target, "replace_text")
                     written = self._atomic_write(target, updated, codec, write_eol, bom)
                 except OSError as e:
                     _fs_error("replace_text", target, e)
                 self._remember(target)
+                self._settle(entry_id)
             result = {"path": str(target), "replacements": counts[0], "bytes": written, **flagged}
             if tiers[0] != "exact":
                 # Not an exact match: say which fallback found it.
@@ -1796,10 +1833,12 @@ class Capabilities:
                                              + ("; pass expected_occurrences (or replace_all) when it repeats."
                                                 if found else ".")) + hint))
                 try:
+                    entry_id = self._checkpoint(flagged, target, "multi_edit")
                     written = self._atomic_write(target, content, codec, write_eol, bom)
                 except OSError as e:
                     _fs_error("multi_edit", target, e)
                 self._remember(target)
+                self._settle(entry_id)
             applied = [{"index": index, "replacements": count} for index, count in enumerate(counts)]
             for entry, tier in zip(applied, tiers):
                 if tier != "exact":
