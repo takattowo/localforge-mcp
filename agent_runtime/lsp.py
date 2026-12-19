@@ -336,6 +336,7 @@ class LspClient:
         self._ids = itertools.count(1)
         self._outbox = queue.SimpleQueue()
         self._initialized = self._closed = False
+        self._last_progress = None  # token of the newest progress update
         self._stderr_thread = None
 
     def folders(self):
@@ -478,10 +479,97 @@ class LspClient:
             self.dropped = f"{str(message)[:200]}: {type(e).__name__}: {e}"
 
     def _answer(self, method, message):
+        params = message.get("params") or {}
+        if method == "workspace/configuration":
+            return {"result": [self._setting(item.get("section")) for item in params.get("items", [])]}
+        if method == "client/registerCapability":
+            with self._lock:
+                for reg in params.get("registrations", []):
+                    self.registrations[reg["id"]] = {"method": reg["method"],
+                                                     "registerOptions": reg.get("registerOptions")}
+                    if reg["method"] == "textDocument/diagnostic":
+                        self.pull_diagnostics = True
+                self.changed.notify_all()
+            return {"result": None}
+        if method == "client/unregisterCapability":
+            # shortcut: pull mode stays on once a server asked for it; no server seen drops it.
+            with self._lock:
+                for reg in params.get("unregisterations", []):  # sic: the spec's spelling
+                    self.registrations.pop(reg.get("id"), None)
+            return {"result": None}
+        if method in ("window/workDoneProgress/create", "window/showMessageRequest"):
+            return {"result": None}
+        if method == "workspace/workspaceFolders":
+            return {"result": self.folders()}
         return {"error": {"code": -32601, "message": f"Method not found: {method}"}}
 
+    def _setting(self, section):
+        """settings at a dotted section (python.analysis), the whole of it with none, else None."""
+        if not section:
+            return self.settings or None
+        if section in self.settings:
+            return self.settings[section]
+        value = self.settings
+        for part in section.split("."):
+            if not isinstance(value, dict) or part not in value:
+                return None
+            value = value[part]
+        return value
+
     def _notification(self, method, params):
-        pass
+        if method == "textDocument/publishDiagnostics":
+            with self._lock:
+                self.diagnostics_seq += 1
+                self.diagnostics[uri_key(params["uri"])] = {
+                    "uri": params["uri"], "version": params.get("version"),
+                    "diagnostics": params.get("diagnostics") or [], "seq": self.diagnostics_seq}
+                self.changed.notify_all()
+        elif method == "$/progress":
+            value = params.get("value") or {}
+            kind = value.get("kind")
+            if kind not in ("begin", "report", "end"):
+                return  # partial results, not work-done progress
+            with self._lock:
+                token = str(params.get("token"))
+                if kind == "begin":
+                    # Servers make a token per task: forget finished ones but the newest.
+                    for old in [t for t, e in self.progress.items() if e["done"] and t != self._last_progress]:
+                        del self.progress[old]
+                    self.progress[token] = {"title": value.get("title") or "", "message": "", "percentage": None}
+                entry = self.progress.setdefault(token, {"title": "", "message": "", "percentage": None})
+                for key in ("message", "percentage"):
+                    if value.get(key) is not None:
+                        entry[key] = value[key]
+                entry["done"] = kind == "end"
+                self._last_progress = token
+                self.changed.notify_all()
+        elif method in ("window/logMessage", "window/showMessage"):
+            kind = {1: "error", 2: "warning", 3: "info", 4: "log"}.get(params.get("type"), "log")
+            self.logs.append(f"{kind}: {params.get('message')}"[:500])
+            with self._lock:
+                self.changed.notify_all()
+
+    def progress_active(self):
+        with self._lock:
+            return any(not entry["done"] for entry in self.progress.values())
+
+    def progress_text(self):
+        """'title: message' of the work in progress, else of the last progress seen; '' with none."""
+        with self._lock:
+            active = [e for e in self.progress.values() if not e["done"]]
+            if not active and self._last_progress in self.progress:
+                active = [self.progress[self._last_progress]]
+            return "; ".join(": ".join(p for p in (e["title"], e["message"]) if p) for e in active)
+
+    def wait_for(self, predicate, timeout):
+        """predicate() once it is true, or its last value after timeout (by self.clock); wakes on changes."""
+        deadline = self.clock() + timeout
+        with self._lock:
+            while True:
+                value = predicate()
+                if value or self.dead or self.clock() >= deadline:
+                    return value
+                self.changed.wait(0.05)
 
     def _initialize_params(self):
         return {
@@ -529,6 +617,9 @@ class LspClient:
         if self._initialized and not self.dead:
             try:
                 self.request("shutdown", None, 2)
+            except LspError:
+                pass
+            try:
                 self.notify("exit")
             except LspError:
                 pass

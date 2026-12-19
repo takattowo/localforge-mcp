@@ -405,3 +405,111 @@ def test_request_given_up_in_the_queue_is_never_written(tmp_path):
         assert sent[1]["params"] == {"id": sent[0]["id"]}
     finally:
         client.close()
+
+
+# --- server requests, notifications, progress, close ---
+
+def test_answers_server_requests(make, tmp_path):
+    settings = {"python": {"analysis": {"typeCheckingMode": "basic"}}}
+    client = make(settings=settings, after_initialized=[
+        {"id": 1, "method": "workspace/configuration",
+         "params": {"items": [{"section": "python.analysis"}, {"section": "nope"}, {}]}},
+        {"id": 2, "method": "client/registerCapability", "params": {"registrations": [
+            {"id": "w1", "method": "workspace/didChangeWatchedFiles", "registerOptions": {"watchers": []}}]}},
+        {"id": 3, "method": "window/workDoneProgress/create", "params": {"token": "t"}},
+        {"id": 4, "method": "workspace/workspaceFolders"},
+        {"id": 5, "method": "window/showMessageRequest", "params": {"type": 1, "message": "?"}},
+        {"id": 6, "method": "client/unregisterCapability", "params": {"unregisterations": [
+            {"id": "w1", "method": "workspace/didChangeWatchedFiles"}]}},
+        {"id": 7, "method": "custom/unknown"}])
+    wait_until(lambda: len([e for e in read_log(tmp_path) if "reply_to" in e]) == 7)
+    replies = {e["reply_to"]: e for e in read_log(tmp_path) if "reply_to" in e}
+    assert replies[1]["result"] == [{"typeCheckingMode": "basic"}, None, settings]
+    for i in (2, 3, 5, 6):
+        assert replies[i]["result"] is None and replies[i]["error"] is None
+    assert replies[4]["result"] == client.folders()
+    assert replies[7]["error"]["code"] == -32601
+    assert client.registrations == {} and not client.pull_diagnostics
+
+
+def test_pull_registration_is_recorded(make):
+    client = make(pull=True)
+    assert client.wait_for(lambda: client.pull_diagnostics, 5)
+    assert client.registrations["pull-1"]["method"] == "textDocument/diagnostic"
+
+
+def publish(uri, version, diagnostics):
+    return {"method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "version": version, "diagnostics": diagnostics}}
+
+
+def test_push_diagnostics_stored_with_version(make, tmp_path):
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n")
+    uri = lsp.path_to_uri(f)
+    # Servers answer with file:///d%3A/... for file:///D:/...
+    sent = "file:///" + uri[8].lower() + "%3A" + uri[10:] if os.name == "nt" else uri
+    diag = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            "message": "bad", "severity": 1}
+    client = make(after_initialized=[publish(sent, 2, []), publish(sent, 3, [diag])],
+                  send_on={"textDocument/didOpen": [publish("$uri", "$version", [diag, diag])]})
+    key = lsp.uri_key(uri)
+    assert client.wait_for(lambda: client.diagnostics.get(key, {}).get("version") == 3, 5)
+    entry = client.diagnostics[key]
+    assert entry["diagnostics"] == [diag] and entry["uri"] == sent and entry["seq"] == client.diagnostics_seq == 2
+    client.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "python", "version": 5, "text": f.read_text()}})
+    assert client.wait_for(lambda: client.diagnostics[key]["version"] == 5, 5)
+    assert len(client.diagnostics[key]["diagnostics"]) == 2 and client.diagnostics[key]["seq"] == 3
+
+
+def progress(token, value):
+    return {"method": "$/progress", "params": {"token": token, "value": value}}
+
+
+def test_progress_tracking(make):
+    client = make(after_initialized=[
+        progress("t2", {"kind": "begin", "title": "Indexing"}),
+        progress("t2", {"kind": "end", "message": "done"}),
+        progress("t1", {"kind": "begin", "title": "Loading", "message": "0/2"}),
+        progress("t1", {"kind": "report", "message": "1/2", "percentage": 50})],
+        send_on={"custom/finish": [progress("t1", {"kind": "end"})]})
+    assert client.wait_for(lambda: "1/2" in client.progress_text(), 5)
+    assert client.progress_active()
+    assert client.progress_text() == "Loading: 1/2"
+    assert client.progress["t2"]["done"] and client.progress["t2"]["message"] == "done"
+    client.request("custom/finish", {}, 5)  # the end goes out before the answer
+    assert not client.progress_active()
+    assert client.progress_text() == "Loading: 1/2"  # the last known text stays
+
+
+def test_logs_and_stderr_rings(make):
+    client = make(stderr=["warming up"], after_initialized=[
+        {"method": "window/logMessage", "params": {"type": 3, "message": "hello"}},
+        {"method": "window/showMessage", "params": {"type": 1, "message": "oops"}}])
+    assert client.wait_for(lambda: len(client.logs) == 2 and client.stderr, 5)
+    assert list(client.logs) == ["info: hello", "error: oops"]
+    assert client.stderr[0] == "warming up"
+
+
+def test_wait_for_uses_the_clock(tmp_path):
+    proc = FakeProc()
+    ticks = itertools.count(0, 10)
+    client = lsp.LspClient(["fake"], tmp_path, spawn=lambda argv, cwd, env: (proc, proc.kill),
+                           clock=lambda: next(ticks))
+    client.connect()
+    try:
+        started = time.monotonic()
+        assert client.wait_for(lambda: False, 5) is False
+        assert time.monotonic() - started < 0.5
+    finally:
+        client.close()
+
+
+def test_close_kills_a_server_that_ignores_shutdown_and_exit(make, tmp_path):
+    client = make(ignore_exit=True, delays={"shutdown": 30})
+    started = time.monotonic()
+    client.close()
+    assert time.monotonic() - started < 7
+    assert client.proc.poll() is not None and client.dead
+    assert logged(tmp_path, "shutdown") and logged(tmp_path, "exit")  # exit even after shutdown timed out
