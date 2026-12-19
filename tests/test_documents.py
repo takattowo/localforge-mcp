@@ -436,6 +436,23 @@ def test_docx_long_page_continues_with_offset(tmp_path):
     assert got == expected and calls > 1 and "next_page" not in r
 
 
+def test_docx_and_pptx_parsed_once_while_unchanged(tmp_path, monkeypatch):
+    calls = []
+    for kind in ("docx", "pptx"):
+        real = documents._FORMATS[kind]
+        monkeypatch.setitem(documents._FORMATS, kind, lambda p, s, real=real: calls.append(p) or real(p, s))
+    docx = make_docx(tmp_path, wp("one") + wp("two", before=True))
+    pptx = make_pptx(tmp_path, [{"shapes": sp("a")}, {"shapes": sp("b")}])
+    for path, first, second in ((docx, "one", "two"), (pptx, "a", "b")):
+        assert body_of(extract(path, pages="1")) == first and body_of(extract(path, pages="2")) == second
+    assert len(calls) == 2
+    make_docx(tmp_path, wp("changed text"))  # same path, new size: parsed again
+    assert body_of(extract(docx)) == "changed text" and len(calls) == 3
+    for i in range(5):
+        extract(make_docx(tmp_path, wp("x"), name=f"{i}.docx"))
+    assert len(documents._CACHE) == 4
+
+
 def test_zip_member_over_50mb_refused(tmp_path):
     big = f'<w:document xmlns:w="{W}"><w:body>{wp("x")}</w:body>' + " " * (51 * 1024 * 1024) + "</w:document>"
     path = zipped(tmp_path / "big.docx", {"[Content_Types].xml": CONTENT_TYPES, "word/document.xml": big})

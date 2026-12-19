@@ -19,6 +19,7 @@ missing_extra, encrypted, invalid_arguments or corrupt.
 import os
 import posixpath
 import re
+import threading
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
@@ -549,22 +550,26 @@ def _slide_text(zf, part):
 
 
 def _pptx(path, stack):
-    zf = stack.enter_context(_open_zip(path))
-    rels = _rels(zf, "ppt/presentation.xml")
-    ids = [i for i in _xml(zf, "ppt/presentation.xml").iter() if _local(i) == "sldId"]
+    with _open_zip(path) as zf:
+        rels = _rels(zf, "ppt/presentation.xml")
+        ids = [i for i in _xml(zf, "ppt/presentation.xml").iter() if _local(i) == "sldId"]
     slides = []
     for i in ids:
         rel = rels.get(i.get(f"{{{R_NS}}}id"))
         if rel is None or rel[0] != "slide":
             raise DocumentError("corrupt", "A slide in ppt/presentation.xml has no matching relationship")
         slides.append(rel[1])
+    memo = {}  # cached with get, so each slide is parsed once
 
     def get(n):
-        body, hidden, bad, pics = _slide_text(zf, slides[n - 1])
-        notes = [f"slide {n} has a {kind} that couldn't be read" for kind in dict.fromkeys(bad)]
-        if not body and not bad:
-            notes.append(f"slide {n} has no text" + (" (pictures only?)" if pics else ""))
-        return f"--- slide {n}{' (hidden)' if hidden else ''} ---", body, "; ".join(notes) or None
+        if n not in memo:
+            with _open_zip(path) as zf:  # its own handle: a cached get outlives the first call
+                body, hidden, bad, pics = _slide_text(zf, slides[n - 1])
+            notes = [f"slide {n} has a {kind} that couldn't be read" for kind in dict.fromkeys(bad)]
+            if not body and not bad:
+                notes.append(f"slide {n} has no text" + (" (pictures only?)" if pics else ""))
+            memo[n] = f"--- slide {n}{' (hidden)' if hidden else ''} ---", body, "; ".join(notes) or None
+        return memo[n]
     return len(slides), get
 
 
@@ -608,6 +613,25 @@ def _pdf(path, stack):
 # ---- assembling the result ----
 
 _FORMATS = {"docx": _docx, "pptx": _pptx, "pdf": _pdf}
+_CACHE, _CACHE_LOCK = {}, threading.Lock()  # (kind, path, mtime_ns, size) -> (total, get)
+
+
+def _load(kind, path, stack):
+    """(total, get) for the file. docx and pptx stay cached for the 4 latest files, so
+    paging through a big one parses it once; pypdf already reads pages on demand."""
+    if kind == "pdf":
+        return _pdf(path, stack)
+    st = os.stat(path)
+    key = (kind, os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        hit = _CACHE.pop(key, None)
+    if hit is None:
+        hit = _FORMATS[kind](path, stack)
+    with _CACHE_LOCK:
+        _CACHE[key] = hit  # newest last
+        while len(_CACHE) > 4:
+            del _CACHE[next(iter(_CACHE))]
+    return hit
 
 
 def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
@@ -634,7 +658,7 @@ def extract(path, kind=None, *, pages=None, max_chars=100_000, offset=0):
     ranges = _parse_pages("1-" if pages is None else pages)
     with ExitStack() as stack:
         try:
-            total, get = _FORMATS[kind](path, stack)
+            total, get = _load(kind, path, stack)
             unit = "slides" if kind == "pptx" else "pages"
             if total == 0 and pages is None:
                 return {"format": kind, "pages_total": 0, "pages": [], "text": "", "truncated": False,
