@@ -476,16 +476,38 @@ def test_a_folder_past_the_cap_gets_a_restart_note(lsp_server, monkeypatch):
 
 
 @pytest.mark.lsp
+def test_a_folder_with_exactly_the_cap_of_files_gets_no_note(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    for name in ("pkg/a.py", "pkg/b.py", "pkg/c.txt"):
+        tl.touch(ws / name)
+    server.cap.lsp.manager()
+    monkeypatch.setattr(lsp_bridge, "MAX_FOLDER_FILES", 2)
+    assert "note" not in fs(server, "delete", ws / "pkg", recursive=True)
+
+
+@pytest.mark.lsp
+def test_a_tree_of_empty_folders_stops_the_walk_at_the_entry_cap(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    for n in range(10):
+        (ws / "pkg" / f"d{n}").mkdir(parents=True)
+    tl.touch(ws / "pkg" / "z" / "x.py")
+    seen = spy(server, ws, monkeypatch)
+    monkeypatch.setattr(lsp_bridge, "MAX_FOLDER_WALK", 5)
+    r = fs(server, "delete", ws / "pkg", recursive=True)
+    assert "language servers may be stale" in r["note"] and seen == []
+
+
+@pytest.mark.lsp
 def test_no_walk_without_a_manager_and_no_failure_from_one(lsp_server, monkeypatch):
     server, ws = lsp_server()
     tl.touch(ws / "pkg" / "a.py")
-    monkeypatch.setattr(lsp_bridge.repomap, "iter_files", lambda root: 1 / 0)
+    monkeypatch.setattr(lsp_bridge, "WALK_SECONDS", None)  # the walk's first step raises
     fs(server, "delete", ws / "pkg", recursive=True)  # no manager yet: nothing is walked
     assert server.cap.lsp.existing() is None and not (ws / "pkg").exists()
     m = server.cap.lsp.manager()
     tl.touch(ws / "pkg" / "a.py")
     r = fs(server, "delete", ws / "pkg", recursive=True)
-    assert r["lsp"]["status"] == "error" and "ZeroDivisionError" in r["lsp"]["message"] and not (ws / "pkg").exists()
+    assert r["lsp"]["status"] == "error" and "TypeError" in r["lsp"]["message"] and not (ws / "pkg").exists()
     monkeypatch.setattr(m, "files_changed", lambda changes: 1 / 0)
     r = fs(server, "move", tl.touch(ws / "a.py"), destination=str(ws / "b.py"))
     assert r["lsp"]["status"] == "error" and (ws / "b.py").exists()

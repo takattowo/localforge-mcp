@@ -3,6 +3,7 @@
 The filesystem tool's hooks (edit checks, read warm-up, change notices) live here too; none of them may fail
 or hold up the call it serves beyond the manager's own budget.
 """
+import os
 import threading
 import time
 from pathlib import Path
@@ -15,7 +16,8 @@ ACTIONS = ("definition", "references", "implementations", "hover", "symbols", "w
 LANGUAGES = tuple(lsp.default_specs())
 MAX_WAIT = 120
 MAX_FOLDER_FILES = 1000  # files of a folder delete, move or copy told to the servers; past it they may be stale
-MAX_FOLDER_WALK = 20_000  # entries walked looking for them
+MAX_FOLDER_WALK = 20_000  # entries (folders and files) walked looking for them
+WALK_SECONDS = 2  # and the time that walk may take
 SLOW = ("starting", "pending", "timeout", "busy")  # lsp block statuses after which an apply_patch checks no more
 # Modes that run no programs run no language servers either: a server runs repo code (see SECURITY.md).
 NO_PROGRAM_MODES = ("READ_ONLY", "WORKSPACE")
@@ -104,18 +106,28 @@ class LspBridge:
     def snapshot(self, path):
         """Before a delete, move or copy of path: (paths relative to it a server may know, cut, error), or None
         when no manager runs, so no server can be stale. A file is [""]; a folder is walked as the repo map
-        walks (links and vendored folders pruned), up to MAX_FOLDER_FILES files (cut past it)."""
+        walks (links and vendored folders pruned), cut by a file past MAX_FOLDER_FILES, by MAX_FOLDER_WALK
+        entries (folders and files) or by WALK_SECONDS: the path locks are held meanwhile."""
         if self._manager is None:
             return None
         try:
             if not Path(path).is_dir():
                 return [""], False, None
-            found = []
-            for n, rel in enumerate(repomap.iter_files(path)):
-                if n >= MAX_FOLDER_WALK or len(found) >= MAX_FOLDER_FILES:
+            found, seen, end = [], 0, time.monotonic() + WALK_SECONDS
+            for dirpath, dirnames, filenames in os.walk(path):
+                dirnames[:] = sorted(d for d in dirnames if d.lower() not in repomap.SKIP_DIRS
+                                     and not repomap._is_link(os.path.join(dirpath, d)))
+                seen += 1
+                for name in sorted(filenames):
+                    if seen > MAX_FOLDER_WALK or time.monotonic() > end:
+                        return found, True, None
+                    seen += 1
+                    if Path(name).suffix.lower() in self._extensions:
+                        if len(found) >= MAX_FOLDER_FILES:
+                            return found, True, None
+                        found.append(os.path.relpath(os.path.join(dirpath, name), path))
+                if seen > MAX_FOLDER_WALK or time.monotonic() > end:
                     return found, True, None
-                if Path(rel).suffix.lower() in self._extensions:
-                    found.append(rel)
             return found, False, None
         except Exception as e:  # noqa: BLE001 - reported by notify; the call goes on
             return [], False, e
