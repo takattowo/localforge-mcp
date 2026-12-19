@@ -1958,6 +1958,7 @@ class Capabilities:
                     _fs_error("write", target, e)
                 self._remember(target)
                 self._settle(entry_id)
+                lsp_block = self.lsp.after_edit(target, lsp_before)
             result = {"path": str(target), "bytes": written, **flagged}
             if eol is not None:
                 # Tells the agent its line endings were kept; delete
@@ -1968,7 +1969,7 @@ class Capabilities:
             elif existed and int(self.cfg.edit_diff_max_bytes) > 0:
                 result["diff_skipped"] = "too_large"
             self._add_check(result, target)
-            self._add_lsp(result, target, lsp_before)
+            self._add_lsp(result, lsp_block)
             return result
         if action == "replace_text":
             if not target.is_file():
@@ -2003,13 +2004,14 @@ class Capabilities:
                     _fs_error("replace_text", target, e)
                 self._remember(target)
                 self._settle(entry_id)
+                lsp_block = self.lsp.after_edit(target, lsp_before)
             result = {"path": str(target), "replacements": counts[0], "bytes": written, **flagged}
             if tiers[0] != "exact":
                 # Not an exact match: say which fallback found it.
                 result["match"] = tiers[0]
             self._add_diff(result, original, updated)
             self._add_check(result, target)
-            self._add_lsp(result, target, lsp_before)
+            self._add_lsp(result, lsp_block)
             return result
         if action == "multi_edit" and self.cfg.advanced_features:
             if not isinstance(edits, list) or not edits:
@@ -2065,6 +2067,7 @@ class Capabilities:
                     _fs_error("multi_edit", target, e)
                 self._remember(target)
                 self._settle(entry_id)
+                lsp_block = self.lsp.after_edit(target, lsp_before)
             applied = [{"index": index, "replacements": count} for index, count in enumerate(counts)]
             for entry, tier in zip(applied, tiers):
                 if tier != "exact":
@@ -2072,7 +2075,7 @@ class Capabilities:
             result = {"path": str(target), "edits": applied, "bytes": written, **flagged}
             self._add_diff(result, original, content)
             self._add_check(result, target)
-            self._add_lsp(result, target, lsp_before)
+            self._add_lsp(result, lsp_block)
             return result
         if action == "apply_patch":
             if patch is None:
@@ -2142,11 +2145,12 @@ class Capabilities:
                     results.append({"path": str(dest), "created": creating, "bytes": written, **info})
                     # Like write: a new file's diff would only repeat it.
                     diffs.append(None if creating else (original, updated))
-            for entry, change in zip(results, diffs):
+                lsp_blocks = [self.lsp.after_edit(Path(entry["path"]), lsp_befores.get(entry["path"])) for entry in results]
+            for entry, change, block in zip(results, diffs, lsp_blocks):
                 if change:
                     self._add_diff(entry, *change)
                 self._add_check(entry, Path(entry["path"]))
-                self._add_lsp(entry, Path(entry["path"]), lsp_befores.get(entry["path"]))
+                self._add_lsp(entry, block)
             done = {"base": str(target), "files": results}
             saved = sum("checkpoint" in entry for entry in results)
             unsaved = []
@@ -2393,9 +2397,10 @@ class Capabilities:
             if cut:
                 result["diff_truncated"] = True
 
-    def _add_lsp(self, result, target, before):
-        """The language servers' lsp block (new errors), after _add_check so both show; never fails the edit."""
-        block = self.lsp.after_edit(target, before)
+    @staticmethod
+    def _add_lsp(result, block):
+        """The lsp block (new errors) after_edit made inside the edit's path lock, so a later edit of the file
+        waits for its check; None shows nothing."""
         if block is not None:
             result["lsp"] = block
 

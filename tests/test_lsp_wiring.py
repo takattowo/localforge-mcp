@@ -2,6 +2,8 @@
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -300,6 +302,34 @@ def test_lsp_failures_never_fail_the_edit(lsp_server, monkeypatch):
     monkeypatch.setattr(m, "check_edit", lambda *a: {"status": "error", "message": "boom", "language": "python"})
     assert edit(server, "write", a, new="x = 3\n")["lsp"] == {"status": "error", "message": "boom"}
     assert a.read_text() == "x = 3\n"
+
+
+@pytest.mark.lsp
+def test_two_edits_of_one_file_leave_the_server_with_the_last_text(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py", "x = 1\n")
+    started(server, a)
+    m = server.cap.lsp.existing()
+    entered, go, real = threading.Event(), threading.Event(), m.check_edit
+
+    def held_first(p, old, new):
+        if not entered.is_set():
+            entered.set()
+            go.wait(10)
+        return real(p, old, new)
+    monkeypatch.setattr(m, "check_edit", held_first)
+    blocks = {}
+    first = threading.Thread(target=lambda: blocks.update(first=edit(server, "write", a, new="x = E1\n")["lsp"]))
+    first.start()
+    assert entered.wait(10)
+    second = threading.Thread(target=lambda: blocks.update(second=edit(server, "write", a, new="x = 2\n")["lsp"]))
+    second.start()
+    time.sleep(0.5)  # the second edit gets its chance to run while the first check is held
+    go.set()
+    first.join(20)
+    second.join(20)
+    assert a.read_text() == "x = 2\n" and m.document(a)["text"] == "x = 2\n"
+    assert blocks["first"]["new_count"] == 1 and blocks["second"]["fixed_count"] == 1
 
 
 @pytest.mark.lsp
