@@ -1298,7 +1298,7 @@ def test_empty_first_push_while_busy_is_not_final(manager, tmp_path):
 
 def test_a_late_pull_registration_still_pulls(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
-    m = manager({"python": lint_spec(tmp_path, extra={"pull_delay": 0.4})})
+    m = manager({"python": lint_spec(tmp_path, extra={"pull_delay": 1.5})})  # basedpyright: ~1.5 s after ready
     ok(m, a)
     assert not m.client_for(a).pull_diagnostics  # ready before the registration came
     r = m.diagnostics(a)

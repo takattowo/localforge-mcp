@@ -605,9 +605,13 @@ class LspClient:
     def _notification(self, method, params):
         if method == "textDocument/publishDiagnostics":
             with self._lock:
+                key, version = uri_key(params["uri"]), params.get("version")
+                old = self.diagnostics.get(key)
+                if old and None not in (version, old["version"]) and version < old["version"]:
+                    return  # a late push for an older version must not hide the newer set
                 self.diagnostics_seq += 1
-                self.diagnostics[uri_key(params["uri"])] = {
-                    "uri": params["uri"], "version": params.get("version"),
+                self.diagnostics[key] = {
+                    "uri": params["uri"], "version": version,
                     "diagnostics": params.get("diagnostics") or [], "seq": self.diagnostics_seq}
                 self.changed.notify_all()
         elif method == "$/progress":
@@ -1234,9 +1238,9 @@ class LspManager:
         client, key = s.client, _key(path)
         if client is None:
             raise LspError("dead", "the server stopped")
-        # The pull registration can come after the start: wait a little for it, or for a first push.
-        client.wait_for(lambda: client.pull_diagnostics or key in client.diagnostics,
-                        min(1.0, max(0, deadline - self.clock())))
+        # The pull registration can come well after the start (basedpyright: ~1.5 s after ready), so wait
+        # for it or for a first push; a push server pushes for every open file, so this ends at once.
+        client.wait_for(lambda: client.pull_diagnostics or key in client.diagnostics, max(0, deadline - self.clock()))
         if client.dead:
             raise LspError("dead", client.dead)
         with self._lock:
