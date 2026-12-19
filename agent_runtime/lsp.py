@@ -921,7 +921,7 @@ def _diag_entries(items, text):
     return out
 
 
-MAX_DIFF_LINES = 2_000  # a longer changed middle skips check_edit's drifted-message pairing
+MAX_DIFF_LINES = 1_000  # a longer changed middle skips check_edit's drifted-message pairing
 PREFETCH_WORKERS = 2  # prefetch threads per manager; each can pull for up to ready_timeout
 IGNORED_PARTS = {".git", "node_modules", ".venv", "venv", "__pycache__", "site-packages"}  # never prefetched
 
@@ -938,10 +938,12 @@ def _line_map(old_lines, new_lines):
         suf += 1
     old_mid, new_mid = old_lines[pre:len(old_lines) - suf], new_lines[pre:len(new_lines) - suf]
     if len(old_mid) > MAX_DIFF_LINES or len(new_mid) > MAX_DIFF_LINES:
-        return {}  # shortcut: no pairing past 2,000 changed lines (difflib can go quadratic); window it if needed
+        return {}  # shortcut: no pairing past 1,000 changed lines (difflib is cubic at worst); window it if needed
     out = {k + 1: k + 1 for k in range(pre)}
     out.update((len(old_lines) - k, len(new_lines) - k) for k in range(suf))
-    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=False).get_opcodes():
+    # autojunk: lines in over 1% of a 200+ line middle (braces, blank lines) seed no match, so repeated lines
+    # can't go cubic (1,000 lines of "}": 21 s without it); with the cap, the worst measured case is ~0.3 s
+    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=True).get_opcodes():
         if tag == "equal":
             out.update((pre + i1 + k + 1, pre + j1 + k + 1) for k in range(i2 - i1))
     return out

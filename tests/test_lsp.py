@@ -1965,6 +1965,13 @@ def test_line_map_of_a_one_line_edit_in_a_big_file_is_fast():
     assert len(moved) == 4_999 and moved[1] == 1 and moved[5_000] == 5_000 and 2_501 not in moved
 
 
+def test_line_map_of_a_middle_of_repeated_lines_is_fast():
+    old, new = ["}"] * 1_000, ["}", "x"] * 500  # cubic in difflib without junk: 21 s
+    started = time.monotonic()
+    lsp._line_map(old, new)
+    assert time.monotonic() - started < 1
+
+
 def test_a_clean_check_never_maps_lines(manager, tmp_path, monkeypatch):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path)})
