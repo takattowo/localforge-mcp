@@ -137,3 +137,73 @@ def test_a_settle_that_fails_does_not_fail_the_edit(tmp_path, monkeypatch, error
     monkeypatch.setattr(server.cap.checkpoints, "settle", failing)
     done = server.call("filesystem", {"action": "write", "path": "a.txt", "content": "x"})
     assert done["checkpoint"] and (tmp_path / "a.txt").read_text() == "x"
+
+
+PATCH = """--- a/a.txt
++++ b/a.txt
+@@ -1,1 +1,1 @@
+-one
++uno
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,1 @@
++fresh
+"""
+
+
+def test_a_patch_is_one_group_and_its_restore_puts_every_file_back(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"one\n")
+    done = server.call("filesystem", {"action": "apply_patch", "path": ".", "patch": PATCH})
+    store = server.cap.checkpoints
+    ids = [f["checkpoint"] for f in done["files"]]
+    assert {store.get(i)["group"] for i in ids} == {done["checkpoint_group"]}
+    assert store.get(ids[0])["after_sha256"] == sha(b"uno\n")
+    store.restore(group=done["checkpoint_group"])
+    assert (tmp_path / "a.txt").read_bytes() == b"one\n" and not (tmp_path / "new.txt").exists()
+
+
+def test_a_deleted_file_comes_back_with_undo(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"keep")
+    done = server.call("filesystem", {"action": "delete", "path": "a.txt"})
+    assert server.cap.checkpoints.get(done["checkpoint"])["action"] == "delete"
+    server.cap.checkpoints.undo(tmp_path / "a.txt")
+    assert (tmp_path / "a.txt").read_bytes() == b"keep"
+
+
+def test_a_copy_backs_up_the_file_it_overwrites(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"new")
+    (tmp_path / "b.txt").write_bytes(b"old")
+    done = server.call("filesystem", {"action": "copy", "path": "a.txt", "destination": "b.txt", "overwrite": True})
+    fresh = server.call("filesystem", {"action": "copy", "path": "a.txt", "destination": "c.txt"})
+    store = server.cap.checkpoints
+    assert store.get(done["checkpoint"])["action"] == "copy_destination"
+    store.restore(entry_id=done["checkpoint"])
+    store.restore(entry_id=fresh["checkpoint"])
+    assert (tmp_path / "b.txt").read_bytes() == b"old" and not (tmp_path / "c.txt").exists()
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_move_saves_both_ends_and_its_group_restore_puts_it_back(tmp_path, overwrite):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"a")
+    if overwrite:
+        (tmp_path / "b.txt").write_bytes(b"b")
+    done = server.call("filesystem", {"action": "move", "path": "a.txt", "destination": "b.txt", "overwrite": overwrite})
+    store = server.cap.checkpoints
+    assert [store.get(done["checkpoint"][end])["action"] for end in ("source", "destination")] == [
+        "move_source", "move_destination"]
+    store.restore(group=done["checkpoint_group"])
+    assert (tmp_path / "a.txt").read_bytes() == b"a"
+    assert (tmp_path / "b.txt").read_bytes() == b"b" if overwrite else not (tmp_path / "b.txt").exists()
+
+
+def test_a_move_across_drives_is_backed_up_and_settled_too(tmp_path, monkeypatch):
+    from test_runtime import _other_drive
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"a")
+    monkeypatch.setattr(Path, "replace", _other_drive)
+    done = server.call("filesystem", {"action": "move", "path": "a.txt", "destination": "out/a.txt"})
+    assert server.cap.checkpoints.get(done["checkpoint"]["destination"])["after_sha256"] == sha(b"a")

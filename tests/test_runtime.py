@@ -1132,7 +1132,7 @@ def test_move_across_drives_says_when_to_delete_the_source_by_hand(tmp_path, mon
     assert (tmp_path / "out" / "a.txt").read_text() == "one"
 
 def test_move_across_drives_retries_putting_a_file_in_place(tmp_path, monkeypatch):
-    server = make(tmp_path)
+    server = make(tmp_path, checkpoints=False)  # the checkpoint store's own os.replace would take the held calls
     (tmp_path / "a.txt").write_text("one")
     real, calls = os.replace, []
 
