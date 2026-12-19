@@ -167,3 +167,44 @@ def test_lsp_needs_absolute_paths(lsp_server):
     with pytest.raises(RuntimeFault) as e:
         server.call("lsp", {"action": "stop", "root": "ws"})
     assert e.value.code == "relative_path"
+
+
+def started(server, path):
+    """Start path's server through the lsp tool and wait until it is ready."""
+    assert server.call("lsp", {"action": "symbols", "path": str(path), "wait": 15})["status"] == "ok"
+
+
+def opened(tmp_path, path):
+    return [e for e in tl.logged(tmp_path, "textDocument/didOpen")
+            if lsp.uri_key(e["params"]["textDocument"]["uri"]) == lsp.uri_key(lsp.path_to_uri(path))]
+
+
+# --- reads warm the file up (D6) ---
+
+@pytest.mark.lsp
+def test_a_text_read_prefetches_the_file_on_a_ready_server(lsp_server, tmp_path):
+    server, ws = lsp_server()
+    a, b, c = tl.touch(ws / "a.py"), tl.touch(ws / "b.py", "E1\nx\n"), tl.touch(ws / "c.py")
+    server.call("filesystem", {"action": "read", "path": str(a)})
+    assert server.cap.lsp.existing() is None  # a read never makes the manager, so it starts nothing
+    started(server, a)
+    server.call("filesystem", {"action": "read", "path": str(b)})
+    server.call("filesystem", {"action": "read", "path": str(c), "line_start": 1})
+    tl.wait_until(lambda: opened(tmp_path, b) and opened(tmp_path, c))
+
+
+@pytest.mark.lsp
+def test_reads_skip_prefetch_for_other_files_and_never_fail_on_it(lsp_server, tmp_path, monkeypatch):
+    server, ws = lsp_server()
+    a = tl.touch(ws / "a.py")
+    started(server, a)
+    calls = []
+    monkeypatch.setattr(server.cap.lsp.existing(), "prefetch", lambda p: calls.append(p) or 1 / 0)
+    tl.touch(ws / "notes.txt", "x")
+    tl.touch(ws / "node_modules" / "m.py")
+    (ws / "pkg").mkdir()
+    for path in (ws / "notes.txt", ws / "node_modules" / "m.py", ws / "pkg"):
+        server.call("filesystem", {"action": "read", "path": str(path)})
+    assert calls == []
+    assert server.call("filesystem", {"action": "read", "path": str(a)})["content"] == "x = 1\n"  # it raised
+    assert calls == [a.resolve()]

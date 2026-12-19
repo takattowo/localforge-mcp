@@ -1871,6 +1871,7 @@ class Capabilities:
             if line_start is not None or line_end is not None:
                 result = self._read_lines(target, encoding, line_start, line_end)
                 self._remember(target, seen)
+                self.lsp.prefetch(target)
                 return self._noted(result, note)
             cap = min(int(max_bytes or self.cfg.max_file_read_bytes), self.cfg.max_file_read_bytes)
             offset = max(0, int(offset))
@@ -1894,6 +1895,7 @@ class Capabilities:
             if offset == 0:
                 content, _ = _split_bom(content)
             self._remember(target, seen)
+            self.lsp.prefetch(target)
             return self._noted({"path": str(target), "content": content, "offset": offset,
                                 "bytes_returned": len(data), "size": target.stat().st_size,
                                 "truncated": truncated}, note)
