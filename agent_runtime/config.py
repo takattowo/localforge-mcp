@@ -40,6 +40,11 @@ class Config:
     program_timeout_seconds: int = 120
     program_max_timeout_seconds: int = 280
     program_max_calls: int = 5000
+    # workspace map: time limit per call, files mapped, biggest file read, parsed files kept in memory (0: none).
+    repo_map_time_budget_seconds: int = 20
+    repo_map_max_files: int = 20_000
+    repo_map_max_file_bytes: int = 1_000_000
+    repo_map_cache_files: int = 50_000
     state_file: str | None = None
     config_path: str | None = None
     inherit_environment: list[str] = field(default_factory=lambda: [
@@ -122,7 +127,7 @@ class Config:
             raise ValueError(f"invalid mode: {cfg.mode}")
         if cfg.network not in NETWORK_MODES:
             raise ValueError("network must be 'disabled' or 'unrestricted'")
-        for name in ("default_timeout_seconds", "execute_background_after_seconds", "max_capture_bytes", "max_file_read_bytes", "max_read_chars", "process_buffer_bytes", "process_ttl_seconds", "max_processes", "max_concurrency", "max_inline_output_bytes", "max_result_bytes", "edit_check_timeout_seconds", "max_project_instruction_bytes", "program_timeout_seconds", "program_max_timeout_seconds", "program_max_calls"):
+        for name in ("default_timeout_seconds", "execute_background_after_seconds", "max_capture_bytes", "max_file_read_bytes", "max_read_chars", "process_buffer_bytes", "process_ttl_seconds", "max_processes", "max_concurrency", "max_inline_output_bytes", "max_result_bytes", "edit_check_timeout_seconds", "max_project_instruction_bytes", "program_timeout_seconds", "program_max_timeout_seconds", "program_max_calls", "repo_map_time_budget_seconds", "repo_map_max_files", "repo_map_max_file_bytes"):
             if int(getattr(cfg, name)) <= 0:
                 raise ValueError(f"{name} must be positive")
         if int(cfg.max_read_chars) < 64:
@@ -130,6 +135,8 @@ class Config:
             raise ValueError("max_read_chars must be at least 64")
         if int(cfg.edit_diff_max_bytes) < 0:
             raise ValueError("edit_diff_max_bytes must be 0 (off) or positive")
+        if int(cfg.repo_map_cache_files) < 0:
+            raise ValueError("repo_map_cache_files must be 0 (off) or positive")
         if not isinstance(cfg.load_project_instructions, bool):
             raise ValueError("load_project_instructions must be true or false")
         if not isinstance(cfg.advanced_features, bool):
