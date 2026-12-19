@@ -386,8 +386,9 @@ def _mtime(path):
         return 0
 
 
-def _read_lines(path, first, last):
-    """Lines first..last of a file (1-based), LF only like the search engines; reads no further than last."""
+def _file_lines(path, first, last):
+    """Lines first..last of a file (1-based), LF only like the search engines; reads no further than last.
+    None when the file can't be read."""
     lines = []
     try:
         with open(path, "rb") as handle:
@@ -397,7 +398,7 @@ def _read_lines(path, first, last):
                 if number >= last:
                     break
     except OSError:
-        pass
+        return None
     return lines
 
 
@@ -2389,6 +2390,7 @@ class Capabilities:
             invalid = {**{index: "count and files_only entries can't make ranges" for index, spec in enumerate(specs)
                           if spec.get("count") or spec.get("files_only")}, **(invalid or {})}
         results: list[dict] = [None] * len(specs)
+        bases = [None] * len(specs)
 
         def run(index, spec):
             label = spec.pop("label", None)
@@ -2399,6 +2401,9 @@ class Capabilities:
                                   else {"code": "invalid_arguments", "message": error}}
                 return
             try:
+                if ranges:
+                    # Read as the entry runs: a set_cwd after it must not move where its paths point.
+                    bases[index] = self._call_cwd(spec.get("cwd"))
                 results[index] = {"index": index, "label": label, **self.search(**spec)}
             except Exception as e:
                 payload = e.as_dict() if isinstance(e, RuntimeFault) else {
@@ -2411,50 +2416,60 @@ class Capabilities:
             for future in futures:
                 future.result()
         if ranges:
-            return self._ranges(results, specs, int(range_pad), int(range_gap), int(max_ranges), bool(range_text))
+            return self._ranges(results, bases, int(range_pad), int(range_gap), int(max_ranges), bool(range_text))
         return {"results": results}
 
-    def _ranges(self, results, specs, pad, gap, most, with_text):
+    def _ranges(self, results, bases, pad, gap, most, with_text):
         """multi_search's ranges: every match as [line - pad, end + pad], merged per file when
         they overlap or are at most gap lines apart, ranked by how many searches hit them, then
-        hits, path and start. Entries keep only their counts and errors."""
-        spans, names = {}, {}
+        hits, path and start. Entries keep only their counts and errors. bases holds the folder
+        each entry's relative paths resolve against."""
+        spans, names, incomplete = {}, {}, False
         for entry in results:
             # Keyed by real path: one relative path from two cwds is two files, two spellings of one file one.
-            base = self._call_cwd(specs[entry["index"]].get("cwd")) if entry.get("results") else None
             for found in entry.get("results") or []:
-                file = Path(base, found["path"]).resolve()
+                file = Path(bases[entry["index"]], found["path"]).resolve()
                 names.setdefault(file, found["path"])
                 for match in found.get("matches") or []:
                     first, last = max(1, match["line"] - pad), match.get("end_line", match["line"]) + pad
                     spans.setdefault(file, []).append((first, last, entry["index"]))
-        merged = []
+            # ripgrep stopped early on an entry these ranges come from: some may be missing.
+            incomplete = incomplete or bool(entry.get("incomplete") and entry.get("results"))
+        merged = []  # (file, range): the file stays out of what the caller gets
         for file, items in spans.items():
             items.sort()
             for first, last, index in items:
                 # first - end - 1 lines lie between them: adjacent ranges merge even with range_gap 0.
-                if merged and merged[-1]["file"] == file and first - merged[-1]["end"] - 1 <= gap:
-                    merged[-1]["end"] = max(merged[-1]["end"], last)
-                    merged[-1]["hits"] += 1
-                    merged[-1]["searches"].add(index)
+                if merged and merged[-1][0] == file and first - merged[-1][1]["end"] - 1 <= gap:
+                    r = merged[-1][1]
+                    r["end"] = max(r["end"], last)
+                    r["hits"] += 1
+                    r["searches"].add(index)
                 else:
-                    merged.append({"path": names[file], "start": first, "end": last, "hits": 1, "searches": {index}, "file": file})
-        merged.sort(key=lambda r: (-len(r["searches"]), -r["hits"], r["path"], r["start"]))
+                    merged.append((file, {"path": names[file], "start": first, "end": last, "hits": 1, "searches": {index}}))
+        merged.sort(key=lambda m: (-len(m[1]["searches"]), -m[1]["hits"], m[1]["path"], m[1]["start"]))
         labels = [entry["label"] for entry in results]
-        for r in merged:
+        for _, r in merged:
             r["searches"] = [index if labels[index] is None else labels[index] for index in sorted(r["searches"])]
-        out = {"ranges": merged[:most], "total_ranges": len(merged),
-               "results": [{key: entry[key] for key in ("index", "label", "match_count", "error", "truncated")
-                            if key in entry and (key != "truncated" or entry[key])} for entry in results]}
+        shown = merged[:most]
+        out = {"ranges": [r for _, r in shown], "total_ranges": len(merged),
+               "results": [{key: entry[key] for key in ("index", "label", "match_count", "error", "truncated", "incomplete")
+                            if key in entry and (key not in ("truncated", "incomplete") or entry[key])} for entry in results]}
+        if incomplete:
+            out["incomplete"] = True
         if with_text:
             # One read per file, up to the furthest end any of its ranges asks for.
             ends = {}
-            for r in out["ranges"]:
-                ends[r["file"]] = max(ends.get(r["file"], 0), r["end"])
-            read = {file: _read_lines(file, 1, end) for file, end in ends.items()}
+            for file, r in shown:
+                ends[file] = max(ends.get(file, 0), r["end"])
+            read = {file: _file_lines(file, 1, end) for file, end in ends.items()}
             left, bare = RANGE_TEXT_CHARS, 0
-            for r in out["ranges"]:
-                lines = read[r["file"]][r["start"] - 1:r["end"]]
+            for file, r in shown:
+                if read[file] is None:
+                    # Gone or unreadable since the search: no text rather than an empty one.
+                    bare += 1
+                    continue
+                lines = read[file][r["start"] - 1:r["end"]]
                 text = "\n".join(f"{n}\t{_cap_line(line)}" for n, line in enumerate(lines, r["start"]))
                 if len(text) > left:
                     # Too long for what is left: a smaller range after it may still fit.
@@ -2464,10 +2479,9 @@ class Capabilities:
                 if lines:
                     r["end"] = r["start"] + len(lines) - 1  # the file may end before the padding does
             if bare:
-                out = self._noted(out, f"range_text holds about {RANGE_TEXT_CHARS} characters in all, so {bare} of the "
-                                       "ranges came back without text; read those with filesystem read.")
-        for r in out["ranges"]:
-            del r["file"]
+                out = self._noted(out, f"{bare} of the ranges came back without text (range_text holds about "
+                                       f"{RANGE_TEXT_CHARS} characters in all, or the file could not be read); "
+                                       "read those with filesystem read.")
         return out
 
     @staticmethod

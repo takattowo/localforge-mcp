@@ -261,14 +261,65 @@ def test_range_text_reads_each_file_once(tmp_path, monkeypatch):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("".join("hit\n" if n in (1, 20, 40) else f"x{n}\n" for n in range(1, 43)))
     (tmp_path / "b.txt").write_text("hit\n")
-    read, reads = capabilities._read_lines, []
-    monkeypatch.setattr(capabilities, "_read_lines", lambda path, *a: reads.append(Path(path).name) or read(path, *a))
+    read, reads = capabilities._file_lines, []
+    monkeypatch.setattr(capabilities, "_file_lines", lambda path, *a: reads.append(Path(path).name) or read(path, *a))
     out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True,
                                        "range_pad": 1, "range_gap": 0})
     got = {(Path(r["path"]).as_posix(), r["start"], r["end"], r["text"]) for r in out["ranges"]}
     assert got == {("a.txt", 1, 2, "1\thit\n2\tx2"), ("a.txt", 19, 21, "19\tx19\n20\thit\n21\tx21"),
                    ("a.txt", 39, 41, "39\tx39\n40\thit\n41\tx41"), ("b.txt", 1, 1, "1\thit")}
     assert sorted(reads) == ["a.txt", "b.txt"]
+
+
+def test_ranges_from_a_crashed_search_are_marked_incomplete(tmp_path, monkeypatch):
+    if not find_rg():
+        pytest.skip("ripgrep unavailable")
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n")
+    real = Capabilities._run_rg
+
+    def crashed(self, command, cwd=None):
+        result = real(self, command, cwd=cwd)
+        result.returncode = 3221226505
+        return result
+
+    monkeypatch.setattr(Capabilities, "_run_rg", crashed)
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True})
+    assert out["ranges"] and out["incomplete"] is True and out["results"][0]["incomplete"] is True, out
+    monkeypatch.undo()
+    assert "incomplete" not in server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True})
+
+
+def test_range_text_leaves_out_a_file_gone_since_the_search(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hit\n")
+    (tmp_path / "b.txt").write_text("hit\n")
+    search = Capabilities.search
+
+    def then_gone(self, **kwargs):
+        out = search(self, **kwargs)
+        (tmp_path / "b.txt").unlink()
+        return out
+    monkeypatch.setattr(Capabilities, "search", then_gone)
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True})
+    texts = {Path(r["path"]).name: r.get("text") for r in out["ranges"]}
+    assert texts == {"a.txt": "1\thit", "b.txt": None} and "1 of the ranges came back without text" in out["note"]
+
+
+def test_ranges_resolve_paths_against_the_cwd_the_search_ran_in(tmp_path, monkeypatch):
+    server = make(tmp_path, require_absolute_paths=False)
+    (tmp_path / "a.txt").write_text("hit\n")
+    (tmp_path / "other").mkdir()
+    search = Capabilities.search
+
+    def then_moved(self, **kwargs):
+        out = search(self, **kwargs)
+        server.call("workspace", {"action": "set_cwd", "path": str(tmp_path / "other")})  # a parallel set_cwd
+        return out
+    monkeypatch.setattr(Capabilities, "search", then_moved)
+    server.call("workspace", {"action": "set_cwd", "path": str(tmp_path)})
+    out = server.call("multi_search", {"searches": [{"query": "hit"}], "ranges": True, "range_text": True})
+    assert [(Path(r["path"]).name, r.get("text")) for r in out["ranges"]] == [("a.txt", "1\thit")], out
 
 
 @ENGINES

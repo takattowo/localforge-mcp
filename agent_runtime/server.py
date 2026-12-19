@@ -477,11 +477,11 @@ SCHEMAS = {
                 "offset": {"type": "integer", "description": "Page in path order from this match, as in search."},
                 "sort": {"enum": ["path", "mtime"], "description": "files_only order: path (default) or mtime, newest first."},
                 "max_per_file": {"type": "integer", "description": "At most this many matches per file, as in search."}}}},
-        "ranges": {"type": "boolean", "description": "Answer 'what should I read': merge every search's matches into ranked line ranges [{path, start, end, hits, searches}] (most searches, then most hits, first) plus total_ranges; entries then keep only index, label, match_count and error, plus truncated when true. A count or files_only entry gets an error: it has no lines to make ranges from."},
+        "ranges": {"type": "boolean", "description": "Answer 'what should I read': merge every search's matches into ranked line ranges [{path, start, end, hits, searches}] (most searches, then most hits, first) plus total_ranges; entries then keep only index, label, match_count and error, plus truncated and incomplete when true (incomplete: true on the result too when an entry with matches was, as ranges may then be missing). A count or files_only entry gets an error: it has no lines to make ranges from."},
         "range_pad": {"type": "integer", "description": "Lines around each match in a range, default 3."},
         "range_gap": {"type": "integer", "description": "Ranges in one file with this many lines between them or fewer merge, default 5."},
         "max_ranges": {"type": "integer", "description": "Most ranges returned, default 20."},
-        "range_text": {"type": "boolean", "description": "Add each range's numbered lines ('N<TAB>line') as text (a range that gets text has its end cut to the file's last line), about 20000 characters in all: a range that doesn't fit comes without text, a note counts those, and smaller ones after it still get theirs."},
+        "range_text": {"type": "boolean", "description": "Add each range's numbered lines ('N<TAB>line') as text (a range that gets text has its end cut to the file's last line), about 20000 characters in all: a range that doesn't fit, or whose file can't be read any more, comes without text, a note counts those, and smaller ones after it still get theirs."},
         }, "required": ["searches"]},
     "batch": {"type": "object", "properties": {
         "calls": {"type": "array", "minItems": 1, "maxItems": 16,
