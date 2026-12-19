@@ -11,6 +11,7 @@ jobs:
   test:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
@@ -19,5 +20,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q
+      # Failed tests become annotations, which the checks API shows without signing in.
+      - shell: pwsh
+        env:
+          COLUMNS: "200"
+        run: |
+          python -m pytest -q -rfE | Tee-Object -FilePath pytest.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path pytest.log -Pattern '^(FAILED|ERROR) ' | ForEach-Object { '::error title=pytest::' + ($_.Line -replace '%', '%25') }
+            exit 1
+          }
       - run: python -m compileall -q agent_runtime
