@@ -50,8 +50,8 @@ def _bad(message):
 
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _SHEET_EXT = {".xls", ".xlsx", ".xlsm", ".xlsb"}
-_OLE_EXT = {".doc", ".docx", ".docm", ".ppt", ".pptx", ".pptm"} | _SHEET_EXT
 _ZIP_EXT = {".docx", ".docm", ".dotx", ".dotm", ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"}
+_OLE_EXT = {".doc", ".ppt"} | _ZIP_EXT | _SHEET_EXT
 _OLE_MESSAGE = ("a password-protected or legacy Office file (OLE); "
                 "save it without a password as .docx, .pptx or PDF")
 _SHEET_MESSAGE = "spreadsheets aren't supported; export it as PDF"

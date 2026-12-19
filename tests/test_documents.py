@@ -158,6 +158,16 @@ def test_ole_office_file_is_unsupported_with_advice(tmp_path):
     assert detect(str(m)) is None
 
 
+@pytest.mark.parametrize("ext", sorted(documents._ZIP_EXT))
+def test_a_password_protected_office_template_gets_the_ole_advice(tmp_path, ext):
+    p = tmp_path / ("locked" + ext)
+    p.write_bytes(OLE)
+    assert detect(str(p)) == "ole"
+    with pytest.raises(DocumentError) as e:
+        extract(str(p))
+    assert e.value.code == "unsupported" and "save it without a password" in e.value.message
+
+
 @pytest.mark.parametrize("name", ["a.xls", "a.xlsx", "a.xlsm", "a.xlsb"])
 def test_spreadsheets_get_the_spreadsheet_message(tmp_path, name):
     ole = tmp_path / name
