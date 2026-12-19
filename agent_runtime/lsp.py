@@ -1,7 +1,7 @@
 """Language-server (LSP) client: server specs, command resolution, positions and a stdio JSON-RPC client.
 
-Part A of the lsp tool: transport and client only. The server manager, document sync and the
-operations build on LspClient.
+LspManager runs one LspClient per (language, root): lazy start, idle stop, crash restart,
+document sync and the query operations.
 """
 import itertools
 import json
@@ -13,7 +13,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -630,3 +630,239 @@ class LspClient:
         except subprocess.TimeoutExpired:
             pass
         self.kill_tree()
+
+
+# --- the server manager: one client per (language, root), started on first use ---
+
+class LspInputError(ValueError):
+    """A request refused before any server is asked: bad position, missing file, nothing to pick a server."""
+
+
+def _key(path):
+    return uri_key(path_to_uri(path))
+
+
+def _inside(path, root):
+    path, root = _key(path), _key(root)
+    return path == root or path.startswith(root.rstrip("\\/") + os.sep)
+
+
+def _has_marker(folder, marker):
+    if any(c in marker for c in "*?["):
+        return any(folder.glob(marker))
+    return (folder / marker).exists()
+
+
+class _Server:
+    """The manager's record of one (language, root) server."""
+
+    def __init__(self, spec, root):
+        self.spec, self.language, self.root = spec, spec.language, root
+        self.client = None
+        self.state = "stopped"  # stopped, starting, running (ready or loading), unavailable, failed
+        self.reason = None
+        self.crashes = 0
+        self.started_at = self.last_used = 0
+        self.stderr = []  # stderr tail kept from a client that is gone
+        self.docs = OrderedDict()  # uri_key -> {uri, version, hash, text, last_used}, least recent first
+
+
+class LspManager:
+    """Language servers for files under workspace_roots, started lazily and stopped when idle.
+    Ops never wait for a server that is still starting unless given wait seconds."""
+
+    def __init__(self, workspace_roots, *, specs=None, overrides=None, tsserver=None, opt_in=None,
+                 spawn=default_spawn, run=_default_run, clock=time.monotonic, max_open=200):
+        self.roots = [Path(r).resolve() for r in workspace_roots]
+        self.specs = default_specs() if specs is None else specs
+        self.overrides, self.tsserver = overrides or {}, tsserver
+        self.opt_in = {lang: [Path(p).resolve() for p in paths] for lang, paths in (opt_in or {}).items()}
+        self.spawn, self.run, self.clock, self.max_open = spawn, run, clock, max_open
+        self._servers = {}  # (language, root key) -> _Server
+        self._lock = threading.RLock()
+        self._closers = []  # threads running client.close()
+        self._closed = threading.Event()
+        idle = min((s.idle_timeout for s in self.specs.values()), default=600)
+        threading.Thread(target=self._reaper, args=(min(30, max(0.5, idle / 2)),), daemon=True).start()
+
+    def route(self, path):
+        """(spec, root) for a file, or (None, reason)."""
+        path = Path(path).resolve()
+        ext = path.suffix.lower()
+        spec = next((s for s in self.specs.values() if ext in [e.lower() for e in s.extensions]), None)
+        if spec is None:
+            return None, f"no language server for {ext or path.name}"
+        enclosing = max((r for r in self.roots if _inside(path, r)), key=lambda r: len(r.parts), default=None)
+        if enclosing is None:
+            return spec, path.parent
+        for folder in [path.parent, *path.parent.parents]:
+            if any(_has_marker(folder, m) for m in spec.root_markers):
+                return spec, folder
+            if _key(folder) == _key(enclosing):
+                break
+        return spec, enclosing
+
+    def ensure(self, path, wait=0):
+        """Start the file's server if needed: ok once it is ready, else a starting or unavailable result."""
+        s, early = self._acquire(path, wait)
+        return early or {"status": "ok", "language": s.language, "root": str(s.root), "state": "ready"}
+
+    def _acquire(self, path, wait=0):
+        """(server, None) once it is ready, else (None, a starting or unavailable result)."""
+        spec, root = self.route(path)
+        if spec is None:
+            return None, {"status": "unavailable", "language": None, "root": None, "state": "unavailable",
+                          "reason": root}
+        base = {"language": spec.language, "root": str(root)}
+        if spec.opt_in and not any(_inside(root, p) for p in self.opt_in.get(spec.language, [])):
+            return None, {"status": "unavailable", **base, "state": "unavailable",
+                          "reason": f"{spec.language} is opt-in: add this repo to the lsp opt_in list for it"}
+        with self._lock:
+            s = self._servers.setdefault((spec.language, _key(root)), _Server(spec, root))
+            self._check_crash(s)
+            launch = s.state == "stopped"
+            if launch:
+                s.state, s.reason = "starting", None
+        if launch:
+            self._launch(s)
+        state = self._wait_ready(s, wait) if wait else self._state(s)
+        if state == "ready":
+            s.last_used = self.clock()
+            return s, None
+        if state in ("unavailable", "failed"):
+            return None, {"status": "unavailable", **base, "state": state, "reason": s.reason, "stderr": s.stderr}
+        client = s.client
+        return None, {"status": "starting", **base, "state": state,
+                      "progress": client.progress_text() if client else ""}
+
+    def _launch(self, s):
+        """Resolve the command (off the lock: the SDK check runs dotnet), then initialize in the background."""
+        spec, root = s.spec, s.root
+        argv, reason = resolve_command(spec, self.overrides)
+        init = json.loads(json.dumps(spec.initialization_options))  # a copy per server
+        if argv and spec.language == "typescript":
+            ts, reason = resolve_tsserver(root, self.tsserver)
+            init.setdefault("tsserver", {})["path"] = ts
+        if argv and not reason and spec.language == "csharp":
+            _, reason = check_dotnet_sdk(root, self.run)
+            solution = find_solution(root)
+            if solution:
+                argv += ["--solution", str(solution)]
+        with self._lock:
+            if s.state != "starting" or s.client is not None:
+                return  # stopped meanwhile
+            if reason:
+                s.state, s.reason = "unavailable", reason
+                return
+            client = LspClient(argv, root, spawn=self.spawn, settings=spec.settings,
+                               initialization_options=init, clock=self.clock)
+            s.client, s.started_at = client, self.clock()
+            s.last_used = s.started_at
+        threading.Thread(target=self._boot, args=(s, client), daemon=True).start()
+
+    def _boot(self, s, client):
+        try:
+            client.start(s.spec.startup_timeout)
+        except (LspError, OSError) as e:
+            with self._lock:
+                if s.client is client:
+                    s.client, s.state = None, "failed"
+                    s.reason, s.stderr = f"start failed: {getattr(e, 'message', e)}", list(client.stderr)[-5:]
+            return
+        with self._lock:
+            if s.client is client:
+                s.state = "running"
+                return
+        client.close()  # stopped while it started
+
+    def _state(self, s):
+        """ready, or loading while a progress token is open (until ready_timeout after the start)."""
+        with self._lock:
+            self._check_crash(s)
+            if s.state != "running":
+                return s.state
+            if s.client.progress_active() and self.clock() - s.started_at < s.spec.ready_timeout:
+                return "loading"
+            return "ready"
+
+    def _wait_ready(self, s, wait):
+        deadline = self.clock() + min(wait, s.spec.ready_timeout)
+        while True:
+            state = self._state(s)
+            if state not in ("starting", "loading") or self.clock() >= deadline:
+                return state
+            time.sleep(0.05)
+
+    def _check_crash(self, s):
+        """Under the lock: a running client that died restarts once; a second death is failed until restart()."""
+        client = s.client
+        if client is None or not client.dead or s.state != "running":
+            return
+        s.crashes += 1
+        self._detach(s, "failed" if s.crashes > 1 else "stopped")
+        s.stderr = list(client.stderr)[-5:]
+        if s.crashes > 1:
+            s.reason = f"crashed twice: {client.dead}"
+
+    def _detach(self, s, state):
+        """Under the lock: forget s's client and close it in the background (close can take ~5 s)."""
+        client, s.client, s.state = s.client, None, state
+        s.docs.clear()
+        if client is not None:
+            closer = threading.Thread(target=client.close, daemon=True)
+            closer.start()
+            self._closers = [t for t in self._closers if t.is_alive()] + [closer]
+
+    def _reaper(self, every):
+        while not self._closed.wait(every):
+            self.reap()
+
+    def reap(self):
+        """Stop servers idle past their spec's idle_timeout (by self.clock)."""
+        now = self.clock()
+        with self._lock:
+            for s in self._servers.values():
+                if s.client is not None and s.state == "running" and now - s.last_used > s.spec.idle_timeout:
+                    self._detach(s, "stopped")
+
+    def _matching(self, language, root):
+        key = _key(root) if root else None
+        return [s for (lang, k), s in self._servers.items() if language in (None, lang) and key in (None, k)]
+
+    def stop(self, language=None, root=None):
+        with self._lock:
+            for s in self._matching(language, root):
+                if s.client is not None:
+                    self._detach(s, "stopped")
+
+    def restart(self, language=None, root=None):
+        """Stop the matching servers and clear failed and unavailable; they start again on next use."""
+        with self._lock:
+            for s in self._matching(language, root):
+                self._detach(s, "stopped")
+                s.crashes, s.reason, s.stderr = 0, None, []
+
+    def close_all(self, timeout=5):
+        """Stop everything, waiting at most timeout seconds in total for the servers to go."""
+        self._closed.set()
+        self.stop()
+        deadline = time.monotonic() + timeout
+        for closer in list(self._closers):
+            closer.join(max(0, deadline - time.monotonic()))
+
+    def status(self):
+        with self._lock:
+            servers = list(self._servers.values())
+        out = []
+        for s in servers:
+            state = self._state(s)
+            client = s.client
+            out.append({
+                "language": s.language, "root": str(s.root), "state": state,
+                "pid": client.proc.pid if client and client.proc else None,
+                "uptime_s": round(self.clock() - s.started_at, 1) if client else None,
+                "open_docs": len(s.docs), "progress": client.progress_text() if client else "",
+                "reason": s.reason if state in ("unavailable", "failed") else None,
+                "stderr": list(client.stderr)[-5:] if client else s.stderr,
+                "pull_diagnostics": bool(client and client.pull_diagnostics)})
+        return out

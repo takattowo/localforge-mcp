@@ -513,3 +513,128 @@ def test_close_kills_a_server_that_ignores_shutdown_and_exit(make, tmp_path):
     assert time.monotonic() - started < 7
     assert client.proc.poll() is not None and client.dead
     assert logged(tmp_path, "shutdown") and logged(tmp_path, "exit")  # exit even after shutdown timed out
+
+
+# --- the manager ---
+
+def fake_spec(tmp_path, language="python", extensions=(".py",), root_markers=(), **keys):
+    return lsp.ServerSpec(language=language, argv=scenario(tmp_path, **keys), extensions=list(extensions),
+                          root_markers=list(root_markers), query_timeout=2)
+
+
+def missing_spec(language="python", ext=".py", markers=("pyproject.toml",)):
+    return lsp.ServerSpec(language=language, argv=["no-such-langserver-xyz"], extensions=[ext],
+                          root_markers=list(markers))
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def touch(path, text="x = 1\n"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def real(path):
+    return str(path.resolve())
+
+
+@pytest.fixture
+def manager(tmp_path):
+    made = []
+
+    def manager(specs, roots=None, **kw):
+        m = lsp.LspManager(roots or [tmp_path], specs=specs, **kw)
+        made.append(m)
+        return m
+    yield manager
+    for m in made:
+        m.close_all()
+
+
+def ok(m, path):
+    wait_until(lambda: m.ensure(path)["status"] == "ok")
+
+
+def test_root_by_markers_globs_and_workspace_root(manager, tmp_path):
+    ws = tmp_path / "ws"
+    touch(tmp_path / "pyproject.toml", "")  # above the workspace root: never reached
+    touch(ws / "proj" / "pyproject.toml", "")
+    m = manager({"python": missing_spec()}, [ws])
+    assert m.ensure(touch(ws / "proj" / "pkg" / "a.py"))["root"] == real(ws / "proj")
+    loose = m.ensure(touch(ws / "other" / "B.PY"))
+    assert (loose["language"], loose["root"]) == ("python", real(ws))
+    assert m.ensure(touch(tmp_path / "elsewhere" / "c.py"))["root"] == real(tmp_path / "elsewhere")
+    touch(ws / "app" / "App.sln", "")
+    cs = manager({"csharp": missing_spec("csharp", ".cs", ["*.sln"])}, [ws], opt_in={"csharp": [str(ws)]})
+    assert cs.ensure(touch(ws / "app" / "src" / "Main.cs", "class A {}\n"))["root"] == real(ws / "app")
+
+
+def test_unavailable_without_a_spec_or_a_command(manager, tmp_path):
+    m = manager({"python": missing_spec()})
+    r = m.ensure(touch(tmp_path / "notes.xyz", ""))
+    assert r["status"] == "unavailable" and "no language server for .xyz" in r["reason"]
+    r = m.ensure(touch(tmp_path / "a.py"))
+    assert (r["status"], r["state"], r["language"]) == ("unavailable", "unavailable", "python")
+    assert "no-such-langserver-xyz" in r["reason"]
+    assert m.ensure(tmp_path / "a.py")["reason"] == r["reason"]  # kept until restart
+
+
+def test_typescript_without_tsserver_is_unavailable(manager, tmp_path):
+    r = manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).ensure(touch(tmp_path / "a.ts"))
+    assert r["status"] == "unavailable" and "tsserver" in r["reason"]
+    assert not logged(tmp_path, "initialize")
+
+
+def test_tsserver_path_goes_in_initialization_options(manager, tmp_path):
+    ts = touch(tmp_path / "ts5" / "tsserver.js", "")
+    spec = fake_spec(tmp_path, "typescript", [".ts"])
+    spec.initialization_options = {"preferences": {"x": 1}}
+    m = manager({"typescript": spec}, tsserver=str(ts))
+    ok(m, touch(tmp_path / "src" / "a.ts"))
+    opts = logged(tmp_path, "initialize")[0]["params"]["initializationOptions"]
+    assert opts == {"preferences": {"x": 1}, "tsserver": {"path": str(ts)}}
+    assert spec.initialization_options == {"preferences": {"x": 1}}  # the spec itself is untouched
+
+
+def test_csharp_opt_in_sdk_check_and_solution(manager, tmp_path):
+    spec = fake_spec(tmp_path, "csharp", [".cs"], ["*.sln"])
+    spec.opt_in = True
+    repo = tmp_path / "repo"
+    sln = touch(repo / "App.sln", "")
+    f = touch(repo / "src" / "A.cs", "class A {}\n")
+    r = manager({"csharp": spec}).ensure(f)
+    assert r["status"] == "unavailable" and "opt_in" in r["reason"]
+    touch(repo / "global.json", '{"sdk": {"version": "10.0.100"}}')
+    r = manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=lambda argv: "8.0.100 [sdk]\n").ensure(f)
+    assert r["status"] == "unavailable" and "10.0.100" in r["reason"] and "8.0.100" in r["reason"]
+    ok(manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=lambda argv: "10.0.102 [sdk]\n"), f)
+    assert [e["argv"] for e in read_log(tmp_path) if "argv" in e] == [["--solution", real(sln)]]
+
+
+def test_lazy_start_then_wait_until_ready(manager, tmp_path):
+    m = manager({"python": fake_spec(tmp_path, start_delay=0.3)})
+    f = touch(tmp_path / "a.py")
+    started = time.monotonic()
+    r = m.ensure(f)
+    assert (r["status"], r["state"]) == ("starting", "starting") and time.monotonic() - started < 0.2
+    assert m.ensure(f, wait=5)["status"] == "ok"
+    assert len(logged(tmp_path, "initialize")) == 1
+
+
+def test_loading_while_a_token_is_open_then_ready_after_ready_timeout(manager, tmp_path):
+    clock = Clock()
+    spec = fake_spec(tmp_path, after_initialized=[progress("t", {"kind": "begin", "title": "Indexing", "message": "3/9"})])
+    m = manager({"python": spec}, clock=clock)
+    f = touch(tmp_path / "a.py")
+    wait_until(lambda: m.ensure(f)["state"] == "loading")
+    r = m.ensure(f)
+    assert r["status"] == "starting" and r["progress"] == "Indexing: 3/9"
+    clock.now = spec.ready_timeout + 1  # some servers never end a token
+    assert m.ensure(f)["status"] == "ok"

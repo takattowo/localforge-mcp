@@ -77,6 +77,8 @@ def main():
             with _lock, open(log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
 
+    if len(sys.argv) > 2:  # extra arguments, such as --solution
+        log({"argv": sys.argv[2:]})
     for line in sc.get("stderr", []):
         sys.stderr.write(line + "\n")
     sys.stderr.flush()
