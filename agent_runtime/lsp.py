@@ -400,11 +400,16 @@ class LspClient:
 
     def connect(self):
         """Spawn the server and start the reader, writer and stderr threads; start() also initializes."""
-        try:
-            self.proc, self.kill_tree = self.spawn(self.argv, str(self.root), None)
-        except OSError as e:
-            self._die(f"cannot start {self.argv[0]}: {e}")
-            raise LspError("dead", self.dead) from None
+        with self._lock:  # close() takes it too: a close before the spawn means no spawn
+            if self._closed:
+                raise LspError("dead", "closed before it started")
+            try:
+                proc, kill_tree = self.spawn(self.argv, str(self.root), None)
+            except Exception as e:  # noqa: BLE001 - OSError, or ValueError for a bad argument
+                self._die(f"cannot start {self.argv[0]}: {e}")
+                raise LspError("dead", self.dead) from None
+            self.kill_tree = kill_tree  # before proc: a closer that sees proc calls kill_tree
+            self.proc = proc
         self._stderr_thread = threading.Thread(target=self._drain, daemon=True)
         self._stderr_thread.start()
         threading.Thread(target=self._write, daemon=True).start()
@@ -701,9 +706,10 @@ class LspClient:
 
     def close(self):
         """shutdown (2 s), exit, up to 2 s to go, then the process tree. Never hangs."""
-        if self.proc is None or self._closed:
+        with self._lock:
+            done, self._closed = self._closed or self.proc is None, True
+        if done:
             return
-        self._closed = True
         if self._initialized and not self.dead:
             try:
                 self.request("shutdown", None, 2)
@@ -886,6 +892,7 @@ class _Server:
         self.state = "stopped"  # stopped, starting, running (ready or loading), unavailable, failed
         self.reason = None
         self.crashes = 0
+        self.launches = 0  # bumped per launch: a launch thread whose number is old gives up
         self.started_at = self.last_used = 0
         self.stderr = []  # stderr tail kept from a client that is gone
         self.docs = OrderedDict()  # uri_key -> {uri, version, hash, text, last_used}, least recent first
@@ -945,11 +952,10 @@ class LspManager:
         with self._lock:
             s = self._servers.setdefault((spec.language, _key(root)), _Server(spec, root))
             self._check_crash(s)
-            launch = s.state == "stopped"
-            if launch:
+            if s.state == "stopped":
                 s.state, s.reason = "starting", None
-        if launch:
-            self._launch(s)
+                s.launches += 1
+                threading.Thread(target=self._launch, args=(s, s.launches), daemon=True).start()
         state = self._wait_ready(s, wait) if wait else self._state(s)
         s.last_used = self.clock()  # any use, ready or not, keeps the reaper off
         if state == "ready":
@@ -960,21 +966,25 @@ class LspManager:
         return None, {"status": "starting", **base, "state": state,
                       "progress": client.progress_text() if client else ""}
 
-    def _launch(self, s):
-        """Resolve the command (off the lock: the SDK check runs dotnet), then initialize in the background."""
+    def _launch(self, s, launch):
+        """On its own thread: resolve the command (the SDK check runs dotnet), then start the client.
+        A resolution error leaves s unavailable, a start error failed, each with a reason."""
         spec, root = s.spec, s.root
-        argv, reason = resolve_command(spec, self.overrides)
-        init = json.loads(json.dumps(spec.initialization_options))  # a copy per server
-        if argv and spec.language == "typescript":
-            ts, reason = resolve_tsserver(root, self.tsserver)
-            init.setdefault("tsserver", {})["path"] = ts
-        if argv and not reason and spec.language == "csharp":
-            _, reason = check_dotnet_sdk(root, self.run)
-            solution = find_solution(root)
-            if solution:
-                argv += ["--solution", str(solution)]
+        try:
+            argv, reason = resolve_command(spec, self.overrides)
+            init = json.loads(json.dumps(spec.initialization_options))  # a copy per server
+            if argv and spec.language == "typescript":
+                ts, reason = resolve_tsserver(root, self.tsserver)
+                init.setdefault("tsserver", {})["path"] = ts
+            if argv and not reason and spec.language == "csharp":
+                _, reason = check_dotnet_sdk(root, self.run)
+                solution = None if reason else find_solution(root)
+                if solution:
+                    argv += ["--solution", str(solution)]
+        except Exception as e:  # noqa: BLE001 - e.g. an unreadable root: the server must not stay starting
+            reason = f"{type(e).__name__}: {e}"
         with self._lock:
-            if s.state != "starting" or s.client is not None:
+            if s.state != "starting" or s.launches != launch:
                 return  # stopped meanwhile
             if reason:
                 s.state, s.reason = "unavailable", reason
@@ -983,22 +993,31 @@ class LspManager:
                                initialization_options=init, clock=self.clock)
             s.client, s.started_at = client, self.clock()
             s.last_used = s.started_at
-        threading.Thread(target=self._boot, args=(s, client), daemon=True).start()
+        self._boot(s, client)
 
     def _boot(self, s, client):
         try:
             client.start(s.spec.startup_timeout)
-        except LspError as e:
+        except Exception as e:  # noqa: BLE001 - LspError, or a bad reply such as a non-dict initialize result
+            why = e.message if isinstance(e, LspError) else f"{type(e).__name__}: {e}"
             with self._lock:
                 if s.client is client:
                     s.client, s.state = None, "failed"
-                    s.reason, s.stderr = f"start failed: {e.message}", list(client.stderr)[-5:]
+                    s.reason, s.stderr = f"start failed: {why}", list(client.stderr)[-5:]
+            self._close_later(client)  # start() closes only on an LspError
             return
         with self._lock:
             if s.client is client:
                 s.state = "running"
                 return
-        client.close()  # stopped while it started
+        self._close_later(client)  # stopped while it started
+
+    def _close_later(self, client):
+        """client.close() on its own thread (it can take ~5 s); close_all waits for it."""
+        closer = threading.Thread(target=client.close, daemon=True)
+        closer.start()
+        with self._lock:
+            self._closers = [t for t in self._closers if t.is_alive()] + [closer]
 
     def _state(self, s):
         """ready, or loading while a progress token is open (until ready_timeout after the start)."""
@@ -1042,9 +1061,7 @@ class LspManager:
         client, s.client, s.state = s.client, None, state
         s.docs.clear()
         if client is not None:
-            closer = threading.Thread(target=client.close, daemon=True)
-            closer.start()
-            self._closers = [t for t in self._closers if t.is_alive()] + [closer]
+            self._close_later(client)
 
     def _reaper(self, every):
         while not self._closed.wait(every):

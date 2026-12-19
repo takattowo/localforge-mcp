@@ -751,14 +751,14 @@ def test_unavailable_without_a_spec_or_a_command(manager, tmp_path):
     m = manager({"python": missing_spec()})
     r = m.ensure(touch(tmp_path / "notes.xyz", ""))
     assert r["status"] == "unavailable" and "no language server for .xyz" in r["reason"]
-    r = m.ensure(touch(tmp_path / "a.py"))
+    r = settled(m, touch(tmp_path / "a.py"))
     assert (r["status"], r["state"], r["language"]) == ("unavailable", "unavailable", "python")
     assert "no-such-langserver-xyz" in r["reason"]
     assert m.ensure(tmp_path / "a.py")["reason"] == r["reason"]  # kept until restart
 
 
 def test_typescript_without_tsserver_is_unavailable(manager, tmp_path):
-    r = manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}).ensure(touch(tmp_path / "a.ts"))
+    r = settled(manager({"typescript": fake_spec(tmp_path, "typescript", [".ts"])}), touch(tmp_path / "a.ts"))
     assert r["status"] == "unavailable" and "tsserver" in r["reason"]
     assert not logged(tmp_path, "initialize")
 
@@ -783,7 +783,7 @@ def test_csharp_opt_in_sdk_check_and_solution(manager, tmp_path):
     r = manager({"csharp": spec}).ensure(f)
     assert r["status"] == "unavailable" and "opt_in" in r["reason"]
     touch(repo / "global.json", '{"sdk": {"version": "10.0.100"}}')
-    r = manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=lambda argv: "8.0.100 [sdk]\n").ensure(f)
+    r = settled(manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=lambda argv: "8.0.100 [sdk]\n"), f)
     assert r["status"] == "unavailable" and "10.0.100" in r["reason"] and "8.0.100" in r["reason"]
     ok(manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=lambda argv: "10.0.102 [sdk]\n"), f)
     assert [e["argv"] for e in read_log(tmp_path) if "argv" in e] == [["--solution", real(sln)]]
@@ -797,6 +797,67 @@ def test_lazy_start_then_wait_until_ready(manager, tmp_path):
     assert (r["status"], r["state"]) == ("starting", "starting") and time.monotonic() - started < 0.2
     assert m.ensure(f, wait=5)["status"] == "ok"
     assert len(logged(tmp_path, "initialize")) == 1
+
+
+def csharp_repo(tmp_path):
+    spec = fake_spec(tmp_path, "csharp", [".cs"], ["*.sln"])
+    spec.opt_in = True
+    repo = tmp_path / "repo"
+    touch(repo / "App.sln", "")
+    return spec, repo, touch(repo / "src" / "A.cs", "class A {}\n")
+
+
+def settled(m, f):
+    wait_until(lambda: m.ensure(f)["status"] != "starting", 15)
+    return m.ensure(f)
+
+
+def test_a_resolution_error_is_unavailable_with_a_reason(manager, tmp_path, monkeypatch):
+    spec, repo, f = csharp_repo(tmp_path)
+
+    def unreadable(root):
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(lsp, "find_solution", unreadable)
+    m = manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=lambda argv: "10.0.102 [sdk]\n")
+    r = settled(m, f)
+    assert (r["state"], r["reason"]) == ("unavailable", "PermissionError: [Errno 13] Access is denied")
+
+
+def test_the_first_csharp_op_returns_starting_while_the_sdk_check_runs(manager, tmp_path):
+    spec, repo, f = csharp_repo(tmp_path)
+
+    def slow_run(argv):
+        time.sleep(1)
+        return "10.0.102 [sdk]\n"
+    m = manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=slow_run)
+    started = time.monotonic()
+    assert m.ensure(f)["status"] == "starting" and time.monotonic() - started < 0.5
+    ok(m, f)
+
+
+def test_start_errors_are_failed_with_a_reason_and_close_the_client(manager, tmp_path, monkeypatch):
+    f = touch(tmp_path / "a.py")
+    r = settled(manager({"python": fake_spec(tmp_path, errors={"initialize": {"code": -32603, "message": "no"}})}), f)
+    assert r["state"] == "failed" and r["reason"].startswith("start failed: initialize: no")
+
+    def bad_spawn(argv, cwd, env):
+        raise ValueError("embedded null character")
+    r = settled(manager({"python": fake_spec(tmp_path)}, spawn=bad_spawn), f)
+    assert r["state"] == "failed" and "cannot start" in r["reason"] and "embedded null character" in r["reason"]
+    procs = []
+
+    def spawn(argv, cwd, env):
+        proc, kill_tree = lsp.default_spawn(argv, cwd, env)
+        procs.append(proc)
+        return proc, kill_tree
+
+    def broken_start(self, timeout=15):
+        self.connect()
+        raise RuntimeError("boom")
+    monkeypatch.setattr(lsp.LspClient, "start", broken_start)
+    r = settled(manager({"python": fake_spec(tmp_path)}, spawn=spawn), f)
+    assert (r["state"], r["reason"]) == ("failed", "start failed: RuntimeError: boom")
+    wait_until(lambda: procs and procs[0].poll() is not None, 10)  # closed, not left running
 
 
 def test_loading_while_a_token_is_open_then_ready_after_ready_timeout(manager, tmp_path):
@@ -1372,7 +1433,8 @@ def test_check_edit_unavailable(manager, tmp_path):
     m = manager({"python": missing_spec()})
     r = m.check_edit(touch(tmp_path / "notes.xyz", ""), "", "x")
     assert r["status"] == "unavailable" and "no language server" in r["reason"]
-    r = m.check_edit(touch(tmp_path / "a.py"), "", "x")
+    settled(m, touch(tmp_path / "a.py"))  # the command is resolved on the launch thread
+    r = m.check_edit(tmp_path / "a.py", "", "x")
     assert r["status"] == "unavailable" and "no-such-langserver-xyz" in r["reason"]
 
 
