@@ -6179,3 +6179,52 @@ def test_process_read_lines_keeps_an_unfinished_line_until_it_ends(tmp_path):
         assert [line["text"] for line in rest["lines"]] == ["next"] and rest["more"] is False, rest
     finally:
         server.processes.stop(pid, True)
+
+
+def test_process_read_lines_puts_an_unfinished_last_line_where_it_arrived(tmp_path):
+    server = make(tmp_path)
+    # stdout's unfinished line comes before stderr's line, then both streams close.
+    code = ("import sys, time; sys.stdout.write('abc'); sys.stdout.flush(); time.sleep(0.5); "
+            "sys.stderr.write('x\\n'); sys.stderr.flush()")
+    pid = server.processes.start([sys.executable, "-c", code])["process_id"]
+    assert server.processes.wait(pid, wait_ms=20000)["state"] == "exited"
+    page = server.call("process", {"action": "read", "process_id": pid, "max_lines": 10})
+    assert [(line["stream"], line["text"]) for line in page["lines"]] == [("stdout", "abc"), ("stderr", "x")], page
+    # Cut right after it, the next page goes on with the line that came after.
+    first = server.call("process", {"action": "read", "process_id": pid, "max_lines": 1})
+    assert [line["text"] for line in first["lines"]] == ["abc"] and first["more"] is True, first
+    rest = server.call("process", {"action": "read", "process_id": pid, "after": first["next_after"], "max_lines": 10})
+    assert [line["text"] for line in rest["lines"]] == ["x"] and rest["more"] is False, rest
+
+
+def test_process_plain_read_goes_on_from_a_lines_or_wait_cursor(tmp_path):
+    server = make(tmp_path)
+    # One write, so most likely one chunk.
+    pid = server.processes.start([sys.executable, "-c", (
+        "import sys; sys.stdout.write(''.join(f'row {n}\\n' for n in range(5)))")])["process_id"]
+    assert server.processes.wait(pid, wait_ms=20000)["state"] == "exited"
+    page = server.call("process", {"action": "read", "process_id": pid, "max_lines": 2})
+    assert [line["text"] for line in page["lines"]] == ["row 0", "row 1"] and page["more"] is True, page
+    plain = server.call("process", {"action": "read", "process_id": pid, "after": page["next_after"]})
+    assert plain["stdout"].replace("\r\n", "\n") == "row 2\nrow 3\nrow 4\n", plain
+    # From a wait match, a plain read goes on with the line after it.
+    pid = server.processes.start([sys.executable, "-c", (
+        "import sys, time; sys.stdout.write('Compiled\\nTests passed\\n'); sys.stdout.flush(); time.sleep(30)")])["process_id"]
+    try:
+        first = server.processes.wait(pid, pattern="Compiled", wait_ms=20000)
+        assert first["reason"] == "matched", first
+        rest = server.processes.read(pid, after=first["next_after"])
+        assert rest["stdout"].replace("\r\n", "\n") == "Tests passed\n", rest
+    finally:
+        server.processes.stop(pid, True)
+    # An unfinished line a plain read showed does not come again after a wait that matched nothing.
+    pid = server.processes.start([sys.executable, "-c", (
+        "import sys, time; sys.stdout.write('abc'); sys.stdout.flush(); time.sleep(30)")])["process_id"]
+    try:
+        shown = server.processes.read(pid, wait_ms=10000)
+        assert shown["stdout"] == "abc", shown
+        idle = server.processes.wait(pid, pattern="never", after=shown["next_after"], wait_ms=300)
+        assert idle["reason"] == "timeout", idle
+        assert server.processes.read(pid, after=idle["next_after"])["stdout"] == ""
+    finally:
+        server.processes.stop(pid, True)
