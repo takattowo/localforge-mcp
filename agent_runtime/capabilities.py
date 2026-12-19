@@ -2383,23 +2383,27 @@ class Capabilities:
         """multi_search's ranges: every match as [line - pad, end + pad], merged per file when
         they overlap or are at most gap lines apart, ranked by how many searches hit them, then
         hits, path and start. Entries keep only their counts and errors."""
-        spans = {}
+        spans, names = {}, {}
         for entry in results:
+            # Keyed by real path: one relative path from two cwds is two files, two spellings of one file one.
+            base = self._call_cwd(specs[entry["index"]].get("cwd")) if entry.get("results") else None
             for found in entry.get("results") or []:
+                file = Path(base, found["path"]).resolve()
+                names.setdefault(file, found["path"])
                 for match in found.get("matches") or []:
                     first, last = max(1, match["line"] - pad), match.get("end_line", match["line"]) + pad
-                    spans.setdefault(found["path"], []).append((first, last, entry["index"]))
+                    spans.setdefault(file, []).append((first, last, entry["index"]))
         merged = []
-        for path, items in spans.items():
+        for file, items in spans.items():
             items.sort()
             for first, last, index in items:
                 # first - end - 1 lines lie between them: adjacent ranges merge even with range_gap 0.
-                if merged and merged[-1]["path"] == path and first - merged[-1]["end"] - 1 <= gap:
+                if merged and merged[-1]["file"] == file and first - merged[-1]["end"] - 1 <= gap:
                     merged[-1]["end"] = max(merged[-1]["end"], last)
                     merged[-1]["hits"] += 1
                     merged[-1]["searches"].add(index)
                 else:
-                    merged.append({"path": path, "start": first, "end": last, "hits": 1, "searches": {index}})
+                    merged.append({"path": names[file], "start": first, "end": last, "hits": 1, "searches": {index}, "file": file})
         merged.sort(key=lambda r: (-len(r["searches"]), -r["hits"], r["path"], r["start"]))
         labels = [entry["label"] for entry in results]
         for r in merged:
@@ -2410,22 +2414,22 @@ class Capabilities:
         if with_text:
             left, files = RANGE_TEXT_CHARS, {}
             for r in out["ranges"]:
-                if r["path"] not in files:
-                    spec = specs[next(i for i, entry in enumerate(results) if r["path"] in
-                                      {found["path"] for found in entry.get("results") or []})]
+                if r["file"] not in files:
                     try:
-                        raw = Path(self._call_cwd(spec.get("cwd")), r["path"]).read_bytes().decode("utf-8", "replace")
+                        raw = r["file"].read_bytes().decode("utf-8", "replace")
                         # LF only, like the search engines; a final LF ends the last line.
-                        files[r["path"]] = [line.rstrip("\r") for line in raw.split("\n")][:-1 if raw.endswith("\n") else None]
+                        files[r["file"]] = [line.rstrip("\r") for line in raw.split("\n")][:-1 if raw.endswith("\n") else None]
                     except OSError:
-                        files[r["path"]] = []
-                lines = files[r["path"]]
+                        files[r["file"]] = []
+                lines = files[r["file"]]
                 text = "\n".join(f"{n}\t{_cap_line(lines[n - 1])}" for n in range(r["start"], min(r["end"], len(lines)) + 1))
                 if len(text) > left:
                     self._noted(out, f"range_text stops at {RANGE_TEXT_CHARS} characters: the ranges from "
                                      f"{r['path']}:{r['start']} on come without text; read them with filesystem read.")
                     break
                 r["text"], left = text, left - len(text)
+        for r in out["ranges"]:
+            del r["file"]
         return out
 
     @staticmethod

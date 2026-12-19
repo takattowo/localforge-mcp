@@ -138,6 +138,23 @@ def test_multiline_match_is_a_block_of_consecutive_lines(tmp_path, request, engi
     assert server.call("search", {**args, "count": True})["total"] == 2
 
 
+def test_ranges_key_files_by_their_real_path(tmp_path):
+    # require_absolute_paths is off here, so each entry's paths are relative to its own cwd.
+    server = make(tmp_path)
+    for name in ("one", "two"):
+        (tmp_path / name / "src").mkdir(parents=True)
+        (tmp_path / name / "src" / "a.py").write_text(f"alpha {name}\n")
+    args = {"ranges": True, "range_text": True, "range_pad": 0}
+    two = server.call("multi_search", {**args, "searches": [
+        {"query": "alpha", "cwd": str(tmp_path / "one")}, {"query": "alpha", "cwd": str(tmp_path / "two")}]})
+    assert sorted((Path(r["path"]).as_posix(), r["searches"], r["text"]) for r in two["ranges"]) == [
+        ("src/a.py", [0], "1\talpha one"), ("src/a.py", [1], "1\talpha two")]
+    # One file under two spellings is one range, spelled as the first entry that hit it.
+    one = server.call("multi_search", {**args, "searches": [
+        {"query": "alpha", "cwd": str(tmp_path / "one")}, {"query": "alpha", "cwd": str(tmp_path / "one" / "src")}]})
+    assert [(Path(r["path"]).as_posix(), r["hits"], r["searches"]) for r in one["ranges"]] == [("src/a.py", 2, [0, 1])]
+
+
 @ENGINES
 def test_multiline_pages_with_offset(tmp_path, request, engine):
     pick(request, engine)
