@@ -717,6 +717,36 @@ def _locations(result, line_of):
     return {"locations": places[:MAX_LOCATIONS], "total": len(places), "truncated": len(places) > MAX_LOCATIONS}
 
 
+SYMBOL_KINDS = ("file module namespace package class method property field constructor enum interface function "
+                "variable constant string number boolean array object key null enum_member struct event operator "
+                "type_parameter").split()
+
+
+def _kind(number):
+    return SYMBOL_KINDS[number - 1] if isinstance(number, int) and 1 <= number <= len(SYMBOL_KINDS) else str(number)
+
+
+def _hover_text(contents):
+    """MarkupContent, MarkedString or a list of them as plain text, code fences dropped, at most 2000 chars."""
+    parts = contents if isinstance(contents, list) else [contents]
+    texts = [p if isinstance(p, str) else (p or {}).get("value") or "" for p in parts]
+    text = "\n\n".join(t.strip() for t in texts if t.strip())
+    return re.sub(r"^[ \t]*```.*(\n|$)", "", text, flags=re.M).strip()[:2000]
+
+
+def _flatten(symbols, depth=0, out=None):
+    """DocumentSymbol trees (depth first) or SymbolInformation lists as one list, lines 1-based."""
+    out = [] if out is None else out
+    for sym in symbols or []:
+        where = sym.get("range") or (sym.get("location") or {}).get("range") or {}
+        out.append({"depth": depth, "name": sym.get("name"), "kind": _kind(sym.get("kind")),
+                    "detail": sym.get("detail") or sym.get("containerName") or "",
+                    "line": (where.get("start") or {}).get("line", 0) + 1,
+                    "end_line": (where.get("end") or {}).get("line", 0) + 1})
+        _flatten(sym.get("children"), depth + 1, out)
+    return out
+
+
 def _key(path):
     return uri_key(path_to_uri(path))
 
@@ -786,9 +816,9 @@ class LspManager:
         s, early = self._acquire(path, wait)
         return early or {"status": "ok", "language": s.language, "root": str(s.root), "state": "ready"}
 
-    def _acquire(self, path, wait=0):
-        """(server, None) once it is ready, else (None, a starting or unavailable result)."""
-        spec, root = self.route(path)
+    def _acquire(self, path, wait=0, target=None):
+        """(server, None) once path's (or target's (spec, root)) server is ready, else (None, a result)."""
+        spec, root = target or self.route(path)
         if spec is None:
             return None, {"status": "unavailable", "language": None, "root": None, "state": "unavailable",
                           "reason": root}
@@ -1007,9 +1037,9 @@ class LspManager:
             s.docs.move_to_end(key)
             return doc["version"]
 
-    def _run(self, path, wait, text, work):
-        """Get path's ready server, then work(server, text) -> result fields; server errors become a status."""
-        s, early = self._acquire(path, wait)
+    def _run(self, path, wait, text, work, target=None):
+        """Get path's (or target's) ready server, then work(server, text) -> result fields; errors become a status."""
+        s, early = self._acquire(path, wait, target)
         if early:
             return early
         result = {"status": "ok", "language": s.language, "root": str(s.root)}
@@ -1017,7 +1047,7 @@ class LspManager:
             result.update(work(s, text))
         except LspError as e:
             if e.kind == "dead":  # restart once, or failed: see _check_crash
-                _, early = self._acquire(path)
+                _, early = self._acquire(path, 0, target)
                 return early or {**result, "status": "error", "message": e.message}
             result.update(status="timeout" if e.kind == "timeout" else "error", message=e.message)
         s.last_used = self.clock()
@@ -1042,17 +1072,51 @@ class LspManager:
             return shape(self._request(s, method, {"textDocument": {"uri": path_to_uri(path)}, **params}))
         return self._run(path, wait, text, work)
 
-    def _locate(self, method, path, line, symbol, column, occurrence, wait, **extra):
+    def _at(self, method, path, line, symbol, column, occurrence, wait, shape=None, **extra):
+        """method at a position; shape(reply) makes the result fields, locations by default."""
         text = self._read(path)
         params = {"position": _position(text, line, symbol, column, occurrence), **extra}
-        return self._query(path, wait, text, method, params, lambda reply: _locations(reply, _line_reader()))
+        shape = shape or (lambda reply: _locations(reply, _line_reader()))
+        return self._query(path, wait, text, method, params, shape)
 
     def definition(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
-        return self._locate("textDocument/definition", path, line, symbol, column, occurrence, wait)
+        return self._at("textDocument/definition", path, line, symbol, column, occurrence, wait)
 
     def implementations(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
-        return self._locate("textDocument/implementation", path, line, symbol, column, occurrence, wait)
+        return self._at("textDocument/implementation", path, line, symbol, column, occurrence, wait)
 
     def references(self, path, line, *, symbol=None, column=None, occurrence=1, include_declaration=False, wait=0):
-        return self._locate("textDocument/references", path, line, symbol, column, occurrence, wait,
-                            context={"includeDeclaration": include_declaration})
+        return self._at("textDocument/references", path, line, symbol, column, occurrence, wait,
+                        context={"includeDeclaration": include_declaration})
+
+    def hover(self, path, line, *, symbol=None, column=None, occurrence=1, wait=0):
+        return self._at("textDocument/hover", path, line, symbol, column, occurrence, wait,
+                        lambda reply: {"text": _hover_text((reply or {}).get("contents"))})
+
+    def symbols(self, path, wait=0):
+        return self._query(path, wait, self._read(path), "textDocument/documentSymbol", {},
+                           lambda reply: {"symbols": _flatten(reply)})
+
+    def workspace_symbols(self, query, *, path=None, root=None, language=None, wait=0):
+        """workspace/symbol on path's server, or on language's server for root."""
+        if path is None:
+            if root is None or language not in self.specs:
+                raise LspInputError("workspace_symbols needs a file path, or a root and a language: "
+                                    + ", ".join(self.specs))
+            target, text = (self.specs[language], Path(root).resolve()), None
+        else:
+            target, text = None, self._read(path)
+
+        def work(s, text):
+            if path is not None:
+                self._push(s, path, text, True)  # tsserver only searches projects with an open file
+            line_of = _line_reader()
+            found = []
+            for sym in self._request(s, "workspace/symbol", {"query": query}) or []:
+                where = sym.get("location") or {}
+                # shortcut: a WorkspaceSymbol without a range shows line 1; resolve it if that matters.
+                found.append({"name": sym.get("name"), "kind": _kind(sym.get("kind")),
+                              "container": sym.get("containerName") or "",
+                              **_place(where.get("uri", ""), (where.get("range") or {}).get("start") or {}, line_of)})
+            return {"symbols": found[:MAX_LOCATIONS], "total": len(found), "truncated": len(found) > MAX_LOCATIONS}
+        return self._run(path, wait, text, work, target)

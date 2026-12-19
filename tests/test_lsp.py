@@ -822,3 +822,60 @@ def test_slow_reply_is_a_timeout_status(manager, tmp_path):
     ok(m, a)
     r = m.definition(a, 1, symbol="foo")
     assert r["status"] == "timeout" and "definition" in r["message"]
+
+
+def test_hover_shapes_as_plain_text(manager, tmp_path):
+    shapes = [
+        {"contents": {"kind": "markdown", "value": "```python\ndef foo() -> int\n```\n---\nDocs"}},
+        {"contents": "plain"},
+        {"contents": {"language": "python", "value": "x: int"}},
+        {"contents": [{"language": "python", "value": "a"}, "b"]},
+        None,
+        {"contents": "y" * 3000}]
+    m = manager({"python": fake_spec(tmp_path, sequences={"textDocument/hover": shapes})})
+    a = touch(tmp_path / "a.py", "foo\n")
+    ok(m, a)
+    texts = [m.hover(a, 1, symbol="foo")["text"] for _ in shapes]
+    assert texts[:5] == ["def foo() -> int\n---\nDocs", "plain", "x: int", "a\n\nb", ""]
+    assert texts[5] == "y" * 2000
+
+
+def span(start, end):
+    return {"start": {"line": start, "character": 0}, "end": {"line": end, "character": 0}}
+
+
+def test_symbols_flatten_tree_and_symbol_information(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "class A:\n    def m(self): pass\nx = 1\n")
+    tree = [{"name": "A", "kind": 5, "detail": "class A", "range": span(0, 1), "selectionRange": rng(0, 6),
+             "children": [{"name": "m", "kind": 6, "range": span(1, 1), "selectionRange": rng(1, 8)}]},
+            {"name": "x", "kind": 13, "range": span(2, 2), "selectionRange": rng(2, 0)}]
+    flat = [{"name": "x", "kind": 14, "containerName": "A", "location": {"uri": lsp.path_to_uri(a), "range": span(2, 2)}}]
+    m = manager({"python": fake_spec(tmp_path, sequences={"textDocument/documentSymbol": [tree, flat]})})
+    ok(m, a)
+    assert m.symbols(a)["symbols"] == [
+        {"depth": 0, "name": "A", "kind": "class", "detail": "class A", "line": 1, "end_line": 2},
+        {"depth": 1, "name": "m", "kind": "method", "detail": "", "line": 2, "end_line": 2},
+        {"depth": 0, "name": "x", "kind": "variable", "detail": "", "line": 3, "end_line": 3}]
+    assert m.symbols(a)["symbols"] == [
+        {"depth": 0, "name": "x", "kind": "constant", "detail": "A", "line": 3, "end_line": 3}]
+
+
+def test_workspace_symbols_by_file_or_root(manager, tmp_path):
+    a = touch(tmp_path / "a.py", "foo\n")
+    b = touch(tmp_path / "b.py", "x\ndef foo(): pass\n")
+    found = [{"name": "foo", "kind": 12, "containerName": "b",
+              "location": {"uri": lsp.path_to_uri(b), "range": rng(1, 4)}},
+             {"name": "foo2", "kind": 12, "location": {"uri": lsp.path_to_uri(b)}}]  # a WorkspaceSymbol, no range
+    m = manager({"python": fake_spec(tmp_path, responses={"workspace/symbol": found})})
+    ok(m, a)
+    r = m.workspace_symbols("foo", path=a)
+    assert r["symbols"] == [
+        {"name": "foo", "kind": "function", "container": "b", "path": real(b), "line": 2, "column": 5,
+         "preview": "def foo(): pass"},
+        {"name": "foo2", "kind": "function", "container": "", "path": real(b), "line": 1, "column": 1,
+         "preview": "x"}]
+    assert (r["total"], r["truncated"]) == (2, False)
+    assert logged(tmp_path, "workspace/symbol")[0]["params"] == {"query": "foo"}
+    assert m.workspace_symbols("foo", root=tmp_path, language="python")["total"] == 2
+    with pytest.raises(lsp.LspInputError, match="root"):
+        m.workspace_symbols("foo")
