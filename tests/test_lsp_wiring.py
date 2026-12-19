@@ -196,6 +196,62 @@ def test_results_in_denied_paths_are_left_out_and_outside_the_roots_lose_their_p
 
 
 @pytest.mark.lsp
+def test_calls_are_screened_by_the_entry_path_and_keep_their_call_path(lsp_server, tmp_path):
+    ws = tmp_path / "ws"
+    f = tl.touch(ws / "a.py", "def foo():\n    return foo\n")
+    secret = tl.touch(ws / "secrets" / "s.py", "PASSWORD = foo\n")
+    lib = tl.touch(tmp_path / "lib" / "lib.py", "def helper(): pass\n")
+
+    def item(path, name):
+        return {"name": name, "kind": 12, "uri": lsp.path_to_uri(path), "range": tl.rng(0, 0, 3),
+                "selectionRange": tl.rng(0, 0, 3)}
+    call = {"fromRanges": [tl.rng(1, 4)]}
+    spec = tl.fake_spec(tmp_path, responses={
+        "textDocument/prepareCallHierarchy": [item(f, "foo")],
+        "callHierarchy/incomingCalls": [{"from": item(f, "caller"), **call}, {"from": item(secret, "hidden"), **call}],
+        "callHierarchy/outgoingCalls": [{"to": item(lib, "helper"), **call}, {"to": item(secret, "hidden"), **call}]})
+    server, _ = lsp_server(spec, denied_paths=[str(ws / "secrets")])
+    args = {"action": "calls", "path": str(f), "line": 1, "symbol": "foo", "wait": 15}
+    r = server.call("lsp", {**args, "direction": "incoming"})
+    [kept] = r["calls"]
+    assert (kept["name"], Path(kept["path"]).name, kept["call_path"]) == ("caller", "a.py", kept["path"])
+    assert kept["preview"] == "def foo():" and kept["call_lines"] == [2]
+    assert r["omitted"] == 1 and "1 result in denied paths left out" in r["note"] and "PASSWORD" not in json.dumps(r)
+    r = server.call("lsp", {**args, "direction": "outgoing"})
+    [kept] = r["calls"]  # the callee outside the read roots keeps its place, not its preview; call_path is the queried file
+    assert (kept["name"], Path(kept["path"]).name, kept["preview"]) == ("helper", "lib.py", None)
+    assert Path(kept["call_path"]).resolve() == f.resolve() and kept["call_lines"] == [2] and r["omitted"] == 1
+
+
+@pytest.mark.lsp
+def test_location_links_and_workspace_symbols_are_screened_too(lsp_server, tmp_path):
+    ws = tmp_path / "ws"
+    f = tl.touch(ws / "a.py", "def foo():\n    return foo\n")
+    secret = tl.touch(ws / "secrets" / "s.py", "PASSWORD = foo\n")
+
+    def link(path):
+        return {"targetUri": lsp.path_to_uri(path), "targetRange": tl.rng(0, 0, 14), "targetSelectionRange": tl.rng(0, 4, 7)}
+    symbols = [{"name": "foo", "kind": 12, "containerName": "mod", "location": {"uri": lsp.path_to_uri(f)}},  # no range
+               {"name": "hidden", "kind": 12, "containerName": "vault", "location": {"uri": lsp.path_to_uri(secret)}}]
+    spec = tl.fake_spec(tmp_path, responses={"textDocument/definition": [link(f), link(secret)], "workspace/symbol": symbols})
+    server, _ = lsp_server(spec, denied_paths=[str(ws / "secrets")])
+    r = server.call("lsp", {"action": "definition", "path": str(f), "line": 1, "symbol": "foo", "wait": 15})
+    [place] = r["locations"]
+    assert (Path(place["path"]).name, place["line"], place["column"], place["preview"]) == ("a.py", 1, 5, "def foo():")
+    assert r["omitted"] == 1 and "PASSWORD" not in json.dumps(r)
+    r = server.call("lsp", {"action": "workspace_symbols", "query": "foo", "path": str(f)})
+    [sym] = r["symbols"]
+    assert (sym["name"], sym["container"], sym["line"], sym["column"]) == ("foo", "mod", 1, 1)  # no range: line 1
+    assert r["omitted"] == 1 and "vault" not in json.dumps(r)
+
+
+@pytest.mark.parametrize("raw, text", [(b"x = 1\n", True), (b"x = 1\x00\n", False), (b"\xff\xfex\x00", False),
+                                       (b"\xfe\xff\x00x", False), (b"#" * 9000 + b"\x00", True)])
+def test_text_is_false_for_utf16_and_nul_in_the_first_8_kb(raw, text):
+    assert lsp_bridge._text(raw) is text  # the manager reads UTF-8; a NUL after 8 KB is what _refuse_binary lets through
+
+
+@pytest.mark.lsp
 def test_lsp_input_errors_are_invalid_arguments(lsp_server):
     server, ws = lsp_server()
     f = tl.touch(ws / "a.py")
@@ -337,16 +393,17 @@ def test_apply_patch_puts_a_block_on_each_file(lsp_server):
 
 
 @pytest.mark.lsp
-def test_apply_patch_checks_within_one_budget_then_skips_the_rest(lsp_server, tmp_path):
+def test_apply_patch_checks_within_one_budget_then_skips_the_rest(lsp_server, tmp_path, monkeypatch):
     server, ws = lsp_server(tl.lint_spec(tmp_path, wait=1, extra={"delays": {"textDocument/diagnostic": 30}}))
     files = [tl.touch(ws / f"m{n}.py", "x = 1\n") for n in range(8)]
     started(server, files[0])
+    m, asked = server.cap.lsp.existing(), []
+    real_check = m.check_edit
+    monkeypatch.setattr(m, "check_edit", lambda path, *a, **k: asked.append(path) or real_check(path, *a, **k))
     patch = "".join(f"--- a/{f.name}\n+++ b/{f.name}\n@@ -1 +1 @@\n-x = 1\n+x = 2\n" for f in files)
-    begun = time.monotonic()
     r = server.call("filesystem", {"action": "apply_patch", "path": str(ws), "patch": patch})
-    took = time.monotonic() - begun
     blocks = [f["lsp"] for f in r["files"]]
-    assert took < 2 * 1 + 1.5, took  # 2 x edit_wait plus slack, not 8 x
+    assert len(asked) == 1  # the server never answered the first: the other 7 were not asked, not 8 x the wait
     assert blocks[0]["status"] == "timeout" and blocks[1:] == [{"status": "skipped"}] * 7
     assert "edit checks skipped for 7 files (time budget); call lsp diagnostics for them" in r["note"]
 
@@ -596,13 +653,15 @@ def test_a_tree_of_empty_folders_stops_the_walk_at_the_entry_cap(lsp_server, mon
 def test_no_walk_without_a_manager_and_no_failure_from_one(lsp_server, monkeypatch):
     server, ws = lsp_server()
     tl.touch(ws / "pkg" / "a.py")
-    monkeypatch.setattr(lsp_bridge, "WALK_SECONDS", None)  # the walk's first step raises
-    fs(server, "delete", ws / "pkg", recursive=True)  # no manager yet: nothing is walked
-    assert server.cap.lsp.existing() is None and not (ws / "pkg").exists()
-    m = server.cap.lsp.manager()
-    tl.touch(ws / "pkg" / "a.py")
-    r = fs(server, "delete", ws / "pkg", recursive=True)
-    assert r["lsp"]["status"] == "error" and "TypeError" in r["lsp"]["message"] and not (ws / "pkg").exists()
+    with monkeypatch.context() as broken:
+        broken.setattr(server.cap.lsp, "_extensions", None)  # the walk's first file test raises
+        r = fs(server, "delete", ws / "pkg", recursive=True)  # no manager yet: nothing is walked
+        assert "lsp" not in r
+        assert server.cap.lsp.existing() is None and not (ws / "pkg").exists()
+        m = server.cap.lsp.manager()
+        tl.touch(ws / "pkg" / "a.py")
+        r = fs(server, "delete", ws / "pkg", recursive=True)
+        assert r["lsp"]["status"] == "error" and "TypeError" in r["lsp"]["message"] and not (ws / "pkg").exists()
     monkeypatch.setattr(m, "files_changed", lambda changes: 1 / 0)
     r = fs(server, "move", tl.touch(ws / "a.py"), destination=str(ws / "b.py"))
     assert r["lsp"]["status"] == "error" and (ws / "b.py").exists()
