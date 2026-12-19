@@ -191,7 +191,8 @@ class LspBridge:
 
     def after_edit(self, path, before, check=True):
         """After a write, inside its path lock: tell the servers (files_changed), then check the edit, or sync an
-        open file that gets no check (check false too). Returns the edit result's lsp block, or None. Never
+        open file that gets no check (check false too). Returns the edit result's lsp block, or None; with check
+        false {status: skipped} when a check would have run (no UTF-16, NUL, over-size or unread file). Never
         raises: a failure is a status error block."""
         if before is None:
             return None
@@ -202,14 +203,14 @@ class LspBridge:
                 return None
             m.files_changed([(path, 2 if existed else 1)])
             new = None
-            if check and self.cfg.lsp_check_edits and old is not None and Path(path).stat().st_size <= lsp.MAX_FILE_BYTES:
+            if self.cfg.lsp_check_edits and old is not None and Path(path).stat().st_size <= lsp.MAX_FILE_BYTES:
                 new = Path(path).read_bytes()
                 if not _text(old) or not _text(new):  # the manager reads UTF-8: no check, a sync if open
                     new = None
-            if new is None:
+            if new is None or not check:
                 if m.document(path) is not None:
                     m.sync(path)  # over 5 MB it refuses and closes the doc instead
-                return None
+                return {"status": "skipped"} if new is not None else None
             # Decoded exactly as the manager reads files, so its cached baseline's hash matches.
             return self._block(m.check_edit(path, old.decode("utf-8-sig", "replace"),
                                             new.decode("utf-8-sig", "replace")))
@@ -231,8 +232,7 @@ class LspBridge:
                 stop = stop or isinstance(block, dict) and block.get("status") in SLOW
             else:
                 block = self.after_edit(path, before, check=False)
-                if block is None and self.cfg.lsp_check_edits and before[1] is not None:
-                    block, skipped = {"status": "skipped"}, skipped + 1
+                skipped += isinstance(block, dict) and block.get("status") == "skipped"
             blocks.append(block)
         note = (f"edit checks skipped for {skipped} file{'s' if skipped > 1 else ''} (time budget); "
                 "call lsp diagnostics for them") if skipped else None

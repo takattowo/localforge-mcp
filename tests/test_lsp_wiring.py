@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import test_lsp as tl
@@ -238,11 +239,12 @@ def test_lsp_needs_absolute_paths(lsp_server):
 def test_servers_get_the_environment_without_denied_variables(lsp_server, monkeypatch):
     server, ws = lsp_server()
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "not-for-servers")
+    monkeypatch.setenv("LF_TEST_TOKEN", "not-for-servers")  # a name glob (*TOKEN*), not a listed name
     envs, real_spawn = [], lsp.default_spawn
     monkeypatch.setattr(lsp, "default_spawn", lambda argv, cwd, env: envs.append(env) or real_spawn(argv, cwd, env))
     started(server, tl.touch(ws / "a.py"))
     assert envs and envs[0] is not None and "PATH" in {k.upper() for k in envs[0]}
-    assert "AWS_SECRET_ACCESS_KEY" not in {k.upper() for k in envs[0]}
+    assert not {"AWS_SECRET_ACCESS_KEY", "LF_TEST_TOKEN"} & {k.upper() for k in envs[0]}
 
 
 def started(server, path):
@@ -389,6 +391,44 @@ def test_a_utf16_file_gets_no_check(lsp_server):
     r = server.call("filesystem", {"action": "replace_text", "path": str(u), "old_text": "E1", "new_text": "E2",
                                    "encoding": "utf-16"})
     assert "lsp" not in r
+
+
+@pytest.mark.lsp
+def test_apply_patch_marks_only_files_that_would_have_been_checked_as_skipped(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    bridge = server.cap.lsp
+    started(server, tl.touch(ws / "a.py"))
+    bridge.specs["python"].edit_wait = 0  # the budget is spent before the first file
+    monkeypatch.setattr(lsp, "MAX_FILE_BYTES", 64)
+    files = {"text.py": b"x = 1\n", "u16.py": "x = 1\n".encode("utf-16"), "nul.py": b"x = 1\n\x00",
+             "big.py": b"x = 1\n" + b"#" * 100}
+    items = []
+    for name, data in files.items():
+        path = ws / name
+        path.write_bytes(data)
+        items.append((path, bridge.before(path)))
+        path.write_bytes(data + b"#")  # the edit
+    blocks, note = bridge.after_patch(items)
+    assert blocks == [{"status": "skipped"}, None, None, None]  # UTF-16, a NUL and over 5 MB were never checked
+    assert note == "edit checks skipped for 1 file (time budget); call lsp diagnostics for them"
+    assert bridge.after_edit(*items[0], check=False) == {"status": "skipped"}  # W-A's failure path ignores this
+
+
+@pytest.mark.lsp
+def test_apply_patch_skips_what_is_left_once_the_deadline_passes_after_ok_results(lsp_server, monkeypatch):
+    server, ws = lsp_server()
+    bridge = server.cap.lsp
+    a, b = tl.touch(ws / "a.py", "x = 1\n"), tl.touch(ws / "b.py", "y = 1\n")
+    started(server, a)
+    bridge.specs["python"].edit_wait = 1  # a deadline of 2 s on the clock below
+    items = [(p, bridge.before(p)) for p in (a, b)]
+    for p in (a, b):
+        p.write_text("z = 2\n")
+    ticks = iter([0, 1])  # the deadline, then the first file: inside it; every later reading is past it
+    monkeypatch.setattr(lsp_bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks, 9)))
+    blocks, note = bridge.after_patch(items)
+    assert blocks == ["ok", {"status": "skipped"}]
+    assert note == "edit checks skipped for 1 file (time budget); call lsp diagnostics for them"
 
 
 @pytest.mark.lsp
