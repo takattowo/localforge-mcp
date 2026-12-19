@@ -328,7 +328,7 @@ class CheckpointStore:
         try:
             info = blob.stat()
             whole = info.st_size == size and _hash_file(blob) == sha256
-        except FileNotFoundError:
+        except OSError:  # gone, or held by a save replacing it right now: _place_blob replaces it
             return None
         return (info.st_size, info.st_mtime_ns) if whole else None
 
