@@ -2016,6 +2016,34 @@ def test_a_held_document_is_not_closed_by_the_lru(manager, tmp_path):
     assert lsp.path_to_uri(a) not in [e["params"]["textDocument"]["uri"] for e in logged(tmp_path, "textDocument/didClose")]
 
 
+def server_of(m):
+    return next(iter(m._servers.values()))
+
+
+def test_a_deleted_open_file_is_closed_and_moves_the_epoch(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
+    m = manager({"python": fake_spec(tmp_path)})
+    ok(m, a)
+    m.sync(b)
+    epoch = server_of(m).epoch
+    b.unlink()
+    m.files_changed([(b, 3)])
+    assert m.document(b) is None and server_of(m).epoch > epoch  # files importing b see it gone
+    wait_until(lambda: logged(tmp_path, "textDocument/didClose"))
+
+
+def test_a_close_moves_the_epoch_only_for_text_the_disk_lacks(manager, tmp_path):
+    a, b = touch(tmp_path / "a.py"), touch(tmp_path / "b.py")
+    m = manager({"python": fake_spec(tmp_path)}, max_open=1)
+    ok(m, a)
+    m.set_text(a, "y = 2\n")
+    epoch = server_of(m).epoch
+    m.sync(b)  # the LRU closes a, whose text the disk never had
+    assert server_of(m).epoch == epoch + 1
+    m.sync(a)  # the LRU closes b, synced from disk
+    assert server_of(m).epoch == epoch + 1
+
+
 def test_diagnostics_waits_for_a_fresh_set_without_the_lock(manager, tmp_path):
     a = touch(tmp_path / "a.py", "E1\n")
     m = manager({"python": lint_spec(tmp_path, extra={"delays": {"textDocument/diagnostic": 30}})})

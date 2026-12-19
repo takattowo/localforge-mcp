@@ -1220,13 +1220,22 @@ class LspManager:
             return s.client if s is not None and s.state == "running" and not s.client.dead else None
 
     def files_changed(self, changes):
-        """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted."""
+        """Tell running servers about files changed on disk: [(path, kind)], kind 1 created, 2 changed, 3 deleted.
+        A deleted file open on a server is closed there first."""
         with self._lock:
             running = [(s, s.client) for s in self._servers.values() if s.client and s.state == "running"]
         for s, client in running:
             events = [{"uri": path_to_uri(p), "type": kind} for p, kind in changes if _inside(p, s.root)]
             if not events:
                 continue
+            for p, kind in changes:  # a deleted open doc: other files must stop resolving it
+                if kind == 3 and _inside(p, s.root):
+                    try:
+                        with self._hold(p, self.clock() + 2 * s.spec.edit_wait + 1), self._lock:
+                            if s.client is client and _key(p) in s.docs:
+                                self._close(s, client, _key(p), gone=True)
+                    except LspError:
+                        pass  # busy or dead: the next op on it fails to read it and closes it
             with self._lock:  # a change other files may see, as a didChange is
                 if s.client is not client:
                     continue  # restarted meanwhile: the new server reads the disk
@@ -1256,30 +1265,37 @@ class LspManager:
                         for s in self._servers.values():
                             if key in s.docs and s.client is not None:
                                 try:
-                                    self._close(s, s.client, key)
+                                    self._close(s, s.client, key, gone=True)
                                 except LspError:
                                     pass
             except LspError:
                 pass  # an edit check holds it: a later op closes it
             raise LspInputError(f"cannot read {path}: {e.strerror or e}") from None
 
-    def _close(self, s, client, key):
+    def _close(self, s, client, key, gone=False):
         """Under the lock: close key on client, keeping its last version so a reopen goes above it
-        (a late push from this session must not hide the new one's)."""
+        (a late push from this session must not hide the new one's). Closing a file that is gone, or text
+        the disk doesn't hold, changes what other files see: that moves the epoch."""
         doc = s.docs.pop(key)
         s.floor[key] = doc["version"]
         s.floor.move_to_end(key)
         while len(s.floor) > 4 * self.max_open:
             s.floor.popitem(last=False)
+        mark = {"at": self.clock(), "refreshed": client.diagnostics_refreshed, "seq": client.diagnostics_seq,
+                "epoch": s.epoch}
         client.close_document(doc["uri"])
+        if gone or not doc.get("on_disk"):
+            self._bump(s, mark)
 
     def _check_client(self, s, client):
         """Under the lock: client must still be s's running client, else LspError dead."""
         if s.client is not client or s.state != "running":
             raise LspError("dead", "the server restarted" if s.client else "the server stopped")
 
-    def _push(self, s, client, path, text, save):
-        """Open or update path on the acquired client with text (didSave too when save); returns the version."""
+    def _push(self, s, client, path, text, save, on_disk=None):
+        """Open or update path on the acquired client with text (didSave too when save); returns the version.
+        on_disk (default: save) says whether the disk holds text: closing a doc whose text it lacks moves the epoch."""
+        on_disk = save if on_disk is None else on_disk
         uri = path_to_uri(path)
         key = uri_key(uri)
         digest = _digest(text)
@@ -1294,7 +1310,7 @@ class LspManager:
                 version = s.floor.pop(key, 0) + 1
                 client.notify("textDocument/didOpen", {"textDocument": {
                     "uri": uri, "languageId": language_id, "version": version, "text": text}})
-                if not save:  # memory text: other files may see it instead of the disk's
+                if not on_disk:  # memory text: other files may see it instead of the disk's
                     mark = self._bump(s, mark)
                 doc = s.docs[key] = {"uri": uri, "version": version, "hash": digest, "text": text, "marks": mark}
                 while len(s.docs) > self.max_open:
@@ -1309,7 +1325,7 @@ class LspManager:
                 doc.update(version=version, hash=digest, text=text, marks=self._bump(s, mark))
                 if save:
                     client.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
-            doc["last_used"] = self.clock()
+            doc["last_used"], doc["on_disk"] = self.clock(), on_disk
             s.docs.move_to_end(key)
             return doc["version"]
 
@@ -1567,12 +1583,12 @@ class LspManager:
                     before, fresh = self._fresh_diag(s, client, path, min(self.clock() + wait, deadline))
                 except BaseException:
                     try:  # the document must still end with new_text
-                        self._push(s, client, path, new_text, False)
+                        self._push(s, client, path, new_text, False, on_disk=True)
                     except LspError:
                         pass  # the first error is the one to report
                     raise
             # no didSave though it equals the disk now: basedpyright re-checks on save, ~250 ms per check
-            self._push(s, client, path, new_text, False)
+            self._push(s, client, path, new_text, False, on_disk=True)
             if fresh:
                 after, fresh = self._fresh_diag(s, client, path, deadline)
             ms = round((self.clock() - started) * 1000)
