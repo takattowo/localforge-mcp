@@ -186,6 +186,22 @@ def test_ranges_refuse_count_and_files_only_entries(tmp_path):
         assert entry["error"]["code"] == "invalid_arguments" and "can't make ranges" in entry["error"]["message"]
 
 
+def test_range_text_skips_a_range_that_does_not_fit(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("alpha beta " + "y" * 40 + "\n")
+    (tmp_path / "b.txt").write_text("alpha\n")
+    monkeypatch.setattr("agent_runtime.capabilities.RANGE_TEXT_CHARS", 30)
+    args = {"searches": [{"query": "alpha"}, {"query": "beta"}], "ranges": True, "range_pad": 3}
+    out = server.call("multi_search", {**args, "range_text": True})
+    first, second = out["ranges"]
+    # The first is over the budget; the smaller one after it still gets text, its end cut to the file's last line.
+    assert Path(first["path"]).as_posix() == "a.txt" and "text" not in first and first["end"] == 4
+    assert second["text"] == "1\talpha" and second["end"] == 1
+    assert "1 of the ranges came back without text" in out["note"]
+    # Without range_text, end stays where range_pad put it.
+    assert [r["end"] for r in server.call("multi_search", args)["ranges"]] == [4, 4]
+
+
 @ENGINES
 def test_multiline_pages_with_offset(tmp_path, request, engine):
     pick(request, engine)

@@ -379,6 +379,21 @@ def _mtime(path):
         return 0
 
 
+def _read_lines(path, first, last):
+    """Lines first..last of a file (1-based), LF only like the search engines; reads no further than last."""
+    lines = []
+    try:
+        with open(path, "rb") as handle:
+            for number, raw in enumerate(handle, 1):
+                if number >= first:
+                    lines.append(raw.rstrip(b"\n").decode("utf-8", "replace").rstrip("\r"))
+                if number >= last:
+                    break
+    except OSError:
+        pass
+    return lines
+
+
 def _spread_page(matches, maximum, total, exact=True):
     """A search page of at most maximum of matches (grouped by file, in
     order). With more, they are taken round-robin by file, so every file
@@ -2420,22 +2435,20 @@ class Capabilities:
                "results": [{key: entry[key] for key in ("index", "label", "match_count", "error", "truncated")
                             if key in entry and (key != "truncated" or entry[key])} for entry in results]}
         if with_text:
-            left, files = RANGE_TEXT_CHARS, {}
+            left, bare = RANGE_TEXT_CHARS, 0
             for r in out["ranges"]:
-                if r["file"] not in files:
-                    try:
-                        raw = r["file"].read_bytes().decode("utf-8", "replace")
-                        # LF only, like the search engines; a final LF ends the last line.
-                        files[r["file"]] = [line.rstrip("\r") for line in raw.split("\n")][:-1 if raw.endswith("\n") else None]
-                    except OSError:
-                        files[r["file"]] = []
-                lines = files[r["file"]]
-                text = "\n".join(f"{n}\t{_cap_line(lines[n - 1])}" for n in range(r["start"], min(r["end"], len(lines)) + 1))
+                lines = _read_lines(r["file"], r["start"], r["end"])
+                text = "\n".join(f"{n}\t{_cap_line(line)}" for n, line in enumerate(lines, r["start"]))
                 if len(text) > left:
-                    self._noted(out, f"range_text stops at {RANGE_TEXT_CHARS} characters: the ranges from "
-                                     f"{r['path']}:{r['start']} on come without text; read them with filesystem read.")
-                    break
+                    # Too long for what is left: a smaller range after it may still fit.
+                    bare += 1
+                    continue
                 r["text"], left = text, left - len(text)
+                if lines:
+                    r["end"] = r["start"] + len(lines) - 1  # the file may end before the padding does
+            if bare:
+                out = self._noted(out, f"range_text holds about {RANGE_TEXT_CHARS} characters in all, so {bare} of the "
+                                       "ranges came back without text; read those with filesystem read.")
         for r in out["ranges"]:
             del r["file"]
         return out
