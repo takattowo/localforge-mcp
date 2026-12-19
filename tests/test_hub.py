@@ -469,6 +469,20 @@ def test_a_reload_while_search_waits_for_a_start_does_not_break_it(tmp_path):
     assert replies and replies[0]["hits"][0]["tool"] == "echo"
 
 
+def test_a_server_whose_entry_a_reload_changes_as_search_starts_it_is_pending(tmp_path, monkeypatch):
+    server = hub(tmp_path, {"fake": fake()})
+    instance = server.hub._instance
+
+    def reload_first(name, *args, **kwargs):
+        # Between search's look at the config and the start: the server runs, but from another entry.
+        (tmp_path / "localforge.mcp.json").write_text(json.dumps({"mcpServers": {"fake": fake(timeout_seconds=30)}}))
+        server.hub.reload()
+        return instance(name, *args, **kwargs)
+    monkeypatch.setattr(server.hub, "_instance", reload_first)
+    found = mcp(server, action="search", query="echo")
+    assert found["hits"] == [] and found["pending"] == [{"server": "fake", "state": "running"}]
+
+
 def alive(pid):
     if sys.platform == "win32":
         import subprocess
@@ -596,6 +610,48 @@ def test_a_start_that_fails_after_the_process_began_ends_it(tmp_path, monkeypatc
     failed = mcp(server, action="call", server="fake", tool="whoami")
     assert failed["error_type"] == "start_failed" and "no job object" in failed["error"]
     assert until(lambda: not alive(pids[0]))
+
+
+def test_a_call_that_read_its_entry_just_before_a_reload_leaves_no_process_behind(tmp_path, monkeypatch):
+    import threading
+    import agent_runtime.hub as hub_module
+    pids, raced = [], []
+    track = hub_module.job_track
+    monkeypatch.setattr(hub_module, "job_track", lambda pid: pids.append(pid) or track(pid))
+    server = hub(tmp_path, {"fake": fake()})
+    spec_of = server.hub._spec
+
+    def racing(name):
+        spec = spec_of(name)
+        if sys._getframe(1).f_code.co_name == "_instance" and not raced:
+            # The entry changes in a reload that runs as soon as it can after _instance read it.
+            raced.append(True)
+            (tmp_path / "localforge.mcp.json").write_text(json.dumps({"mcpServers": {"fake": fake(timeout_seconds=30)}}))
+            reloading = threading.Thread(target=server.hub.reload)
+            reloading.start()
+            reloading.join(1)
+        return spec
+    monkeypatch.setattr(server.hub, "_spec", racing)
+    for _ in range(2):
+        mcp(server, action="call", server="fake", tool="whoami")
+    server.hub.close_all()
+    assert pids and until(lambda: not any(alive(pid) for pid in pids))
+
+
+def test_a_server_stopped_before_its_start_runs_starts_no_process(tmp_path, monkeypatch):
+    import agent_runtime.hub as hub_module
+    pids = []
+    track = hub_module.job_track
+    monkeypatch.setattr(hub_module, "job_track", lambda pid: pids.append(pid) or track(pid))
+    server = hub(tmp_path, {"fake": fake()})
+    start = server.hub._start
+
+    def stopped_first(inst, plan):
+        server.hub._stop(inst)
+        start(inst, plan)
+    monkeypatch.setattr(server.hub, "_start", stopped_first)
+    failed = mcp(server, action="call", server="fake", tool="whoami")
+    assert failed["error_type"] == "start_failed" and pids == []
 
 
 def test_a_malformed_message_does_not_stop_the_reader(tmp_path):

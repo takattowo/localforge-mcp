@@ -744,15 +744,17 @@ class Hub:
     def _instance(self, name, session="default", retry=True, hold=False):
         """The server's instance for session, started if it isn't running; checks run here, the start in a thread.
         hold counts a call in busy under the same lock, so the idle reaper can't stop the instance in between."""
-        spec = self._spec(name)
-        session = session if spec["per_session"] else "default"
         with self._lock:
+            # The entry under the lock too: a reload then either ran before or sees this instance in its stale scan.
+            spec = self._spec(name)
+            session = session if spec["per_session"] else "default"
             inst = self.instances.get((name, session))
             # One whose entry a reload changed is being stopped by that reload: start one from the new entry.
             if inst is not None and inst.key == key_of(spec) and (inst.state in ("starting", "running") or not retry):
                 inst.last_used = time.monotonic()
                 inst.busy += hold
                 return inst
+            replaced = inst
             live = expand(name, spec)
             if spec["type"] == "http":
                 if self.cfg.network == "disabled":
@@ -777,11 +779,17 @@ class Hub:
             if self._reaper is None:
                 self._reaper = threading.Thread(target=self._reap, name="localforge-hub-idle", daemon=True)
                 self._reaper.start()
+        if replaced is not None:
+            # Out of instances now, so neither the reaper nor close_all would ever stop it.
+            threading.Thread(target=self._stop, args=(replaced,), daemon=True).start()
         threading.Thread(target=self._start, args=(inst, plan), daemon=True).start()
         return inst
 
     def _start(self, inst, plan):
         try:
+            # Stopped already (by a reload, stop or close_all): no process at all.
+            if inst.state == "stopped":
+                return
             if inst.spec["type"] == "http":
                 conn = Http(inst.name, plan[0])
             else:
@@ -804,8 +812,6 @@ class Hub:
             with self._lock:
                 if inst.state == "starting":
                     inst.state = "running"
-            if inst.state == "stopped":
-                conn.close()
         except Failure as e:
             self._failed(inst, e.message)
         except Exception as e:  # Popen's OSError, say
@@ -1037,17 +1043,18 @@ class Hub:
             inst = self.instances.get((name, "default"))
             recent = inst is not None and inst.state == "failed" and time.monotonic() - inst.failed_at < RETRY_SECONDS
             try:
-                started.append(self._instance(name, retry=not recent))
+                started.append((key_of(spec), self._instance(name, retry=not recent)))
             except RuntimeFault as e:
                 pending.append({"server": name, "state": "failed", "error": e.message})
         deadline = time.monotonic() + SEARCH_START_SECONDS
-        for inst in started:
+        for _, inst in started:
             # All were started at once, so they share one wait.
             while not inst.ready.wait(max(0.0, min(0.1, deadline - time.monotonic()))):
                 if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
                     break
-        for inst in started:
-            if inst.key not in self.cache:
+        # The entry's key, not the instance's: a reload in between may have started it from another entry.
+        for key, inst in started:
+            if key not in self.cache:
                 pending.append({"server": inst.name, "state": inst.state,
                                 **({"error": inst.error} if inst.error else {})})
         words = [word for word in re.split(r"[^a-z0-9]+", query.lower()) if word]
