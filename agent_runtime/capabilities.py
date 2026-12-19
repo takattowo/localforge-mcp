@@ -2543,9 +2543,11 @@ class Capabilities:
         # all, so a cut page can be spread across files; ripgrep's output
         # is read whole, so the total is exact.
         if ordered:
-            # ripgrep searches files in parallel: sort them, every match, then take the first ones.
-            matches = sorted(self._rg_matches(events, len(events), context, multiline=multiline),
-                             key=lambda m: _path_order(m["path"]))[:maximum]
+            # ripgrep searches files in parallel: sort the match events into path order, build only the page's.
+            page = set(sorted((i for i, event in enumerate(events) if event.get("type") == "match"),
+                              key=lambda i: _path_order(_rg_text(events[i]["data"]["path"])))[:maximum])
+            matches = sorted(self._rg_matches(events, maximum, context, multiline=multiline, only=page),
+                             key=lambda m: _path_order(m["path"]))
         else:
             matches = self._rg_matches(events, maximum * SEARCH_SPREAD_FACTOR, context, per_file=maximum, multiline=multiline)
         total = sum(1 for event in events if event.get("type") == "match")
@@ -2582,10 +2584,11 @@ class Capabilities:
         return out
 
     @staticmethod
-    def _rg_matches(events, maximum, context, per_file=None, multiline=False):
+    def _rg_matches(events, maximum, context, per_file=None, multiline=False, only=None):
         matches, seen = [], {}
         for i, event in enumerate(events):
-            if event.get("type") != "match":
+            # only: the indexes of the match events to build (an offset page).
+            if event.get("type") != "match" or (only is not None and i not in only):
                 continue
             data = event["data"]
             path = _rg_text(data["path"])
