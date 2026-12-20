@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 import pytest
 from agent_runtime.config import Config
-from agent_runtime.server import Server
+from agent_runtime.server import SCHEMAS, SWITCH_OFF_SCHEMAS, Server
 from agent_runtime.errors import RuntimeFault
 from agent_runtime.security import find_rg
 
@@ -6116,6 +6116,16 @@ def test_replace_text_miss_message_has_no_count_tip(tmp_path):
                                {"action": "replace_text", "path": "a.txt", "old_text": "zebra", "new_text": "two"})
         assert code == "content_mismatch" and message.startswith("Expected 1 occurrence(s), found 0.")
         assert "expected_occurrences" not in message and "replace all of them" not in message
+
+
+def test_tool_schemas_stay_under_what_quick_took():
+    # Quick kept showing the old filesystem schema (7467 characters, action description 1493) after it grew to
+    # 8171 (action 1826), though it took the new tool description. Its limit is unknown: stay under what it took.
+    for schemas in (SCHEMAS, SWITCH_OFF_SCHEMAS):
+        for name, schema in schemas.items():
+            assert len(json.dumps(schema)) <= 7400, name
+            for key, prop in schema["properties"].items():
+                assert len(prop.get("description", "")) <= 1493, (name, key)
 
 
 def test_example_config_leaves_out_advanced_features():
