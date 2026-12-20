@@ -7,7 +7,7 @@ import threading
 import time
 
 import pytest
-from agent_runtime import repomap
+from agent_runtime import capabilities, repomap
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
 from test_runtime import _fsmonitor_hook, _git_repo, make
@@ -480,8 +480,41 @@ def test_untracked_folders_stop_at_repo_map_max_files_and_say_so(tmp_path):
         (repo / "new" / f"m{n}.py").write_text(f"def made_{n}():\n    pass\n")
     result = _map(make(tmp_path, repo_map_max_files=4), repo)
     assert "untracked folders were listed in part (file cap or time limit)" in result["notes"]
-    assert len([p for p in _paths(result) if p.startswith("new/")]) < 5
+    assert [p for p in _paths(result) if p.startswith("new/")] == ["new/m0.py"]  # 3 tracked + 1 = the cap
     assert "untracked folders were listed in part (file cap or time limit)" not in _map(make(tmp_path), repo)["notes"]
+
+
+class _Clock:
+    """Stands in for a module's time: everything forwards to time, but monotonic is a clock moved by hand."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return self.now
+
+
+@needs_git
+def test_the_untracked_walk_gets_half_the_time_budget_from_the_start_of_the_listing(tmp_path, monkeypatch):
+    repo = _tracked(tmp_path)
+    (repo / "new").mkdir()
+    (repo / "new" / "m.py").write_text("def made():\n    pass\n")
+    server, clock = make(tmp_path, repo_map_time_budget_seconds=4), _Clock()
+    monkeypatch.setattr(capabilities, "time", clock)
+    real = server.cap._repo_map_git
+
+    def slow(root, *args, **kwargs):
+        done = real(root, *args, **kwargs)
+        if args[:1] == ("ls-files",):
+            clock.now += 3  # past half the budget: the walk has no time left
+        return done
+    monkeypatch.setattr(server.cap, "_repo_map_git", slow)
+    result = _map(server, repo)
+    assert _paths(result) == ["app.py", "core/engine.py"]
+    assert "untracked folders were listed in part (file cap or time limit)" in result["notes"]
 
 
 @needs_git

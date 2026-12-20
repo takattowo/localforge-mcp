@@ -1278,13 +1278,14 @@ class Capabilities:
         and one inside them too (else a loop would list the same files again and again); each file is
         checked against denied_paths. Resolving every file would cost seconds on a big repo.
         """
+        start = time.monotonic()
         names, cut = None, False
         listed = self._repo_map_git(root, "ls-files", "-z", "-c", "-o", "--directory", "--exclude-standard")
         if listed is not None and listed.returncode == 0:
             entries = [name for name in listed.stdout.decode("utf-8", "replace").split("\0") if name]
             names = [name for name in entries if not name.endswith("/")]
             walked, cap = [], int(self.cfg.repo_map_max_files)
-            end = time.monotonic() + self.cfg.repo_map_time_budget_seconds / 2
+            end = start + self.cfg.repo_map_time_budget_seconds / 2
 
             def over():  # iter_files calls it before each folder and file
                 nonlocal cut
