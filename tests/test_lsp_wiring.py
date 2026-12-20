@@ -784,6 +784,15 @@ def test_a_folder_a_server_is_rooted_in_can_be_deleted_or_moved(lsp_server, acti
 
 
 @pytest.mark.lsp
+def test_a_folder_delete_right_after_lsp_stop_waits_for_that_server_to_exit(lsp_server, tmp_path):
+    server, ws = lsp_server(tl.lint_spec(tmp_path, extra={"delays": {"shutdown": 1.5}}))  # slow to exit
+    started(server, tl.touch(ws / "pkg" / "a.py"))
+    server.call("lsp", {"action": "stop", "root": str(ws / "pkg")})  # stop doesn't wait for the exit
+    r = fs(server, "delete", ws / "pkg", recursive=True)
+    assert not (ws / "pkg").exists(), r
+
+
+@pytest.mark.lsp
 def test_deleting_a_subfolder_of_a_server_root_leaves_the_server_running(lsp_server):
     server, ws = lsp_server()
     started(server, tl.touch(ws / "pkg" / "a.py"))

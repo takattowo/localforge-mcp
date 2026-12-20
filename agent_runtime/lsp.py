@@ -1160,17 +1160,19 @@ class LspManager:
                 if s.client is client:
                     s.client, s.state = None, "failed"
                     s.reason, s.stderr = f"start failed: {why}", list(client.stderr)[-5:]
-            self._close_later(client)  # start() closes only on an LspError
+            self._close_later(client, _key(s.root))  # start() closes only on an LspError
             return
         with self._lock:
             if s.client is client:
                 s.state = "running"
                 return
-        self._close_later(client)  # stopped while it started
+        self._close_later(client, _key(s.root))  # stopped while it started
 
-    def _close_later(self, client):
-        """client.close() on its own thread (it can take ~5 s); close_all waits for it."""
+    def _close_later(self, client, key):
+        """client.close() on its own thread (it can take ~5 s), tagged with its server's root key; close_all and
+        stop_under wait for it."""
         closer = threading.Thread(target=client.close, daemon=True)
+        closer.root_key = key
         closer.start()
         with self._lock:
             self._closers = [t for t in self._closers if t.is_alive()] + [closer]
@@ -1218,7 +1220,7 @@ class LspManager:
         s.docs.clear()
         s.floor.clear()  # a new client may start at version 1 again
         if client is not None:
-            self._close_later(client)
+            self._close_later(client, _key(s.root))
 
     def _reaper(self, every):
         while not self._closed.wait(every):
@@ -1263,12 +1265,12 @@ class LspManager:
         key = _key(folder)
         inside = key.rstrip("\\/") + os.sep
         with self._lock:
-            before = set(self._closers)
             for (_, k), s in self._servers.items():
                 if (k == key or k.startswith(inside)) and (s.client is not None or s.state == "starting"):
                     self._detach(s, "stopped")
                     s.crashes = 0
-            closers = [t for t in self._closers if t not in before]
+            # Every closer there, not only this call's: one from lsp stop, the reaper or a crash may still run.
+            closers = [t for t in self._closers if t.root_key == key or t.root_key.startswith(inside)]
         self._join(closers, timeout)
 
     @staticmethod
