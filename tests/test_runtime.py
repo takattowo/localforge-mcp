@@ -6384,8 +6384,11 @@ def test_a_cancelled_execute_stops_its_command(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     server = make(tmp_path)
     late = tmp_path / "late.txt"
-    # Writes a file after 3 s unless it is stopped before.
-    child = [sys.executable, "-c", f"import pathlib, time; time.sleep(3); pathlib.Path({str(late)!r}).write_text('x')"]
+    # Writes a file after its sleep unless it is stopped before. The sleep is twice what a Python start can cost
+    # right now (see _python_child_timeout, at least 3 s), so a slow stop on a loaded PC still beats it.
+    start = _python_child_timeout(server)
+    sleep = 2 * start
+    child = [sys.executable, "-c", f"import pathlib, time; time.sleep({sleep}); pathlib.Path({str(late)!r}).write_text('x')"]
     request = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                "params": {"name": "execute", "arguments": {"command": child, "timeout": 30}}}
     started = time.monotonic()
@@ -6395,8 +6398,9 @@ def test_a_cancelled_execute_stops_its_command(tmp_path):
         server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}})
         # MCP: a cancelled request gets no reply.
         assert future.result(timeout=10) is None
-    assert time.monotonic() - started < 3
-    time.sleep(3.5)
+    assert time.monotonic() - started < sleep
+    # A child that survived would have written by now: its start plus its sleep.
+    time.sleep(max(0, started + sleep + start + 1 - time.monotonic()))
     assert not late.exists() and not server.processes.items
 
 
