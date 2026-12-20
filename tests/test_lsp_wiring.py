@@ -793,6 +793,26 @@ def test_a_folder_delete_right_after_lsp_stop_waits_for_that_server_to_exit(lsp_
 
 
 @pytest.mark.lsp
+def test_a_folder_delete_stops_a_server_rooted_below_it(lsp_server, tmp_path):
+    server, ws = lsp_server(tl.lint_spec(tmp_path, extra={"root_markers": ["marker.cfg"]}))
+    tl.touch(ws / "pkg" / "inner" / "marker.cfg", "")
+    started(server, tl.touch(ws / "pkg" / "inner" / "a.py"))
+    assert servers(server) == [(str((ws / "pkg" / "inner").resolve()), "ready")]
+    r = fs(server, "delete", ws / "pkg", recursive=True)
+    assert not (ws / "pkg").exists(), r
+    assert [state for _, state in servers(server)] == ["stopped"]
+
+
+@pytest.mark.lsp
+def test_a_folder_delete_leaves_a_server_in_a_sibling_with_the_same_prefix_running(lsp_server):
+    server, ws = lsp_server()
+    started(server, tl.touch(ws / "pkg" / "a.py"))
+    started(server, tl.touch(ws / "pkg2" / "b.py"))
+    fs(server, "delete", ws / "pkg", recursive=True)
+    assert dict(servers(server)) == {str((ws / "pkg").resolve()): "stopped", str((ws / "pkg2").resolve()): "ready"}
+
+
+@pytest.mark.lsp
 def test_deleting_a_subfolder_of_a_server_root_leaves_the_server_running(lsp_server):
     server, ws = lsp_server()
     started(server, tl.touch(ws / "pkg" / "a.py"))
