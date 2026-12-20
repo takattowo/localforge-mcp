@@ -20,6 +20,8 @@ STDIN_WRITE_TIMEOUT_SECONDS = 30
 # Output lines process wait returns by default, and at most.
 WAIT_TAIL_LINES = 40
 MAX_WAIT_TAIL_LINES = 1000
+# Quick ends a tool call at 300 s: a wait may block up to 270 s, a read for new output up to 60 s.
+MAX_WAIT_MS = 270_000
 # wait match marks kept per process (see Managed.marks).
 MAX_WAIT_MARKS = 32
 # How long wait gives output still held after the process exits.
@@ -479,7 +481,7 @@ class ProcessManager:
 
     def wait(self, process_id, pattern=None, wait_ms=60_000, after=0, tail_lines=WAIT_TAIL_LINES):
         """Block until the process exits, an output line matches pattern,
-        or wait_ms (max 60000) passes; saves polling read during long
+        or wait_ms (default 60000, max 270000) passes; saves polling read during long
         builds and test runs.
 
         pattern is a regex searched in each output line (either stream)
@@ -507,7 +509,7 @@ class ProcessManager:
         tail_lines = max(1, min(int(tail_lines), MAX_WAIT_TAIL_LINES))
         item = self._get(process_id)
         after = int(after)
-        deadline = time.monotonic() + min(max(int(wait_ms), 0), 60_000) / 1000
+        deadline = time.monotonic() + min(max(int(wait_ms), 0), MAX_WAIT_MS) / 1000
         matched, reason, hit = None, "timeout", None
 
         def first_match(lines):

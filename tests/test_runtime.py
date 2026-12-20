@@ -6393,6 +6393,49 @@ def test_process_ends_a_silent_process_at_its_idle_timeout(tmp_path):
     assert later["state"] == "exited" and later["ended"] == "idle_timeout", later
 
 
+def test_process_wait_caps_wait_ms_at_270_seconds_and_read_stays_at_60(tmp_path, monkeypatch):
+    from agent_runtime import processes as processes_module
+    server = make(tmp_path)
+    clock = [1000.0]
+
+    class FakeTime:  # a quiet process never wakes the wait, so each condition wait just advances the clock
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return clock[0]
+
+    class FakeCond:
+        def __init__(self, real):
+            self.real = real
+
+        def wait(self, timeout=None):
+            clock[0] += timeout
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    quiet = server.processes.start([sys.executable, "-c", SILENT])["process_id"]
+    item = server.processes._get(quiet)
+    real_cond = item.chunk_cond
+    try:
+        item.chunk_cond = FakeCond(real_cond)
+        monkeypatch.setattr(processes_module, "time", FakeTime())
+        for call, asked, limit in ((server.processes.wait, 100_000, 100), (server.processes.wait, 10 ** 9, 270),
+                                   (server.processes.wait, -5, 0), (server.processes.read, 10 ** 9, 60)):
+            clock[0] = 1000.0
+            call(quiet, wait_ms=asked)
+            assert abs(clock[0] - 1000.0 - limit) <= 0.25, (call.__name__, asked, clock[0] - 1000.0)
+        clock[0] = 1000.0
+        server.processes.wait(quiet)
+        assert abs(clock[0] - 1000.0 - 60) <= 0.25, "the default stays 60 s"
+    finally:
+        item.chunk_cond = real_cond
+        monkeypatch.undo()
+        server.processes.stop(quiet, True)
+
+
 READY_THEN_SLEEP = "import time; print('ready', flush=True); time.sleep(30)"
 
 
