@@ -1261,7 +1261,9 @@ class LspManager:
 
     def stop_under(self, folder, timeout=5):
         """Stop the servers rooted at folder or inside it, waiting at most timeout seconds in total for them to go:
-        Windows can't remove or rename a running process's working folder."""
+        Windows can't remove or rename a running process's working folder. A server still booting with no client
+        yet (for example during the C# SDK check) is not waited for and can still hold the folder: the delete or
+        move then fails as before, and a retry works."""
         key = _key(folder)
         inside = key.rstrip("\\/") + os.sep
         with self._lock:
