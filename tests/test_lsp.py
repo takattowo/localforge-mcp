@@ -310,7 +310,7 @@ def test_fake_server_answers_initialize(tmp_path):
 
 # --- the client ---
 
-def wait_until(predicate, timeout=5):
+def wait_until(predicate, timeout=30):  # it returns when the predicate holds: a fake server's Python start can take seconds under load
     end = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < end, "condition not met in time"
