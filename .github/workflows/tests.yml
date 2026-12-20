@@ -26,7 +26,7 @@ jobs:
           COLUMNS: "200"
         run: |
           $log = Join-Path $env:RUNNER_TEMP pytest.log
-          python -m pytest -q -rfE | Tee-Object -FilePath $log
+          python -m pytest -q -rfE -n auto | Tee-Object -FilePath $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $found = @(Select-String -LiteralPath $log -Pattern '^(FAILED|ERROR) \S+\.py')

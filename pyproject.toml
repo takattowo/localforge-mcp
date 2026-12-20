@@ -24,7 +24,7 @@ dependencies = []
 localforge-mcp = "agent_runtime.server:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pillow>=10", "pypdf>=5", "cryptography>=42"]
+dev = ["pytest>=8", "pytest-xdist>=3", "pillow>=10", "pypdf>=5", "cryptography>=42"]
 images = ["pillow>=10"]
 pdf = ["pypdf>=5", "cryptography>=42"]
 lsp = ["basedpyright>=1.30"]
