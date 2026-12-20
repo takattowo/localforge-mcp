@@ -2071,25 +2071,33 @@ def test_multi_search_entries_take_labels(tmp_path):
     assert out["results"][1]["label"] is None
 
 
+def _overlap_timing(server):
+    """(sleep, bound) in seconds for calls that must overlap: each sleeps twice what a Python child's start can cost
+    right now (see _python_child_timeout, at least 3), so serial takes over 4 starts and overlapped one sleep plus
+    one start, which stays under the bound of 3."""
+    start = _python_child_timeout(server)
+    return 2 * start, 3 * start
+
+
 def test_tool_calls_execute_concurrently(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     server = make(tmp_path)
-    # 3 s each: a Python child can take about 1 s to start under load, and 2 x 3 s of sleep alone is the serial floor.
-    slow = [sys.executable, "-c", "import time; time.sleep(3); print('done')"]
+    sleep, bound = _overlap_timing(server)
+    slow = [sys.executable, "-c", f"import time; time.sleep({sleep}); print('done')"]
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(server.call, "execute", {"command": slow}) for _ in range(2)]
         results = [future.result() for future in futures]
     elapsed = time.monotonic() - started
     assert all(result["success"] and "done" in result["stdout"] for result in results)
-    assert elapsed < 5.5, f"tool calls serialized: {elapsed:.2f}s"
+    assert elapsed < bound, f"tool calls serialized: {elapsed:.2f}s (2 x {sleep} s sleeps, bound {bound} s)"
 
 
 def test_batch_runs_calls_in_one_round_trip(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("alpha\n")
-    # As in test_tool_calls_execute_concurrently: serial would take over 6 s.
-    slow = [sys.executable, "-c", "import time; time.sleep(3); print('done')"]
+    sleep, bound = _overlap_timing(server)
+    slow = [sys.executable, "-c", f"import time; time.sleep({sleep}); print('done')"]
     started = time.monotonic()
     out = server.call("batch", {"calls": [
         {"tool": "execute", "arguments": {"command": slow}, "label": "slow-1"},
@@ -2104,7 +2112,7 @@ def test_batch_runs_calls_in_one_round_trip(tmp_path):
     assert slow_one["label"] == "slow-1" and "done" in slow_one["result"]["stdout"]
     assert slow_two["label"] == "slow-2" and "done" in slow_two["result"]["stdout"]
     assert find["result"]["results"][0]["matches"][0]["text"] == "alpha"
-    assert elapsed < 5.5, f"batch calls serialized: {elapsed:.2f}s"
+    assert elapsed < bound, f"batch calls serialized: {elapsed:.2f}s (2 x {sleep} s sleeps, bound {bound} s)"
 
 
 def test_batch_isolates_failures(tmp_path):
