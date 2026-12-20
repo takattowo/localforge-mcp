@@ -3876,7 +3876,7 @@ def test_oversized_result_is_saved_with_preview(tmp_path):
                                   "params": {"name": "filesystem", "arguments": arguments}})
         return response["result"]["content"][0]["text"]
 
-    text = call({"action": "read", "path": "big.txt"})
+    text = call({"action": "read", "path": "big.txt", "full": True})
     assert len(text.encode()) <= 5000
     value = json.loads(text)
     # Shape change on purpose: a dict result keeps its own fields, cut, instead of a raw preview.
@@ -3887,7 +3887,7 @@ def test_oversized_result_is_saved_with_preview(tmp_path):
     assert "result_too_large" not in json.loads(call({"action": "stat", "path": "big.txt"}))
     # A batch is fitted as a whole.
     response = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "batch", "arguments": {"calls": [{"tool": "filesystem", "arguments": {"action": "read", "path": "big.txt"}}] * 2}}})
+        "name": "batch", "arguments": {"calls": [{"tool": "filesystem", "arguments": {"action": "read", "path": "big.txt", "full": True}}] * 2}}})
     batch = json.loads(response["result"]["content"][0]["text"])
     assert batch["result_too_large"]
     assert len(json.loads(Path(batch["result_path"]).read_text(encoding="utf-8"))["results"]) == 2
@@ -3903,7 +3903,7 @@ def test_oversized_result_keeps_its_shape(tmp_path):
                                   "params": {"name": name, "arguments": arguments}})
         return response["result"]["content"][0]["text"]
 
-    text = call("filesystem", {"action": "read", "path": "big.txt"})
+    text = call("filesystem", {"action": "read", "path": "big.txt", "full": True})
     assert len(text.encode("utf-8")) <= 8000 // 4
     value = json.loads(text)
     assert list(value)[:4] == ["result_too_large", "bytes", "result_path", "hint"]
@@ -3916,7 +3916,7 @@ def test_oversized_result_keeps_its_shape(tmp_path):
     assert marker == f"showing lines 1-{head.count(chr(10))} of 3000; full result in result_path]"
     assert json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))["content"] == body
 
-    text = call("batch", {"calls": [{"tool": "filesystem", "arguments": {"action": "read", "path": "big.txt"},
+    text = call("batch", {"calls": [{"tool": "filesystem", "arguments": {"action": "read", "path": "big.txt", "full": True},
                                      "label": f"r{n}"} for n in range(2)]})
     assert len(text.encode("utf-8")) <= 8000 // 4
     batch = json.loads(text)

@@ -382,7 +382,7 @@ SCHEMAS = {
         "budget_tokens": {"type": "integer", "description": "map: size of the outline in tokens, about 4 characters each (default 1000, 100 to 8000)."},
         "focus": {"type": "array", "items": {"type": "string"}, "description": "map: paths (relative to the mapped folder, or absolute) or names to rank first, such as the file you are about to change or an entry point like Program.cs."}}, "required": ["action"]},
     "filesystem": {"type": "object", "properties": {
-        "action": {"enum": ["read", "list", "stat", "write", "replace_text", "multi_edit", "apply_patch", "mkdir", "delete", "move", "copy", "checkpoints", "restore", "undo"], "description": "read defaults to byte mode; pass line_start/line_end for line mode, which returns numbered text (one 'N<TAB>line' per line, up to 2000 lines, each cut to 2000 characters; next_line continues). read on a directory lists it like list, with a note. read on a PNG, JPEG, GIF or WebP image (up to 1.5 MB) returns the image itself, in either mode, and a bigger one shrunk (first frame, upright, 8-bit, re-encoded, scaled down; resized says how; the file is unchanged) when Pillow is installed, else image_too_large; batch and program results leave it out, unshrunk. read on a PDF, .docx or .pptx returns its text, each page (slide) after a '--- page N ---' line, with format, pages, pages_total, truncated (more remains) and next_page: continue with pages '<next_page>-', or, when one page was cut, with pages=next_page and offset=next_offset; line_start/line_end are refused there. list is paginated. multi_edit applies several exact replacements to one file, validated end-to-end and written once. apply_patch takes a unified diff string. copy duplicates a file (or a directory with recursive=true) without shell quoting issues. checkpoints lists the saved backups under the read roots, newest first (path: a file or folder; group; limit). restore puts back one checkpoint, or every file of a group, after backing up what it replaces (undo_group). undo (path required) reverts the newest change not yet undone; again steps further back; it does not redo: for that, restore with group=<undo_group>."},
+        "action": {"enum": ["read", "list", "stat", "write", "replace_text", "multi_edit", "apply_patch", "mkdir", "delete", "move", "copy", "checkpoints", "restore", "undo"], "description": "read defaults to byte mode; pass line_start/line_end for line mode, which returns numbered text (one 'N<TAB>line' per line, up to 2000 lines, each cut to 2000 characters; next_line continues). A plain read (no line_start/line_end, offset, max_bytes, pages or max_chars) of a text file over read_outline_bytes (default 18000 bytes) returns an outline of its definitions or Markdown headings, its line count and its first lines instead, with next_line; full: true reads it in byte mode. read on a directory lists it like list, with a note. read on a PNG, JPEG, GIF or WebP image (up to 1.5 MB) returns the image itself, in either mode, and a bigger one shrunk (first frame, upright, 8-bit, re-encoded, scaled down; resized says how; the file is unchanged) when Pillow is installed, else image_too_large; batch and program results leave it out, unshrunk. read on a PDF, .docx or .pptx returns its text, each page (slide) after a '--- page N ---' line, with format, pages, pages_total, truncated (more remains) and next_page: continue with pages '<next_page>-', or, when one page was cut, with pages=next_page and offset=next_offset; line_start/line_end are refused there. list is paginated. multi_edit applies several exact replacements to one file, validated end-to-end and written once. apply_patch takes a unified diff string. copy duplicates a file (or a directory with recursive=true) without shell quoting issues. checkpoints lists the saved backups under the read roots, newest first (path: a file or folder; group; limit). restore puts back one checkpoint, or every file of a group, after backing up what it replaces (undo_group). undo (path required) reverts the newest change not yet undone; again steps further back; it does not redo: for that, restore with group=<undo_group>."},
         "path": {"type": "string", "description": "Target path: absolute, or relative to cwd. Reads need read roots, writes need write roots."},
         "cwd": {"type": "string", "description": "Folder a relative path and destination resolve against, else the runtime cwd, which every chat shares. While require_absolute_paths is on (default) it must be absolute, and a relative path without it is refused."},
         "content": {"type": "string", "description": "Full replacement content for write; overwrites the file."},
@@ -394,6 +394,7 @@ SCHEMAS = {
         "max_bytes": {"type": "integer", "description": "Byte cap for legacy read mode."},
         "pages": {"type": "string", "description": "read of a PDF, .docx or .pptx only: pages (slides) to return, such as 3, 1-5, 2,4,7-9 or 5- (page 5 on), at most 20 per call; default 1-. A range running past the end is clamped. A .docx is split at its page breaks. PDF needs the pdf extra."},
         "max_chars": {"type": "integer", "description": "read of a document only: most characters returned, at least 100; default and at most max(100, max_read_chars)."},
+        "full": {"type": "boolean", "description": "read of a text file over read_outline_bytes: true returns it in byte mode (up to max_file_read_bytes) instead of its outline and first lines; default false. Changes nothing for line_start/line_end, offset, max_bytes, smaller files, images or documents."},
         "old_text": {"type": "string", "description": "Text to find for replace_text; exact, else retried ignoring typographic quotes/dashes/spaces, then trailing whitespace per line, then without read's N<TAB> line-number prefixes (the result then has match); an exact match that could be those numbered lines instead is refused."},
         "new_text": {"type": "string", "description": "Replacement text for replace_text."},
         "expected_occurrences": {"type": "integer", "description": "Required match count for replace_text, default 1."},
@@ -542,7 +543,7 @@ SCHEMAS = {
 }
 DESCRIPTIONS = {
     "workspace": "Inspect workspace, Git root and repo state (branch, dirty, recent_commits; not in modes that forbid running git), or change runtime current directory. Call get once at the start of a task: it also returns the project's AGENTS.md/CLAUDE.md rules (project_instructions, from the Git root down to the cwd, outermost first), which you must follow; set_cwd returns them for the new folder too. map returns a ranked outline of the absolute folder at path: the files other code depends on most, each with its key classes and functions and their line numbers (12│def f():), fitted to budget_tokens (default 1000). Use it first in an unfamiliar repo, before searching. Python is read exactly, other languages by line patterns. truncated and notes say what was left out (budget, time limit, file cap, big or unparsable files), and a last line … +N files and M symbols not shown says how much. A huge repo can take about 20 s and still be cut: pass a subfolder as path. An entry point few files refer to (Program.cs, main.py) ranks low: pass it in focus.",
-    "filesystem": "Policy-checked real filesystem operations: line or byte reads, viewing images, the text of PDF, Word (.docx) and PowerPoint (.pptx) files by page, paginated lists, atomic writes, guarded text replacement, multi_edit for several exact replacements per file (all-or-nothing), policy-checked copy. Edits return a short diff (and a check result when edit_checks is configured), so no re-read is needed to confirm them, plus changed_since_read and a note when the file changed on disk since LocalForge last read or wrote it; a missed old_text gets the closest lines in the error, to retry from, and a missing path gets similar names (a relative one that exists from the Git root is read from there, with a note). Never edit files via execute, process, or scripts; use write, replace_text, multi_edit, and apply_patch. Edits, deletes, moves and copies save the file's previous state first: the result has checkpoint (checkpoint_group for a patch, move or folder), or checkpoint_skipped and a note when no backup could be taken. undo needs path and reverts the newest LocalForge change of that file not yet undone (a restore counts); calling it again steps further back. restore takes exactly one of checkpoint or group and puts back that backup or every file of that call; it returns undo_group, and restore with group=undo_group is the redo (undo is not); a restore whose own backup would be over checkpoint_max_bytes is refused and writes nothing. checkpoints lists backups (path, group, limit). Only LocalForge's own changes are covered, not files commands change.",
+    "filesystem": "Policy-checked real filesystem operations: line or byte reads (a plain read of a big text file returns its outline and first lines; full: true reads it whole), viewing images, the text of PDF, Word (.docx) and PowerPoint (.pptx) files by page, paginated lists, atomic writes, guarded text replacement, multi_edit for several exact replacements per file (all-or-nothing), policy-checked copy. Edits return a short diff (and a check result when edit_checks is configured), so no re-read is needed to confirm them, plus changed_since_read and a note when the file changed on disk since LocalForge last read or wrote it; a missed old_text gets the closest lines in the error, to retry from, and a missing path gets similar names (a relative one that exists from the Git root is read from there, with a note). Never edit files via execute, process, or scripts; use write, replace_text, multi_edit, and apply_patch. Edits, deletes, moves and copies save the file's previous state first: the result has checkpoint (checkpoint_group for a patch, move or folder), or checkpoint_skipped and a note when no backup could be taken. undo needs path and reverts the newest LocalForge change of that file not yet undone (a restore counts); calling it again steps further back. restore takes exactly one of checkpoint or group and puts back that backup or every file of that call; it returns undo_group, and restore with group=undo_group is the redo (undo is not); a restore whose own backup would be over checkpoint_max_bytes is refused and writes nothing. checkpoints lists backups (path, group, limit). Only LocalForge's own changes are covered, not files commands change.",
     "search": "Repository text or filename search with glob filters, default ignores, and context lines. Content matches come grouped by file: results [{path, matches: [{line, text, before?, after?}]}] plus match_count; max_results counts matches; a cut page is spread round-robin across files (spread, total_matches). For an overview pass count (per-file counts, no lines); for complete pages pass offset (0, then each next_offset: path order, no spread); max_per_file caps each file (more_in_file); multiline lets a regex span lines (end_line); files_only with sort mtime lists the newest files first. Result paths under the call's cwd (else the runtime cwd) are relative to it, unless require_absolute_paths is on (default): then absolute. Several searches: use multi_search (or batch) in one call, not one search per turn.",
     "git": "Common structured Git operations plus a generic argument-array action. Anything beyond the presets goes through run, e.g. {\"action\": \"run\", \"args\": [\"commit\", \"-m\", \"fix parser\", \"--\", \"src/parser.py\"]}. Stage explicit files only; git add -A / --all / . is blocked. git never prompts: GIT_EDITOR is true, so commit needs -m.",
     "execute": "Run a command and wait for it, with structured output; argv arrays preferred. {shell_note}Long output is cut to head and tail and saved at stdout_path/stderr_path (up to max_capture_bytes; past process_buffer_bytes the oldest part is dropped and marked). A command still running at its timeout keeps running in the background instead of being killed (so does one that exited while a process it started still holds its output); the result has the output so far, error_type backgrounded, and a process_id for the process tool (read, stop). idle_timeout stops a command that prints nothing for that many seconds (error_type idle_timeout), such as one stuck on a prompt. A nonzero exit that means no match (rg, grep or findstr exit 1 with empty stderr; git grep 1) or success with info (robocopy 1 to 7; git diff --exit-code or --quiet 1) gives success true, the exit_code and a note. For long waits or polling, use the process tool instead of a long-timeout execute. Do not edit files with it; prefer the filesystem write, replace_text, or apply_patch actions.",
@@ -718,7 +719,7 @@ class Server:
         "filesystem": ("action", "path", "file", "target", "content", "text", "destination", "dest", "recursive", "encoding", "offset",
                         "max_bytes", "old_text", "old", "find", "new_text", "new", "replacement", "expected_occurrences", "edits",
                         "line_start", "start", "line_end", "end", "limit", "glob", "include_hidden", "patch", "overwrite", "replace_all", "cwd",
-                        "pages", "max_chars", "checkpoint", "group"),
+                        "pages", "max_chars", "checkpoint", "group", "full"),
         "search": ("query", "pattern", "path", "glob", "exclude", "case_sensitive", "max_results", "files_only",
                    "fixed_string", "context_lines", "include_hidden", "max_file_size_bytes", "cwd", "count", "multiline", "offset", "sort", "max_per_file"),
         "git": ("action", "args", "cwd", "include_untracked"),
@@ -809,16 +810,19 @@ class Server:
                     raise self._unknown_argument(name, key)
                 return
 
-    def call(self, name, arguments, images=False):
+    def call(self, name, arguments, images=False, program=False):
         start = time.monotonic()
         # Only the request's own call logs progress, not the calls a batch or program makes on this thread.
         progress, self._request.progress = getattr(self._request, "progress", False), False
         fault = "ok"
         value = failure = None
         dropped = getattr(self.cap.images, "dropped", False)
+        # A call a program makes, and any batch call inside it, reads without outlines: its result never reaches the model.
+        in_program = getattr(self.cap.calling, "program", False)
         try:
             # Calls on this thread now (batch and program run theirs here) know their image would be dropped.
             self.cap.images.dropped = not images
+            self.cap.calling.program = in_program or program
             value = self._dispatch(name, arguments)
             if not images and isinstance(value, dict) and IMAGE_KEY in value:
                 del value[IMAGE_KEY]
@@ -838,6 +842,7 @@ class Server:
             raise
         finally:
             self.cap.images.dropped = dropped
+            self.cap.calling.program = in_program
             elapsed = int((time.monotonic() - start) * 1000)
             if os.environ.get("LOCALFORGE_LOG") == "1":
                 print(f"localforge tool={name} ms={elapsed} {fault}", file=sys.stderr)
@@ -1057,6 +1062,7 @@ class Server:
                 name = alias
             specs.append((index, name, dict(arguments), call.get("label")))
         results: list[dict] = [None] * len(specs)
+        in_program = getattr(self.cap.calling, "program", False)
 
         def finish(reply):
             for index, note in notes.items():
@@ -1064,6 +1070,8 @@ class Server:
             return reply
 
         def run(index, name, arguments, label):
+            # A batch's calls run on pool threads, which know nothing of the program that may have called it.
+            self.cap.calling.program = in_program
             if name in ("batch", "program"):
                 results[index] = {"index": index, "tool": name, "label": label,
                                   "error": {"code": "invalid_arguments",

@@ -32,6 +32,7 @@ class Config:
     max_capture_bytes: int = 1_000_000
     max_file_read_bytes: int = 1_000_000
     max_read_chars: int = 60_000
+    read_outline_bytes: int = 18_000
     process_buffer_bytes: int = 4_000_000
     process_ttl_seconds: int = 3600
     max_processes: int = 50
@@ -154,6 +155,8 @@ class Config:
         if int(cfg.max_read_chars) < 64:
             # Room for a line number plus the line-cut marker.
             raise ValueError("max_read_chars must be at least 64")
+        if int(cfg.read_outline_bytes) < 0:
+            raise ValueError("read_outline_bytes must be 0 (off) or positive")
         if int(cfg.edit_diff_max_bytes) < 0:
             raise ValueError("edit_diff_max_bytes must be 0 (off) or positive")
         if int(cfg.repo_map_cache_files) < 0:

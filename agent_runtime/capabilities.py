@@ -655,6 +655,9 @@ def _glob_regex(pattern, folders=True):
 
 MAX_BATCH_SEARCHES = 16
 MAX_READ_LINES = 2000
+# An outline read (a plain read of a file over read_outline_bytes): head lines and characters, with and without
+# an outline, and the outline's own cap; all counted as JSON, so a reply stays under 12000 characters.
+OUTLINE_HEAD_LINES, OUTLINE_HEAD_CHARS, OUTLINE_SHORT_HEAD_CHARS, OUTLINE_CHARS = 200, 6000, 3000, 6000
 # Last lines a line-mode read past the end of the file shows.
 PAST_END_LINES = 100
 LINE_CUT = " ...[line cut]"
@@ -1082,6 +1085,34 @@ def _cap_new_files(diff, cap=UNTRACKED_DIFF_BYTES):
     return "".join(out)
 
 
+def _json_chars(text):
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+def _fit_json(lines, limit):
+    """lines cut (last ones dropped, then the first one shortened) until they join to at most limit JSON characters."""
+    while len(lines) > 1 and _json_chars("\n".join(lines)) > limit:
+        lines.pop()
+    cut = lines[0]
+    while _json_chars(lines[0]) > limit:
+        cut = cut[:len(cut) // 2]
+        lines[0] = cut + LINE_CUT
+    return lines
+
+
+def _fit_outline(rows):
+    """Outline rows joined, cut at OUTLINE_CHARS of JSON with a last line saying how many were left out."""
+    used, shown = 0, 0
+    for row in rows:
+        used += _json_chars(row) + 2
+        if used > OUTLINE_CHARS:
+            break
+        shown += 1
+    if shown == len(rows):
+        return "\n".join(rows)
+    return "\n".join(rows[:shown] + [f"… +{len(rows) - shown} more: lsp symbols, search or a line range shows the rest"])
+
+
 def _numbered(number, body, length, budget):
     # One "N<TAB>line" of a line-mode read, within the read budget too.
     text = f"{number}\t" + _cap_line(body, length)
@@ -1125,6 +1156,9 @@ class Capabilities:
         self._seen, self._seen_lock = {}, threading.Lock()
         # images.dropped: set by Server.call while a batch or program call runs, whose result loses the image.
         self.images = threading.local()
+        # calling.program: set by Server.call while a program's call runs (its reads never reach the model, so they
+        # get no outline); calling.outlined: set when this thread's read returned an outline, for the call log.
+        self.calling = threading.local()
         self._cwd = paths.workspace
         # Striped path locks: a fixed-size table (bounded memory
         # over long sessions) where each path maps to one stripe
@@ -1864,7 +1898,7 @@ class Capabilities:
                    encoding="utf-8", offset=0, max_bytes=None, expected_occurrences=None,
                    old_text=None, new_text=None, edits=None, line_start=None, line_end=None,
                    limit=200, glob=None, include_hidden=False, patch=None, overwrite=False, replace_all=False, cwd=None,
-                   pages=None, max_chars=None, checkpoint=None, group=None):
+                   pages=None, max_chars=None, checkpoint=None, group=None, full=False):
         if action in ("checkpoints", "restore", "undo"):
             return self._checkpoint_call(action, path, checkpoint, group, limit, cwd)
         path = "." if path is None else path
@@ -1950,6 +1984,13 @@ class Capabilities:
                                                         f"and {target.name} is not one")
             if line_start is not None or line_end is not None:
                 result = self._read_lines(target, encoding, line_start, line_end)
+                self._remember(target, seen)
+                self.lsp.prefetch(target)
+                return self._noted(result, note)
+            if (not (full or max_bytes or offset) and 0 < int(self.cfg.read_outline_bytes) < seen.st_size
+                    and not getattr(self.calling, "program", False)):
+                result = self._read_outline(target, encoding, seen.st_size)
+                self.calling.outlined = True
                 self._remember(target, seen)
                 self.lsp.prefetch(target)
                 return self._noted(result, note)
@@ -2579,7 +2620,54 @@ class Capabilities:
         return {"path": str(target), "mime_type": mime, "size": len(data),
                 IMAGE_KEY: {"data": base64.b64encode(data).decode("ascii"), "mimeType": mime}}
 
-    def _read_lines(self, target, encoding, line_start, line_end):
+    def _read_outline(self, target, encoding, size):
+        """The reply to a plain read of a text file over read_outline_bytes: its outline (when it has one), its
+        line count and its first lines, numbered as line mode numbers them, within OUTLINE_REPLY_CHARS of JSON."""
+        head = self._read_lines(target, encoding, 1, OUTLINE_HEAD_LINES, OUTLINE_HEAD_CHARS, OUTLINE_HEAD_LINES)
+        rows = self._outline_rows(target, encoding, size)
+        lines = _fit_json(head["content"].split("\n"), OUTLINE_SHORT_HEAD_CHARS if rows else OUTLINE_HEAD_CHARS)
+        total = head.get("total_lines")
+        if total is None:
+            with target.open("rb") as handle:
+                codec = _file_codec(encoding, handle.read(4))
+            total = self._count_lines(target, codec)
+        result = {"path": str(target), "size": size, "total_lines": total}
+        if rows:
+            result["outline"] = _fit_outline(rows)
+        result.update(content="\n".join(lines), line_start=1, line_end=len(lines), truncated=len(lines) < total)
+        if len(lines) < total:
+            result["next_line"] = len(lines) + 1
+        result["note"] = (f"The file has {size} bytes and {total} lines. A plain read of a file over "
+                          f"{self.cfg.read_outline_bytes} bytes (read_outline_bytes) shows its outline and first lines. "
+                          "For more, pass line_start/line_end (next_line continues after these lines), or full: true "
+                          f"for the file as a byte-mode read returns it (up to {self.cfg.max_file_read_bytes} bytes).")
+        return result
+
+    def _outline_rows(self, target, encoding, size):
+        """Outline rows of a file repomap can parse, else None: too big, minified or generated, unparsable."""
+        ext = repomap._ext(target.name)
+        if ext not in repomap.OUTLINE_EXTS or size > int(self.cfg.repo_map_max_file_bytes):
+            return None
+        try:
+            with target.open("rb") as handle:
+                data = handle.read(int(self.cfg.repo_map_max_file_bytes) + 1)
+            if len(data) > repomap.MINIFIED_BYTES and len(data) > repomap.MINIFIED_LINE * (data.count(b"\n") + 1):
+                return None
+            text, _ = _split_bom(data.decode(_file_codec(encoding, data[:4]), "replace"))
+            return repomap.outline(ext, text)
+        except Exception:  # a failed parse is no outline, not an error
+            return None
+
+    @staticmethod
+    def _count_lines(target, codec):
+        # Streams, so a log far bigger than memory is counted too; counts as _read_lines does (LF ends a line).
+        count, last = 0, ""
+        with target.open("r", encoding=codec, errors="replace", newline="\n") as handle:
+            while chunk := handle.read(1 << 20):
+                count, last = count + chunk.count("\n"), chunk[-1]
+        return count + (last not in ("", "\n"))
+
+    def _read_lines(self, target, encoding, line_start, line_end, budget=None, max_lines=MAX_READ_LINES):
         """Line-mode read as numbered text, one "N<TAB>line" per line.
 
         Reads in bounded pieces, so memory stays bounded however long
@@ -2602,7 +2690,7 @@ class Capabilities:
         last = int(line_end) if line_end is not None else None
         if last is not None and last < start:
             raise RuntimeFault("invalid_arguments", "line_end must be >= line_start")
-        budget = int(self.cfg.max_read_chars)
+        budget = int(budget or self.cfg.max_read_chars)
         try:
             with target.open("rb") as handle:
                 first = handle.read(8192)
@@ -2642,7 +2730,7 @@ class Capabilities:
                         skipped.append((n, line.rstrip("\r\n")[:MAX_LINE_CHARS], length))
                         continue
                     text = _numbered(n, line.rstrip("\r\n"), length, budget)
-                    if out and (len(out) >= MAX_READ_LINES or used + len(text) + 1 > budget):
+                    if out and (len(out) >= max_lines or used + len(text) + 1 > budget):
                         more = True
                         break
                     out.append(text)

@@ -355,6 +355,31 @@ def _parse(ext, text):
     return _parse_pattern(_EXT_KIND[ext], text)
 
 
+_MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_MD_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+\S")
+OUTLINE_EXTS = frozenset((".py", ".md", ".markdown", *_EXT_KIND))
+
+
+def outline(ext, text):
+    """Rows of a file's outline, one per def (or Markdown heading), as workspace map prints them
+    (line, a bar, the signature indented by depth); None when the file has none or can't be parsed."""
+    if ext in (".md", ".markdown"):
+        rows, fence = [], None
+        for number, line in enumerate(text.split("\n"), 1):
+            line = line.rstrip("\r")
+            if m := _MD_FENCE.match(line):
+                fence = None if fence == m.group(1)[0] else fence or m.group(1)[0]
+            elif fence is None and (m := _MD_HEADING.match(line)):
+                rows.append(f"{number}│" + "    " * (len(m.group(1)) - 1) + line.strip()[:MAX_SIG])
+        return rows or None
+    if ext not in OUTLINE_EXTS:
+        return None
+    defs, _, error = _parse(ext, text)
+    if error:
+        return None
+    return [f"{line}│" + "    " * depth + signature for _, signature, depth, _, line in defs] or None
+
+
 # --- file list -----------------------------------------------------------
 
 def _ext(name):
