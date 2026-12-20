@@ -6751,35 +6751,37 @@ def test_an_idle_stop_that_raises_as_the_process_exits_waits_for_the_pumps_too(t
 
 
 class _EndlessPump:
-    """A pump that never ends: each join waits its whole timeout."""
+    """A pump that never ends: each join waits its whole timeout. Only the idle watcher's joins are recorded:
+    execute's own join of a process's pumps lands here too, whenever the loaded PC runs it."""
 
-    def __init__(self, waited):
-        self.waited = waited
+    def __init__(self, timeouts):
+        self.timeouts = timeouts
 
     def is_alive(self):
         return True
 
     def join(self, timeout=None):
-        started = time.monotonic()
+        if "_watch_idle" in threading.current_thread().name:
+            self.timeouts.append(timeout)
         time.sleep(timeout or 0)
-        self.waited.append(time.monotonic() - started)
 
 
 def test_an_idle_stop_shares_one_deadline_across_the_pumps(tmp_path, monkeypatch):
     server = make(tmp_path)
-    real, items, waited = server.processes._stop, [], []
+    real, items, timeouts = server.processes._stop, [], []
 
     def raises_after(item, force):
         items.append(item)
         real(item, force)
         item.proc.wait(10)
-        item.pumps = [_EndlessPump(waited), _EndlessPump(waited)]
+        item.pumps = [_EndlessPump(timeouts), _EndlessPump(timeouts)]
         raise OSError("job already closed")
     monkeypatch.setattr(server.processes, "_stop", raises_after)
     server.cap.execute([sys.executable, "-c", SILENT], timeout=6, idle_timeout=1)
     for watcher in [t for t in threading.enumerate() if "_watch_idle" in t.name]:
         watcher.join(30)
-    assert items and len(waited) == 2 and sum(waited) <= 1.5, waited
+    # The first join may take the whole 1 s deadline, so the second has nothing left (a deadline per pump gives it 1 s).
+    assert items and len(timeouts) == 2 and timeouts[0] <= 1 and timeouts[1] <= 0.5, timeouts
     # Something still holds the output, so the failed stop is news.
     assert "job already closed" in items[0].stop_error
 
