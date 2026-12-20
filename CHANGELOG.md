@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A plain `filesystem` `read` (no `line_start`/`line_end`, `offset`, `max_bytes`, `pages` or `max_chars`) of a text file over the new `read_outline_bytes` (default 18000; 0 turns it off) returns an outline of its definitions or Markdown headings, its line count and its first lines (under 12,000 characters of JSON for any file) instead of up to `max_file_read_bytes` of text. **Behaviour change:** new `full: true` reads the file whole, as before. A read a `program` makes is never outlined. `call_log` lines add `nested`, `image`, `outline` and `full` (after `progress`, before `result`); summing `chars` over the lines without `nested` gives what reached the model.
 - `process` `wait` now blocks up to 270000 ms per call (`wait_ms`, or `timeout` in seconds), up from 60000; the default stays 60000 and a larger value is clamped to 270000, as one above 60000 was before. Quick ends a tool call at 300 s, and every extra poll costs the agent a model turn. `read`'s `wait_ms` still caps at 60000.
 - `execute` and `git` leave the `command` echo out of a successful result (`success: true`); a failure (`success: false`, or an `error_type`) still has it.
 - `search` and each `multi_search` entry return `applied_excludes` only when the call passed `exclude` or found nothing.

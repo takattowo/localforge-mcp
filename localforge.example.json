@@ -10,6 +10,7 @@
   "execute_background_after_seconds": 120,
   "max_capture_bytes": 1000000,
   "max_file_read_bytes": 1000000,
+  "read_outline_bytes": 18000,
   "process_buffer_bytes": 4000000,
   "process_ttl_seconds": 3600,
   "max_processes": 50,
