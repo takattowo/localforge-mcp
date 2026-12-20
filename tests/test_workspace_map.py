@@ -479,9 +479,9 @@ def test_untracked_folders_stop_at_repo_map_max_files_and_say_so(tmp_path):
     for n in range(5):
         (repo / "new" / f"m{n}.py").write_text(f"def made_{n}():\n    pass\n")
     result = _map(make(tmp_path, repo_map_max_files=4), repo)
-    assert "untracked folders were listed in part (file cap or time limit)" in result["notes"]
+    assert "untracked folders may be listed in part (file cap or time limit)" in result["notes"]
     assert [p for p in _paths(result) if p.startswith("new/")] == ["new/m0.py"]  # 3 tracked + 1 = the cap
-    assert "untracked folders were listed in part (file cap or time limit)" not in _map(make(tmp_path), repo)["notes"]
+    assert "untracked folders may be listed in part (file cap or time limit)" not in _map(make(tmp_path), repo)["notes"]
 
 
 class _Clock:
@@ -514,7 +514,7 @@ def test_the_untracked_walk_gets_half_the_time_budget_from_the_start_of_the_list
     monkeypatch.setattr(server.cap, "_repo_map_git", slow)
     result = _map(server, repo)
     assert _paths(result) == ["app.py", "core/engine.py"]
-    assert "untracked folders were listed in part (file cap or time limit)" in result["notes"]
+    assert "untracked folders may be listed in part (file cap or time limit)" in result["notes"]
 
 
 @needs_git

@@ -1315,7 +1315,8 @@ class Capabilities:
                     names += [name for name in walked if name not in drop]
         notes = []
         if cut and names is not None:
-            notes.append("untracked folders were listed in part (file cap or time limit)")
+            # The hook runs before folders too, so the cap or time can be hit with nothing left to drop.
+            notes.append("untracked folders may be listed in part (file cap or time limit)")
         if names == []:
             # Only when git ignores the folder itself, not when it merely ignores the files in it.
             ignored = self._repo_map_git(root, "check-ignore", "-q", "--", str(root))
