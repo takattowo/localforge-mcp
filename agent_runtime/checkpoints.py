@@ -784,12 +784,11 @@ class CheckpointStore:
 
     def prune(self):
         """Drop whole groups, never part of one: first any group over max_bytes or MAX_ENTRIES on
-        its own, then those whose newest entry is past max_age_seconds (never the newest group, unless it alone is
-        over the limit),
-        then the oldest while the blobs they reference total over max_bytes or the entries number
-        over MAX_ENTRIES, skipping any whose last entry was saved in the last minute and the group
-        saved to last (a call may still be saving).
-        Then delete blobs nothing references."""
+        its own, then those whose newest entry is past max_age_seconds (never the newest group,
+        unless it alone is over the limit), then the oldest while the blobs they reference total
+        over max_bytes or the entries number over MAX_ENTRIES, skipping any whose last entry was
+        saved in the last minute and the group saved to last (a call may still be saving). Then
+        delete blobs nothing references."""
         self._require()
         with self._lock:
             if self._prune_paused:  # a restore is reading blobs: the prune runs when it ends

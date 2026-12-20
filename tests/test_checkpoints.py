@@ -1413,6 +1413,7 @@ def test_an_aged_group_saved_to_again_before_the_retry_is_kept_and_the_retry_arm
     def save(name, group):
         (work / name).write_bytes(name.encode())
         store.save(work / name, group=group, action="write")
+
     group_a = store.begin()
     save("a", group_a)
     clock.advance(1)
