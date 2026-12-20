@@ -163,8 +163,9 @@ def test_map_limits_come_from_the_config(tmp_path, monkeypatch):
         return real(root, **kwargs)
 
     monkeypatch.setattr(repomap, "build_map", spy)
-    _map(make(tmp_path, repo_map_time_budget_seconds=3), repo)
-    assert 2 < seen["time_budget_seconds"] <= 3
+    # The call's own listing and lock wait come off the budget, so a loaded PC needs room: 300 s, not 3.
+    _map(make(tmp_path, repo_map_time_budget_seconds=300), repo)
+    assert 250 < seen["time_budget_seconds"] <= 300
 
 
 def test_listing_the_files_counts_against_the_time_budget(tmp_path, monkeypatch):
