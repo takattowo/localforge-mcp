@@ -2913,6 +2913,9 @@ class Capabilities:
         # With require_absolute_paths, edits must name absolute paths; absolute hits keep them the file that was read.
         if not self.cfg.require_absolute_paths:
             out = self._short_paths(base, out)
+        # applied_excludes says what was left out: shown for the caller's own exclude, or when nothing was found.
+        if not exclude and (out.get("results") or out.get("counts")):
+            out.pop("applied_excludes", None)
         return self._noted(out, note)
 
     @staticmethod
@@ -3646,7 +3649,9 @@ class Capabilities:
         out, out_cut, out_path = self._inline_output(
             "stdout", _cap_new_files(redact(out.decode("utf-8", "replace"))))
         err, err_cut, err_path = self._inline_output("stderr", redact(err.decode("utf-8", "replace")))
-        reply = {"success": result.returncode == 0, "command": command, "cwd": str(work),
+        # The command is echoed on a failure only: after a success the caller knows what it ran.
+        reply = {"success": result.returncode == 0, **({} if result.returncode == 0 else {"command": command}),
+                 "cwd": str(work),
                  "exit_code": result.returncode, "stdout": out, "stderr": err,
                  "stdout_truncated": out_cut, "stderr_truncated": err_cut,
                  "duration_ms": int((time.monotonic() - started) * 1000),
@@ -3862,7 +3867,9 @@ class Capabilities:
         err, err_cut, err_path = self._inline_output("stderr", err)
         out_cut = out_cut or "stdout" in dropped
         err_cut = err_cut or "stderr" in dropped
-        result = {"success": (proc.returncode == 0 or note is not None) and error_type is None, "command": command, "cwd": str(work),
+        succeeded = (proc.returncode == 0 or note is not None) and error_type is None
+        # The command is echoed on a failure only: after a success the caller knows what it ran.
+        result = {"success": succeeded, **({} if succeeded else {"command": command}), "cwd": str(work),
                 "exit_code": proc.returncode, "stdout": out, "stderr": err,
                 "stdout_truncated": out_cut, "stderr_truncated": err_cut,
                 "duration_ms": int((time.monotonic() - started) * 1000), "error_type": error_type}

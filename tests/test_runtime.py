@@ -506,19 +506,65 @@ def test_missing_relative_path_is_retried_from_the_git_root(tmp_path):
         denied.cap.filesystem("read", "src/app.py")
     assert exc.value.code == "path_not_found" and "Git root" not in exc.value.message
 
-def test_git_log_default_count_gives_way(tmp_path):
+def test_git_log_default_count_gives_way(tmp_path, monkeypatch):
     if shutil.which("git") is None:
         pytest.skip("git unavailable")
     server = make(tmp_path)
     for argv in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
                  ["config", "commit.gpgsign", "false"], ["commit", "-q", "--allow-empty", "-m", "base"]):
         assert server.cap.git("run", argv)["success"]
+    ran, real = [], server.cap.execute
+
+    def spy(command, **kwargs):
+        ran.append(command)
+        return real(command, **kwargs)
+    monkeypatch.setattr(server.cap, "execute", spy)
     for args in ([], ["--grep", "-n"], ["--author", "-5"], ["-S", "-1"], ["--", "-5"]):
         out = server.call("git", {"action": "log", "args": args})
-        assert out["success"] and out["command"].count("20") == 1, (args, out)
+        assert out["success"] and ran.pop().count("20") == 1, (args, out)
     for args in (["-1"], ["-n", "1"], ["-n1"], ["--max-count=1"], ["--max-count", "1"], ["--grep", "x", "-1"]):
         out = server.call("git", {"action": "log", "args": args})
-        assert out["success"] and "20" not in out["command"], (args, out)
+        assert out["success"] and "20" not in ran.pop(), (args, out)
+
+
+def test_execute_and_git_echo_the_command_only_on_failure(tmp_path):
+    server = make(tmp_path)
+    ok = server.call("execute", {"command": [sys.executable, "-c", "print('hi')"]})
+    assert ok["success"] is True and "command" not in ok and ok["stdout"].strip() == "hi"
+    bad = server.call("execute", {"command": [sys.executable, "-c", "import sys; sys.exit(3)"]})
+    assert bad["success"] is False and bad["command"][-1] == "import sys; sys.exit(3)"
+    slow = server.cap.execute([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5, kill_on_timeout=True)
+    assert slow["success"] is False and slow["error_type"] and "command" in slow
+    if shutil.which("git") is None:
+        pytest.skip("git unavailable")
+    assert server.call("git", {"action": "run", "args": ["init", "-q"]})["success"]
+    (tmp_path / "new.txt").write_text("x\n")
+    for call in ({"action": "status"}, {"action": "diff", "include_untracked": True}):
+        out = server.call("git", call)
+        assert out["success"] is True and "command" not in out, (call, out)
+    broken = server.call("git", {"action": "run", "args": ["no-such-subcommand"]})
+    assert broken["success"] is False and "no-such-subcommand" in broken["command"]
+
+
+def test_search_reports_applied_excludes_only_when_asked_or_empty(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hello UserService\n")
+    found = server.cap.search("UserService")
+    assert found["results"] and "applied_excludes" not in found
+    extra = server.cap.search("UserService", exclude=["skip/"])
+    assert extra["results"] and "skip/" in extra["applied_excludes"]
+    assert "**/.git/" in server.cap.search("no-such-text")["applied_excludes"]
+    assert "**/.git/" in server.cap.search(files_only=True, glob=["*.nope"])["applied_excludes"]
+    counted = server.cap.search("UserService", count=True)
+    assert counted["counts"] and "applied_excludes" not in counted
+    assert "applied_excludes" in server.cap.search("no-such-text", count=True)
+    single = server.cap.search("UserService", path="a.txt")
+    assert single["results"] and "applied_excludes" not in single
+    out = server.call("multi_search", {"searches": [
+        {"query": "UserService", "label": "hit"}, {"query": "no-such-text", "label": "miss"},
+        {"query": "UserService", "exclude": ["skip/"], "label": "excluded"}]})
+    hit, miss, excluded = out["results"]
+    assert "applied_excludes" not in hit and "applied_excludes" in miss and "skip/" in excluded["applied_excludes"]
 
 def test_git_diff_can_include_untracked_files(tmp_path):
     if shutil.which("git") is None:
@@ -802,7 +848,7 @@ def test_search_defaults_and_guards(tmp_path, no_rg):
     assert os.path.join("src", "hit.py") in paths
     assert not any(".venv" in p for p in paths)
     assert not any("big.py" in p for p in paths)
-    assert "**/.git/" in content["applied_excludes"]
+    assert "applied_excludes" not in content  # found something and no exclude was passed
     ctx = server.cap.search("UserService", path="src/hit.py", context_lines=1)
     [hit] = ctx["results"][0]["matches"]
     assert hit["line"] == 2
@@ -1922,7 +1968,7 @@ def test_search_single_file_with_rg(tmp_path):
     out = server.cap.search("UserService", path="a.txt")
     assert out["engine"] == "ripgrep"
     assert len(out["results"]) == 1 and out["results"][0]["matches"][0]["line"] == 1
-    assert "**/.git/" in out["applied_excludes"]
+    assert "applied_excludes" not in out
 
 
 def test_execute_timeout_above_default_warns(tmp_path):
