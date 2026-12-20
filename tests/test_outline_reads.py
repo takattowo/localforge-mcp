@@ -239,6 +239,19 @@ def test_encodings_and_byte_order_marks_are_respected(tmp_path):
         assert result["outline"].startswith("1│class Alpha:\n2│"), name
 
 
+@pytest.mark.parametrize("name, encoding, codec, eol", [
+    ("u32.py", "utf-32", "utf-32", "\n"), ("u16le.py", "utf-16", "utf-16-le", "\n"), ("crlf.py", "utf-8", "utf-8", "\r\n")])
+def test_outline_line_numbers_match_the_numbered_head(tmp_path, name, encoding, codec, eol):
+    text = (PY + PAD * 4000).replace("\n", eol)
+    put(tmp_path, name, text, codec)
+    result = read(make(tmp_path), name, encoding=encoding)
+    head = dict(line.split("\t", 1) for line in result["content"].split("\n"))
+    rows = [row.split("│", 1) for row in result["outline"].split("\n")]
+    assert [number for number, _ in rows] == ["1", "2", "5", "9"]
+    for number, signature in rows:
+        assert head[number].strip().startswith(signature.strip().split("(")[0])
+
+
 # --- config ----------------------------------------------------------------------------
 
 def test_read_outline_bytes_zero_turns_outline_reads_off(tmp_path):
