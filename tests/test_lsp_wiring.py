@@ -793,6 +793,16 @@ def test_deleting_a_subfolder_of_a_server_root_leaves_the_server_running(lsp_ser
     assert servers(server) == [(str((ws / "pkg").resolve()), "ready")]
 
 
+@pytest.mark.lsp
+def test_a_refused_folder_delete_leaves_its_server_running(lsp_server):
+    server, ws = lsp_server()
+    started(server, tl.touch(ws / "pkg" / "a.py"))
+    with pytest.raises(RuntimeFault):
+        fs(server, "delete", ws / "pkg")  # not recursive, and the folder is not empty
+    assert (ws / "pkg" / "a.py").exists()
+    assert servers(server) == [(str((ws / "pkg").resolve()), "ready")]
+
+
 # --- checkpoint restore and undo tell the servers too (D5) ---
 
 @pytest.mark.lsp

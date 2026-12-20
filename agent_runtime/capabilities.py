@@ -2263,7 +2263,7 @@ class Capabilities:
                     else:
                         ids = []  # an empty folder has nothing to back up, and a full one is refused
                     lsp_snap = self.lsp.snapshot(target)
-                    if target.is_dir():
+                    if target.is_dir() and (recursive or not any(target.iterdir())):  # else _delete refuses it
                         self.lsp.release(target)
                     _delete(target, recursive)
                 except OSError as e:
@@ -2289,10 +2289,10 @@ class Capabilities:
                     saved["checkpoint"] = {"source": ids[0], "destination": ids[1]}
                 skip_note = saved.pop("note", None)
                 lsp_snap, replaced = self.lsp.snapshot(target), dest.is_file()
-                if target.is_dir():
-                    self.lsp.release(target)
                 try:
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                    if target.is_dir():
+                        self.lsp.release(target)
                     # The resolved dest has the on-disk case; the name asked for may not.
                     wanted = Path(str(destination).rstrip("/\\")).name
                     if (wanted and wanted != target.name and dest.exists() and os.path.samefile(target, dest)
