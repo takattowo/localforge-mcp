@@ -29,7 +29,12 @@ jobs:
           python -m pytest -q -rfE | Tee-Object -FilePath $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            $found = @(Select-String -Path $log -Pattern '^(FAILED|ERROR) \S+\.py')
+            $found = @(Select-String -LiteralPath $log -Pattern '^(FAILED|ERROR) \S+\.py')
+            # GitHub shows at most 10 error annotations per step: a total line, then the first 9.
+            if ($found.Count -gt 10) {
+              "::error title=pytest::$($found.Count) failed or errored; the first 9 follow"
+              $found = $found[0..8]
+            }
             $found | ForEach-Object { '::error title=pytest::' + ($_.Line -replace '%', '%25') }
             if ($found.Count -eq 0) { "::error title=pytest::pytest exited with code $code" }
             exit $code
