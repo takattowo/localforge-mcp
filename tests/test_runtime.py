@@ -1846,6 +1846,25 @@ def test_default_env_inherits_systemdrive(tmp_path, monkeypatch):
         assert env["SYSTEMDRIVE"] == "C:"
 
 
+def test_execute_child_inherits_user_and_machine_names(tmp_path, monkeypatch):
+    # getpass.getuser() needs USERNAME, and platform.machine() the processor variables, in a Windows child.
+    names = ["USERNAME", "USERDOMAIN", "COMPUTERNAME", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"]
+    server = make(tmp_path)
+    server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
+    for name in names:
+        monkeypatch.setenv(name, f"lf-{name.lower()}")
+    out = server.call("execute", {"command": [sys.executable, "-c",
+                                              "import os; print(*[os.environ.get(n, 'MISSING') for n in "
+                                              f"{names!r}], sep=',')"]})
+    assert out["success"], out
+    assert out["stdout"].strip().split(",") == [f"lf-{name.lower()}" for name in names]
+
+
+def test_example_config_inherits_what_the_default_does(tmp_path):
+    text = (Path(__file__).resolve().parent.parent / "localforge.example.json").read_text(encoding="utf-8")
+    assert json.loads(text)["inherit_environment"] == Config(str(tmp_path)).inherit_environment
+
+
 def test_gh_counts_as_network(tmp_path):
     server = make(tmp_path)
     ok = server.policy.authorize_command(["gh", "pr", "list"], str(tmp_path))

@@ -51,7 +51,8 @@ class Config:
     inherit_environment: list[str] = field(default_factory=lambda: [
         "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC",
         "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
-        "ProgramData", "SystemDrive",
+        "ProgramData", "SystemDrive", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+        "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
     ])
     deny_environment: list[str] = field(default_factory=lambda: [
         "*TOKEN*", "*SECRET*", "*PASSWORD*", "*KEY*", "AWS_*", "AZURE_*",

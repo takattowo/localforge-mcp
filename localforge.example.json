@@ -17,7 +17,8 @@
   "inherit_environment": [
     "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC",
     "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
-    "ProgramData", "SystemDrive"
+    "ProgramData", "SystemDrive", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"
   ],
   "deny_environment": [
     "*TOKEN*", "*SECRET*", "*PASSWORD*", "*KEY*", "AWS_*", "AZURE_*", "GITHUB_*", "NPM_TOKEN"
