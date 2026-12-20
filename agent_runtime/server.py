@@ -810,7 +810,7 @@ class Server:
                     raise self._unknown_argument(name, key)
                 return
 
-    def call(self, name, arguments, images=False, program=False, nested=False):
+    def call(self, name, arguments, images=False, from_program=False, nested=False):
         start = time.monotonic()
         # Only the request's own call logs progress, not the calls a batch or program makes on this thread.
         progress, self._request.progress = getattr(self._request, "progress", False), False
@@ -824,7 +824,7 @@ class Server:
         try:
             # Calls on this thread now (batch and program run theirs here) know their image would be dropped.
             self.cap.images.dropped = not images
-            self.cap.calling.program = in_program or program
+            self.cap.calling.program = in_program or from_program
             value = self._dispatch(name, arguments)
             if not images and isinstance(value, dict) and IMAGE_KEY in value:
                 del value[IMAGE_KEY]
@@ -853,7 +853,7 @@ class Server:
                 self._log_to_client("info", f"tool={name} ms={elapsed} {fault}")
             if self.cfg.call_log and not self._call_log_off:
                 self._log_call(name, elapsed, fault, value, arguments, failure, progress,
-                               nested=nested or program, outlined=outlined)
+                               nested=nested or from_program, outlined=outlined)
 
     def _log_call(self, name, ms, fault, value, arguments=None, failure=None, progress=False, nested=False,
                   outlined=False):
@@ -868,7 +868,9 @@ class Server:
                  **({"nested": True} if nested else {}),
                  **({"image": True} if isinstance(value, dict) and value.get(IMAGE_KEY) else {}),
                  **({"outline": True} if outlined else {}),
-                 **({"full": True} if isinstance(arguments, dict) and arguments.get("full") is True else {}),
+                 # Mirrors _coerce, which reads a boolean argument given as a string by this rule.
+                 **({"full": True} if isinstance(arguments, dict) and str(arguments.get("full")).strip().lower() == "true"
+                    else {}),
                  "result": "failed" if failed else fault, "ms": ms}
         # Logging must never fail a call: on the first failure it warns and stays off, so the log has no silent gap.
         try:

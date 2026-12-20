@@ -368,3 +368,36 @@ def test_a_sequential_batch_line_never_picks_up_a_nested_read(tmp_path):
     assert "outline" not in batch and "nested" not in batch
     # The flag does not leak into the next direct call either.
     assert "outline" not in stat and "nested" not in stat
+
+
+@pytest.mark.parametrize("value, logged", [(True, True), ("true", True), ("TRUE", True), (" true ", True),
+                                           (False, False), ("false", False)])
+def test_the_call_log_marks_full_by_the_rule_that_reads_it(tmp_path, value, logged):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    big_py(tmp_path)
+    server.call("filesystem", {"action": "read", "path": "m.py", "full": value})
+    (entry,) = log_lines(log)
+    assert ("full" in entry) is logged
+
+
+def test_a_programs_batch_and_its_inner_reads_log_nested(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    big_py(tmp_path)
+    code = ("one = {'tool': 'filesystem', 'arguments': {'action': 'read', 'path': 'm.py'}}\n"
+            "lf.batch(calls=[one, one])\nreturn 1")
+    server.call("program", {"code": code})
+    *inner, batch, program = log_lines(log)
+    assert len(inner) == 2 and all(line["nested"] is True and "outline" not in line for line in inner)
+    assert batch["tool"] == "batch" and batch["nested"] is True
+    assert program["tool"] == "program" and "nested" not in program
+
+
+def test_a_call_made_for_a_program_is_logged_nested(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    big_py(tmp_path)
+    assert "outline" not in server.call("filesystem", {"action": "read", "path": "m.py"}, from_program=True)
+    (entry,) = log_lines(log)
+    assert entry["nested"] is True and "outline" not in entry

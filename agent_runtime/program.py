@@ -184,7 +184,7 @@ class _Run:
             self.rows.append(row)
             self.in_calls += 1
         try:
-            value = self.server.call(name, arguments, program=True)
+            value = self.server.call(name, arguments, from_program=True)
         except RuntimeFault as e:
             row["status"] = "error"
             error = LocalForgeError(e.code, e.message, e.data)
