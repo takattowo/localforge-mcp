@@ -375,11 +375,11 @@ def test_request_results_and_errors(make):
 
 
 def test_timeout_sends_cancel_request(make, tmp_path):
-    client = make(delays={"slow/op": 1.0})
+    client = make(delays={"slow/op": 5.0})  # the bounds below only have to tell a 0.2 s timeout from waiting the 5 s out
     started = time.monotonic()
     with pytest.raises(lsp.LspError) as e:
         client.request("slow/op", {}, 0.2)
-    assert e.value.kind == "timeout" and time.monotonic() - started < 1
+    assert e.value.kind == "timeout" and time.monotonic() - started < 4
     wait_until(lambda: logged(tmp_path, "$/cancelRequest"))
     assert logged(tmp_path, "$/cancelRequest")[0]["params"] == {"id": logged(tmp_path, "slow/op")[0]["id"]}
 
@@ -598,7 +598,7 @@ def test_wait_for_uses_the_clock(tmp_path):
     try:
         started = time.monotonic()
         assert client.wait_for(lambda: False, 5) is False
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 3  # a real wait would take 5 s
     finally:
         client.close()
 
@@ -836,12 +836,13 @@ def test_csharp_opt_in_sdk_check_and_solution(manager, tmp_path):
 
 
 def test_lazy_start_then_wait_until_ready(manager, tmp_path):
-    m = manager({"python": fake_spec(tmp_path, start_delay=0.3)})
+    m = manager({"python": fake_spec(tmp_path, start_delay=4)})
     f = touch(tmp_path / "a.py")
     started = time.monotonic()
     r = m.ensure(f)
-    assert (r["status"], r["state"]) == ("starting", "starting") and time.monotonic() - started < 0.2
-    assert m.ensure(f, wait=5)["status"] == "ok"
+    # ensure answers at once; the 4 s start delay is what a blocking ensure would wait out.
+    assert (r["status"], r["state"]) == ("starting", "starting") and time.monotonic() - started < 3
+    assert m.ensure(f, wait=60)["status"] == "ok"
     assert len(logged(tmp_path, "initialize")) == 1
 
 
@@ -890,11 +891,11 @@ def test_the_first_csharp_op_returns_starting_while_the_sdk_check_runs(manager, 
     spec, repo, f = csharp_repo(tmp_path)
 
     def slow_run(argv):
-        time.sleep(1)
+        time.sleep(4)
         return "10.0.102 [sdk]\n"
     m = manager({"csharp": spec}, opt_in={"csharp": [str(repo)]}, run=slow_run)
     started = time.monotonic()
-    assert m.ensure(f)["status"] == "starting" and time.monotonic() - started < 0.5
+    assert m.ensure(f)["status"] == "starting" and time.monotonic() - started < 3
     ok(m, f)
 
 
