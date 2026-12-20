@@ -1,4 +1,5 @@
 """Language servers wired into LocalForge: config, the lsp tool, edit checks, read warm-up, change notices."""
+import itertools
 import json
 import os
 import sys
@@ -740,10 +741,18 @@ def test_a_walk_past_walk_seconds_stops_there_and_says_so(lsp_server, monkeypatc
     for name in ("pkg/a.py", "pkg/b.py", "pkg/c.py"):
         tl.touch(ws / name)
     seen = spy(server, ws, monkeypatch)
-    ticks = iter(range(1000))  # one second per look at the clock: the deadline is 0 + WALK_SECONDS
-    monkeypatch.setattr(lsp_bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    w = lsp_bridge.WALK_SECONDS
+    # The deadline is 0 + w: looks 1 (folder pkg) and 2 (a.py) come at it, 3 (b.py) past it.
+    ticks = itertools.chain([0, w, w], itertools.count(w + 1))
+
+    class Time:  # lsp_bridge's time module, only its monotonic faked
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return next(ticks)
+    monkeypatch.setattr(lsp_bridge, "time", Time())
     r = fs(server, "delete", ws / "pkg", recursive=True)
-    # Looks 1 (folder pkg) and 2 (a.py) are in time, 3 (b.py) is past it.
     assert "language servers may be stale" in r["note"] and seen == [[("pkg/a.py", 3)]]
 
 
