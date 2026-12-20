@@ -2626,7 +2626,9 @@ class Capabilities:
 
     def _read_outline(self, target, encoding, size):
         """The reply to a plain read of a text file over read_outline_bytes: its outline (when it has one), its
-        line count and its first lines, numbered as line mode numbers them, within OUTLINE_REPLY_CHARS of JSON."""
+        line count and its first lines, numbered as line mode numbers them: at most OUTLINE_HEAD_LINES lines and
+        OUTLINE_HEAD_CHARS characters (OUTLINE_SHORT_HEAD_CHARS with an outline, which is itself cut at
+        OUTLINE_CHARS), all counted as JSON, so about 12000 characters in all."""
         room = int(self.cfg.max_read_chars)
         head = self._read_lines(target, encoding, 1, OUTLINE_HEAD_LINES,
                                 budget=min(OUTLINE_HEAD_CHARS, room), max_lines=OUTLINE_HEAD_LINES)
@@ -2685,7 +2687,7 @@ class Capabilities:
                     return None
         return count + (last not in ("", "\n"))
 
-    def _read_lines(self, target, encoding, line_start, line_end, budget=None, max_lines=MAX_READ_LINES):
+    def _read_lines(self, target, encoding, line_start, line_end, budget=None, max_lines=None):
         """Line-mode read as numbered text, one "N<TAB>line" per line.
 
         Reads in bounded pieces, so memory stays bounded however long
@@ -2709,6 +2711,7 @@ class Capabilities:
         if last is not None and last < start:
             raise RuntimeFault("invalid_arguments", "line_end must be >= line_start")
         budget = int(budget or self.cfg.max_read_chars)
+        max_lines = max_lines or MAX_READ_LINES
         try:
             with target.open("rb") as handle:
                 first = handle.read(8192)
