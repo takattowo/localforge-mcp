@@ -2666,9 +2666,9 @@ class Capabilities:
         try:
             with target.open("rb") as handle:
                 data = handle.read(int(self.cfg.repo_map_max_file_bytes) + 1)
-            if len(data) > repomap.MINIFIED_BYTES and len(data) > repomap.MINIFIED_LINE * (data.count(b"\n") + 1):
-                return None
             text, _ = _split_bom(data.decode(_file_codec(encoding, data[:4]), "replace"))
+            if repomap.is_minified(len(text), text.count("\n")):
+                return None
             return repomap.outline(ext, text)
         except Exception:  # a failed parse is no outline, not an error
             return None

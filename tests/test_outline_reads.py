@@ -4,7 +4,7 @@ import json
 import re
 
 import pytest
-from agent_runtime import capabilities
+from agent_runtime import capabilities, repomap
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
 from test_runtime import make
@@ -89,6 +89,38 @@ def test_a_markdown_outline_lists_headings_outside_fenced_blocks(tmp_path):
     put(tmp_path, "a.md", "# Title\n\n```\n# not a heading\n```\n\n## Section\ntext\n### Sub\n~~~\n## also not\n~~~\n"
                           + "pad\n" * 5000)
     assert read(make(tmp_path), "a.md")["outline"] == "1│# Title\n7│    ## Section\n9│        ### Sub"
+
+
+def test_markdown_fences_close_only_on_the_same_character_and_enough_of_it(tmp_path):
+    pad = "pad\n" * 5000
+    put(tmp_path, "a.md", "# Title\n````\n# in a\n```\n# in b\n```python\n# in c\n````\n## After\n" + pad)
+    put(tmp_path, "b.md", "# Top\n```\n# x\n~~~\n# y\n```\n## After\n" + pad)
+    put(tmp_path, "c.md", "# Top\n``` a`b\n# still a heading\n" + pad)
+    server = make(tmp_path)
+    assert read(server, "a.md")["outline"] == "1│# Title\n9│    ## After"
+    assert read(server, "b.md")["outline"] == "1│# Top\n7│    ## After"
+    assert read(server, "c.md")["outline"] == "1│# Top\n3│# still a heading"
+
+
+def test_markdown_front_matter_is_not_scanned_for_headings(tmp_path):
+    pad = "pad\n" * 5000
+    put(tmp_path, "a.md", "---\n# comment\ntitle: x\n---\n# Real\n" + pad)
+    put(tmp_path, "b.md", "---\n# comment\n...\n# Real\n" + pad)
+    server = make(tmp_path)
+    assert read(server, "a.md")["outline"] == "5│# Real"
+    assert read(server, "b.md")["outline"] == "4│# Real"
+
+
+def test_minified_is_judged_per_character_so_wide_encodings_get_an_outline(tmp_path):
+    assert repomap.is_minified(10_001, 0) and not repomap.is_minified(10_000, 0)
+    assert not repomap.is_minified(20_000, 39) and repomap.is_minified(20_001, 39)
+    text = "".join(f"def f{i}(a, b): return 1  # " + "x" * 110 + "\n" for i in range(90))
+    raw = put(tmp_path, "w.py", text, "utf-32")
+    # By bytes this file counts as minified, by characters it does not.
+    assert len(raw) > repomap.MINIFIED_LINE * (raw.count(b"\n") + 1) and len(text) < repomap.MINIFIED_LINE * 91
+    assert read(make(tmp_path), "w.py", encoding="utf-32")["outline"].startswith("1│def f0(a, b):")
+    put(tmp_path, "min.js", "function a(){" + "var b=1;" * 8000 + "}\n")
+    assert "outline" not in read(make(tmp_path), "min.js")
 
 
 @pytest.mark.parametrize("name", ["a.json", "a.log", "a.txt"])

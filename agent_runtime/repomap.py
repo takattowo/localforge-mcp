@@ -355,7 +355,12 @@ def _parse(ext, text):
     return _parse_pattern(_EXT_KIND[ext], text)
 
 
-_MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+def is_minified(size, newlines):
+    """Whether a file of size bytes (or characters) and that many line breaks is minified or generated."""
+    return size > MINIFIED_BYTES and size > MINIFIED_LINE * (newlines + 1)
+
+
+_MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _MD_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+\S")
 OUTLINE_EXTS = frozenset((".py", ".md", ".markdown", *_EXT_KIND))
 
@@ -364,12 +369,20 @@ def outline(ext, text):
     """Rows of a file's outline, one per def (or Markdown heading), as workspace map prints them
     (line, a bar, the signature indented by depth); None when the file has none or can't be parsed."""
     if ext in (".md", ".markdown"):
+        lines = text.split("\n")
+        first = 0
+        if lines[0].rstrip("\r") == "---":  # YAML front matter, up to its closing --- or ...
+            first = next((i + 1 for i, line in enumerate(lines[1:], 1) if line.rstrip("\r") in ("---", "...")), 0)
         rows, fence = [], None
-        for number, line in enumerate(text.split("\n"), 1):
+        for number, line in enumerate(lines[first:], first + 1):
             line = line.rstrip("\r")
-            if m := _MD_FENCE.match(line):
-                fence = None if fence == m.group(1)[0] else fence or m.group(1)[0]
-            elif fence is None and (m := _MD_HEADING.match(line)):
+            m = _MD_FENCE.match(line)
+            if fence:
+                if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip(" \t"):
+                    fence = None
+            elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                fence = m.group(1)
+            elif m := _MD_HEADING.match(line):
                 rows.append(f"{number}│" + "    " * (len(m.group(1)) - 1) + line.strip()[:MAX_SIG])
         return rows or None
     if ext not in OUTLINE_EXTS:
@@ -715,7 +728,7 @@ def build_map(root, *, files=None, budget_tokens=1000, focus=None, max_files=200
                 if status == "skip":
                     continue
                 if hit is None:
-                    if len(data) > MINIFIED_BYTES and len(data) > MINIFIED_LINE * (data.count(b"\n") + 1):
+                    if is_minified(len(data), data.count(b"\n")):
                         hit = _MINIFIED
                     else:
                         hit = _parse(_ext(rel), data.decode("utf-8-sig", "replace"))
