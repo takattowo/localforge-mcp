@@ -4,6 +4,7 @@ import json
 import re
 
 import pytest
+from agent_runtime import capabilities
 from agent_runtime.config import Config
 from agent_runtime.errors import RuntimeFault
 from test_runtime import make
@@ -118,6 +119,43 @@ def test_a_long_outline_is_cut_with_a_line_saying_how_many_are_left(tmp_path):
     assert left and len(rows) - 1 + int(left.group(1)) == 5000
     assert rows[0] == "1│def function_number_0(a, b):" and result["total_lines"] == 10000
     assert json_size(result) < 12_000
+
+
+# --- what the reply says it left out -----------------------------------------------
+
+def test_truncated_also_counts_a_cut_line_and_next_line_needs_lines_left(tmp_path):
+    put(tmp_path, "one.txt", "x" * 20_011)
+    one = read(make(tmp_path), "one.txt")
+    assert (one["total_lines"], one["truncated"]) == (1, True) and "next_line" not in one
+    assert "A line was cut" in one["note"] and "needs full: true" in one["note"]
+    put(tmp_path, "two.txt", ("y" * 3000 + "\n") * 2)
+    two = read(make(tmp_path, read_outline_bytes=1000), "two.txt")
+    assert two["truncated"] is True
+    # A file whose head shows every line, none cut, is not truncated.
+    put(tmp_path, "small.txt", "line of text\n" * 100)
+    small = read(make(tmp_path, read_outline_bytes=1000), "small.txt")
+    assert (small["total_lines"], small["truncated"]) == (100, False) and "next_line" not in small
+    put(tmp_path, "twenty.txt", ("x" * 74 + "\n") * 20)
+    twenty = read(make(tmp_path, read_outline_bytes=1000), "twenty.txt")
+    assert (twenty["total_lines"], twenty["truncated"]) == (20, False) and "next_line" not in twenty
+
+
+def test_a_file_too_long_to_count_has_no_total_and_says_how_to_read_its_end(tmp_path, monkeypatch):
+    monkeypatch.setattr(capabilities, "OUTLINE_COUNT_CHARS", 10_000)
+    put(tmp_path, "big.log", "a log line of some length\n" * 3000)
+    result = read(make(tmp_path), "big.log")
+    assert result["total_lines"] is None and result["truncated"] is True and result["next_line"] > 1
+    assert "None" not in result["note"] and "too big to count" in result["note"] and "line_start" in result["note"]
+    assert "-K" in result["note"]
+
+
+def test_the_head_honours_max_read_chars_with_and_without_an_outline(tmp_path):
+    big_py(tmp_path)
+    put(tmp_path, "t.txt", "some text here\n" * 4000)
+    server = make(tmp_path, max_read_chars=1000)
+    for name in ("m.py", "t.txt"):
+        result = read(server, name)
+        assert 0 < len(result["content"]) <= 1000, name
 
 
 # --- reads that stay as they were -------------------------------------------------

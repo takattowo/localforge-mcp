@@ -658,6 +658,10 @@ MAX_READ_LINES = 2000
 # An outline read (a plain read of a file over read_outline_bytes): head lines and characters, with and without
 # an outline, and the outline's own cap; all counted as JSON, so a reply stays under 12000 characters.
 OUTLINE_HEAD_LINES, OUTLINE_HEAD_CHARS, OUTLINE_SHORT_HEAD_CHARS, OUTLINE_CHARS = 200, 6000, 3000, 6000
+# Most characters an outline read streams to count a file's lines; past that the count is left out.
+OUTLINE_COUNT_CHARS = 256 * 2**20
+# A shown line that ends in one of the cut markers (_cap_line's or LINE_CUT) lost the rest of that line.
+_LINE_CUT_END = re.compile(r"\.\.\.\[line cut(?:: \d+ chars)?\]$")
 # Last lines a line-mode read past the end of the file shows.
 PAST_END_LINES = 100
 LINE_CUT = " ...[line cut]"
@@ -2623,24 +2627,35 @@ class Capabilities:
     def _read_outline(self, target, encoding, size):
         """The reply to a plain read of a text file over read_outline_bytes: its outline (when it has one), its
         line count and its first lines, numbered as line mode numbers them, within OUTLINE_REPLY_CHARS of JSON."""
-        head = self._read_lines(target, encoding, 1, OUTLINE_HEAD_LINES, OUTLINE_HEAD_CHARS, OUTLINE_HEAD_LINES)
+        room = int(self.cfg.max_read_chars)
+        head = self._read_lines(target, encoding, 1, OUTLINE_HEAD_LINES,
+                                budget=min(OUTLINE_HEAD_CHARS, room), max_lines=OUTLINE_HEAD_LINES)
         rows = self._outline_rows(target, encoding, size)
-        lines = _fit_json(head["content"].split("\n"), OUTLINE_SHORT_HEAD_CHARS if rows else OUTLINE_HEAD_CHARS)
+        lines = _fit_json(head["content"].split("\n"), min(OUTLINE_SHORT_HEAD_CHARS if rows else OUTLINE_HEAD_CHARS, room))
         total = head.get("total_lines")
         if total is None:
             with target.open("rb") as handle:
                 codec = _file_codec(encoding, handle.read(4))
             total = self._count_lines(target, codec)
+        lines_left = total is None or len(lines) < total
+        line_cut = any(_LINE_CUT_END.search(line) for line in lines)
         result = {"path": str(target), "size": size, "total_lines": total}
         if rows:
             result["outline"] = _fit_outline(rows)
-        result.update(content="\n".join(lines), line_start=1, line_end=len(lines), truncated=len(lines) < total)
-        if len(lines) < total:
+        result.update(content="\n".join(lines), line_start=1, line_end=len(lines), truncated=lines_left or line_cut)
+        if lines_left:
             result["next_line"] = len(lines) + 1
-        result["note"] = (f"The file has {size} bytes and {total} lines. A plain read of a file over "
-                          f"{self.cfg.read_outline_bytes} bytes (read_outline_bytes) shows its outline and first lines. "
-                          "For more, pass line_start/line_end (next_line continues after these lines), or full: true "
-                          f"for the file as a byte-mode read returns it (up to {self.cfg.max_file_read_bytes} bytes).")
+        note = f"The file has {size} bytes" + ("." if total is None else f" and {total} lines.")
+        note += (f" A plain read of a file over {self.cfg.read_outline_bytes} bytes (read_outline_bytes) shows its "
+                 "outline and first lines. For more, pass line_start/line_end (next_line continues after these "
+                 f"lines), or full: true for the file as a byte-mode read returns it (up to "
+                 f"{self.cfg.max_file_read_bytes} bytes).")
+        if total is None:
+            note += (" The file is too big to count its lines quickly; a negative line_start (-K) reads its last K "
+                     "lines.")
+        if line_cut and not lines_left:
+            note += " A line was cut: line mode cuts long lines too, so the rest of it needs full: true (byte mode)."
+        result["note"] = note
         return result
 
     def _outline_rows(self, target, encoding, size):
@@ -2661,10 +2676,13 @@ class Capabilities:
     @staticmethod
     def _count_lines(target, codec):
         # Streams, so a log far bigger than memory is counted too; counts as _read_lines does (LF ends a line).
-        count, last = 0, ""
+        # None once it has read OUTLINE_COUNT_CHARS characters: a count that slow is not worth waiting for.
+        count, last, read = 0, "", 0
         with target.open("r", encoding=codec, errors="replace", newline="\n") as handle:
             while chunk := handle.read(1 << 20):
-                count, last = count + chunk.count("\n"), chunk[-1]
+                count, last, read = count + chunk.count("\n"), chunk[-1], read + len(chunk)
+                if read > OUTLINE_COUNT_CHARS:
+                    return None
         return count + (last not in ("", "\n"))
 
     def _read_lines(self, target, encoding, line_start, line_end, budget=None, max_lines=MAX_READ_LINES):
