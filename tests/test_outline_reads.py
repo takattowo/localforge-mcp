@@ -172,6 +172,16 @@ def test_truncated_also_counts_a_cut_line_and_next_line_needs_lines_left(tmp_pat
     assert (twenty["total_lines"], twenty["truncated"]) == (20, False) and "next_line" not in twenty
 
 
+def test_a_line_the_read_budget_cuts_counts_too(tmp_path):
+    # At the smallest max_read_chars the head's only line is cut by the budget (LINE_CUT), not by the
+    # 2000-character line cap, and the reply is still whole JSON.
+    put(tmp_path, "one.txt", "x" * 20_011)
+    one = read(make(tmp_path, max_read_chars=64), "one.txt")
+    assert one["content"].endswith(capabilities.LINE_CUT) and 0 < len(one["content"]) <= 64
+    assert (one["total_lines"], one["truncated"]) == (1, True) and "next_line" not in one
+    assert json.loads(json.dumps(one)) == one
+
+
 def test_a_file_too_long_to_count_has_no_total_and_says_how_to_read_its_end(tmp_path, monkeypatch):
     monkeypatch.setattr(capabilities, "OUTLINE_COUNT_CHARS", 10_000)
     put(tmp_path, "big.log", "a log line of some length\n" * 3000)

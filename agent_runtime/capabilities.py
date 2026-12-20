@@ -2650,7 +2650,7 @@ class Capabilities:
         note = f"The file has {size} bytes" + ("." if total is None else f" and {total} lines.")
         note += (f" A plain read of a file over {self.cfg.read_outline_bytes} bytes (read_outline_bytes) shows its "
                  "outline and first lines. For more, pass line_start/line_end (next_line continues after these "
-                 f"lines), or full: true for the file as a byte-mode read returns it (up to "
+                 "lines), or full: true for the file as a byte-mode read returns it (up to "
                  f"{self.cfg.max_file_read_bytes} bytes).")
         if total is None:
             note += (" The file is too big to count its lines quickly; a negative line_start (-K) reads its last K "
