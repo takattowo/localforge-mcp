@@ -5961,7 +5961,7 @@ def test_edit_miss_hint_skips_very_common_lines(tmp_path):
     assert "151\tdef target():" in exc.value.message
 
 
-SWITCHED_WORDS = ("batch", "multi_search", "multi_edit", "edits", "sequential")
+SWITCHED_WORDS = ("batch", "multi_search", "multi_edit", "edits", "sequential", "program")
 
 
 def _words_in(text, words=SWITCHED_WORDS):

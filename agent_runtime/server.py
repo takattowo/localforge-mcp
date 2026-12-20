@@ -618,7 +618,8 @@ def _switch_off_surface():
     fs["action"]["description"] = _cut(fs["action"]["description"], (
         " multi_edit applies several exact replacements to one file, validated end-to-end and written once.",
         " Several changes to one file: one apply_patch (all-or-nothing) instead of one replace_text per change."),
-        ("; batch and program results leave it out, unshrunk.", "."))
+        ("; batch and program results leave it out, unshrunk.", "."),
+        (" or a program makes the read;", ";"))
     descriptions = {name: text for name, text in DESCRIPTIONS.items() if name not in SWITCHED_TOOLS}
     descriptions["filesystem"] = _cut(descriptions["filesystem"],
                                       ("multi_edit for several exact replacements per file (all-or-nothing), ",
