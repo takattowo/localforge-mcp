@@ -1359,6 +1359,7 @@ def test_range_text_keeps_memory_bounded_on_a_huge_range(tmp_path, monkeypatch):
         tracemalloc.stop()
     [r] = out["ranges"]
     assert "text" not in r and "1 of the ranges came back without text" in out["note"]
+    assert len(steps) == 1, steps
     [peak] = steps
     assert peak < 2_000_000, peak
 
