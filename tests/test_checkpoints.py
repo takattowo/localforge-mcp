@@ -1392,10 +1392,11 @@ def test_an_aged_group_kept_for_being_busy_is_pruned_at_the_first_save_after_a_m
     clock.now += 8 * DAY  # a wall-clock jump: both groups are past the age limit, a was saved to 1 s ago
     assert store.prune()["entries_removed"] == 0  # a is aged but busy, b is the newest group
     clock.advance(30)
+    clock.mono += 40  # a was last saved to over a minute ago by the monotonic clock: no longer busy
     (work / "c").write_bytes(b"c")
-    store.save(work / "c", group=store.begin(), action="write")  # before the retry minute: no prune yet
+    store.save(work / "c", group=store.begin(), action="write")  # a prune here would drop a: the retry is a minute out
     assert str(work / "a") in {e["path"] for e in store.list()}
-    clock.advance(31)  # a minute since the prune, and a was last saved to over a minute ago
+    clock.advance(31)  # a minute since the prune, by the wall clock
     (work / "d").write_bytes(b"d")
     store.save(work / "d", group=store.begin(), action="write")  # no 200th save, no restart
     assert str(work / "a") not in {e["path"] for e in store.list()}
