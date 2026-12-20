@@ -256,3 +256,45 @@ def test_an_outline_read_counts_as_a_read_and_prefetches(tmp_path, monkeypatch):
     edit = server.call("filesystem", {"action": "replace_text", "path": "m.py", "old_text": "class Alpha",
                                       "new_text": "class Beta"})
     assert "changed_since_read" not in edit
+
+
+# --- the call log ----------------------------------------------------------------------------
+
+def test_the_call_log_marks_nested_image_outline_and_full_calls(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    big_py(tmp_path)
+    (tmp_path / "i.png").write_bytes(PNG)
+    read_m = {"tool": "filesystem", "arguments": {"action": "read", "path": "m.py"}}
+    server.call("filesystem", {"action": "read", "path": "m.py"}, images=True)
+    server.call("filesystem", {"action": "read", "path": "m.py", "full": True}, images=True)
+    server.call("filesystem", {"action": "read", "path": "i.png"}, images=True)
+    server.call("batch", {"calls": [read_m, {"tool": "filesystem", "arguments": {"action": "read", "path": "i.png"}}],
+                           "sequential": True}, images=True)
+    server.call("program", {"code": "lf.filesystem(action='read', path='m.py')\nreturn 1"}, images=True)
+    lines = log_lines(log)
+    outline, full, image, batch_outline, batch_image, batch, program_read, program = lines
+    assert list(outline) == ["at", "tool", "action", "outline", "result", "ms", "chars"]
+    assert list(full) == ["at", "tool", "action", "full", "result", "ms", "chars"] and full["full"] is True
+    assert list(image) == ["at", "tool", "action", "image", "result", "ms", "chars"] and image["image"] is True
+    assert list(batch_outline) == ["at", "tool", "action", "nested", "outline", "result", "ms", "chars"]
+    assert batch_outline["nested"] is True and batch_outline["outline"] is True
+    # A batch's image is dropped from its result, so the nested call logs no image.
+    assert "image" not in batch_image and batch_image["nested"] is True
+    assert (batch["tool"], "nested" in batch, "outline" in batch, "image" in batch) == ("batch", False, False, False)
+    assert program_read["nested"] is True and "outline" not in program_read
+    assert (program["tool"], "nested" in program) == ("program", False)
+
+
+def test_a_sequential_batch_line_never_picks_up_a_nested_read(tmp_path):
+    log = tmp_path.parent / (tmp_path.name + "-calls") / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    big_py(tmp_path)
+    read_m = {"tool": "filesystem", "arguments": {"action": "read", "path": "m.py"}}
+    server.call("batch", {"calls": [read_m, read_m], "sequential": True})
+    server.call("filesystem", {"action": "stat", "path": "m.py"})
+    first, second, batch, stat = log_lines(log)
+    assert first["nested"] is True and first["outline"] is True and second["outline"] is True
+    assert "outline" not in batch and "nested" not in batch
+    # The flag does not leak into the next direct call either.
+    assert "outline" not in stat and "nested" not in stat

@@ -2541,7 +2541,9 @@ def test_call_log(tmp_path):
     assert [line["result"] for line in lines] == ["ok", refused.value.code, "failed", "ok", "ok"]
     for line in lines:
         assert line["client"] == "tester" and line["at"].endswith("Z") and line["ms"] >= 0, line
-        assert set(line) <= {"at", "client", "tool", "action", "git_command", "result", "ms", "chars"}, line
+        assert set(line) <= {"at", "client", "tool", "action", "git_command", "nested", "image", "outline", "full",
+                             "result", "ms", "chars"}, line
+    assert [line.get("nested") for line in lines] == [None, None, None, True, None]
     assert lines[0]["chars"] > 0 and "chars" not in lines[1]
     # No arguments: paths and commands stay out of the log.
     assert "secret-name" not in text and "SystemExit" not in text

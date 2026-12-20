@@ -810,7 +810,7 @@ class Server:
                     raise self._unknown_argument(name, key)
                 return
 
-    def call(self, name, arguments, images=False, program=False):
+    def call(self, name, arguments, images=False, program=False, nested=False):
         start = time.monotonic()
         # Only the request's own call logs progress, not the calls a batch or program makes on this thread.
         progress, self._request.progress = getattr(self._request, "progress", False), False
@@ -819,6 +819,8 @@ class Server:
         dropped = getattr(self.cap.images, "dropped", False)
         # A call a program makes, and any batch call inside it, reads without outlines: its result never reaches the model.
         in_program = getattr(self.cap.calling, "program", False)
+        # outlined is this call's own: a nested read on this thread (sequential batch) restores it, so it never shows here.
+        was_outlined, self.cap.calling.outlined = getattr(self.cap.calling, "outlined", False), False
         try:
             # Calls on this thread now (batch and program run theirs here) know their image would be dropped.
             self.cap.images.dropped = not images
@@ -841,6 +843,7 @@ class Server:
             fault, failure = "internal_error", e
             raise
         finally:
+            outlined, self.cap.calling.outlined = self.cap.calling.outlined, was_outlined
             self.cap.images.dropped = dropped
             self.cap.calling.program = in_program
             elapsed = int((time.monotonic() - start) * 1000)
@@ -849,9 +852,11 @@ class Server:
             if self.cfg.log_to_client:
                 self._log_to_client("info", f"tool={name} ms={elapsed} {fault}")
             if self.cfg.call_log and not self._call_log_off:
-                self._log_call(name, elapsed, fault, value, arguments, failure, progress)
+                self._log_call(name, elapsed, fault, value, arguments, failure, progress,
+                               nested=nested or program, outlined=outlined)
 
-    def _log_call(self, name, ms, fault, value, arguments=None, failure=None, progress=False):
+    def _log_call(self, name, ms, fault, value, arguments=None, failure=None, progress=False, nested=False,
+                  outlined=False):
         # Tool, action, outcome, time and size only: arguments can hold paths, commands and secrets. call_log_errors
         # adds the start of what went wrong, which can hold them too, so it is off by default.
         failed = fault == "ok" and isinstance(value, dict) and (
@@ -860,6 +865,10 @@ class Server:
                  **({"client": self.client} if self.client else {}),
                  "tool": name, **self._log_action(name, arguments),
                  **({"progress": True} if progress else {}),
+                 **({"nested": True} if nested else {}),
+                 **({"image": True} if isinstance(value, dict) and value.get(IMAGE_KEY) else {}),
+                 **({"outline": True} if outlined else {}),
+                 **({"full": True} if isinstance(arguments, dict) and arguments.get("full") is True else {}),
                  "result": "failed" if failed else fault, "ms": ms}
         # Logging must never fail a call: on the first failure it warns and stays off, so the log has no silent gap.
         try:
@@ -1086,7 +1095,7 @@ class Server:
                 return
             try:
                 results[index] = {"index": index, "tool": name, "label": label,
-                                  "result": self.call(name, arguments)}
+                                  "result": self.call(name, arguments, nested=True)}
             except Exception as e:
                 payload = e.as_dict() if isinstance(e, RuntimeFault) else {
                     "code": "internal_error", "message": str(e)}
