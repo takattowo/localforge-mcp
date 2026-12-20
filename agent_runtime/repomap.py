@@ -382,12 +382,14 @@ def _is_link(path):
         getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
 
 
-def iter_files(root, on_entry=None):
-    """Every file under root, relative (os.sep), pruning SKIP_DIRS and links to folders. on_entry, when given, is
+def iter_files(root, on_entry=None, skip_repos=False):
+    """Every file under root, relative (os.sep), pruning SKIP_DIRS and links to folders, and with skip_repos any
+    folder below root that holds a .git entry (a nested repository). on_entry, when given, is
     called with no arguments once per folder and file visited, before it; a true return ends the walk there."""
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames
-                             if d.lower() not in SKIP_DIRS and not _is_link(os.path.join(dirpath, d)))
+                             if d.lower() not in SKIP_DIRS and not _is_link(os.path.join(dirpath, d))
+                             and not (skip_repos and os.path.lexists(os.path.join(dirpath, d, ".git"))))
         if on_entry is not None and on_entry():
             return
         base = os.path.relpath(dirpath, root)

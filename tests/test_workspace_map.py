@@ -527,6 +527,16 @@ def test_an_untracked_nested_repo_is_left_out(tmp_path):
 
 
 @needs_git
+def test_a_repo_nested_deeper_in_an_untracked_folder_is_left_out(tmp_path):
+    repo = _tracked(tmp_path)
+    (repo / "scratch" / "clone").mkdir(parents=True)
+    _git_repo(repo / "scratch" / "clone", [])
+    (repo / "scratch" / "clone" / "x.py").write_text("def cloned_function():\n    pass\n")
+    (repo / "scratch" / "s.py").write_text("def scratch_function():\n    pass\n")
+    assert _paths(_map(make(tmp_path), repo)) == ["app.py", "core/engine.py", "scratch/s.py"]
+
+
+@needs_git
 @pytest.mark.skipif(os.name != "nt", reason="directory junctions are a Windows feature")
 def test_an_untracked_junction_is_not_walked(tmp_path, monkeypatch):
     outside = tmp_path / "outside"
@@ -573,8 +583,8 @@ def test_an_untracked_name_that_is_not_utf8_is_left_out(tmp_path, monkeypatch):
     (repo / "new" / "ok.py").write_text("def ok_function():\n    pass\n")
     real = repomap.iter_files
 
-    def odd(root, on_entry=None):
-        yield from real(root, on_entry)
+    def odd(root, on_entry=None, **kwargs):
+        yield from real(root, on_entry, **kwargs)
         yield "bad\udc80.py"  # a lone surrogate, as os.walk gives for some NTFS names
     monkeypatch.setattr(repomap, "iter_files", odd)
     assert _paths(_map(make(tmp_path), repo)) == ["app.py", "core/engine.py", "new/ok.py"]

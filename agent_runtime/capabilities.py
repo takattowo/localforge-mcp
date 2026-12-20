@@ -1295,7 +1295,7 @@ class Capabilities:
                 folder = root / name
                 if not name.endswith("/") or repomap._is_link(folder) or (folder / ".git").exists():
                     continue
-                for part in repomap.iter_files(str(folder), on_entry=over):
+                for part in repomap.iter_files(str(folder), on_entry=over, skip_repos=True):
                     rel = name + part.replace(os.sep, "/")
                     try:
                         rel.encode("utf-8")

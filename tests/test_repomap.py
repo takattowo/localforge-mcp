@@ -988,3 +988,13 @@ def test_iter_files_stops_when_on_entry_returns_true(tmp_path):
 
     assert list(iter_files(str(tmp_path), on_entry=stop_at_the_fourth)) == want[:1]
     assert len(seen) == 4  # and nothing after it was visited
+
+
+def test_iter_files_skip_repos_prunes_folders_holding_a_git_entry(tmp_path):
+    from agent_runtime.repomap import iter_files
+    want = _walk_tree(tmp_path)
+    write(tmp_path, {"a/clone/c.py": "c = 1\n", "b/work/.git": "gitdir: elsewhere\n", "b/work/w.py": "w = 1\n"})
+    (tmp_path / "a" / "clone" / ".git").mkdir()  # a repo's .git folder, or a worktree's .git file
+    walked = list(iter_files(str(tmp_path)))
+    assert os.path.join("a", "clone", "c.py") in walked and os.path.join("b", "work", "w.py") in walked
+    assert list(iter_files(str(tmp_path), skip_repos=True)) == want
