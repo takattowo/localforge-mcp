@@ -19,6 +19,8 @@ NOTE_ROOM = 900
 NOTE_PARTS_CHARS = 600
 LEAD = "Cut to fit one reply ({room} characters at most): "
 NUMBERED = re.compile(r"(\d+)\t")
+# The marker a line-mode read ends a cut line with (with the line's whole length, or without).
+LINE_CUT_END = re.compile(r" ?\.\.\.\[line cut(?:: \d+ chars)?\]$")
 # What a tool's own page keeps for its other keys and notes when it fits a direct call's room.
 PAGE_KEYS = 700
 # What execute's own clip puts between the head and tail it keeps.
@@ -155,6 +157,19 @@ def _cut(part, limit, spill, saved):
             keep += 1
         if keep == len(lines):
             return None
+        if not keep:
+            # Not even the first line fits: it is cut too, as a long line is, and the read goes on after it.
+            found = NUMBERED.match(lines[0])
+            number = int(found.group(1)) if found else node["line_start"]
+            prefix, body = lines[0][:found.end() if found else 0], lines[0][found.end() if found else 0:]
+            own = LINE_CUT_END.search(body)
+            marker = own.group(0) if own else f"...[line cut: {len(body)} chars]"
+            body = body[:own.start()] if own else body
+            node.update(content=prefix + body[:head(body, limit - chars(prefix) - len(marker))] + marker,
+                        line_end=number, truncated=True)
+            if len(lines) > 1 or "next_line" in node:
+                node["next_line"] = number + 1
+            return f"{where} (next_line continues)" if "next_line" in node else f"{where} (line {number} cut)"
         found = NUMBERED.match(lines[keep])
         first = int(found.group(1)) if found else node["line_start"] + keep
         node.update(content="\n".join(lines[:keep]), line_end=first - 1, next_line=first, truncated=True)

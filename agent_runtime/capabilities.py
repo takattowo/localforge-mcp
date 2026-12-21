@@ -1133,11 +1133,17 @@ def _fit_outline(rows):
     return "\n".join(rows[:shown] + [f"… +{len(rows) - shown} more: lsp symbols, search or a line range shows the rest"])
 
 
-def _numbered(number, body, length, budget):
-    # One "N<TAB>line" of a line-mode read, within the read budget too.
+def _numbered(number, body, length, budget, as_json=False):
+    # One "N<TAB>line" of a line-mode read, within the read budget too. A direct call's budget is JSON characters,
+    # and a line cut to it says its whole length, as _cap_line's cut does.
     text = f"{number}\t" + _cap_line(body, length)
-    if len(text) > budget:
-        text = text[:max(0, budget - len(LINE_CUT))] + LINE_CUT
+    if not as_json:
+        if len(text) > budget:
+            text = text[:max(0, budget - len(LINE_CUT))] + LINE_CUT
+        return text
+    if fit.chars(text) > budget:
+        marker, start = f"...[line cut: {length} chars]", f"{number}\t{body}"
+        text = start[:max(len(f"{number}\t"), fit.head(start, budget - len(marker)))] + marker
     return text
 
 
@@ -2853,7 +2859,7 @@ class Capabilities:
                         # up to MAX_READ_LINES of these.
                         skipped.append((n, line.rstrip("\r\n")[:MAX_LINE_CHARS], length))
                         continue
-                    text = _numbered(n, line.rstrip("\r\n"), length, budget)
+                    text = _numbered(n, line.rstrip("\r\n"), length, budget, room is not None)
                     if out and (len(out) >= max_lines or used + cost(text) > budget):
                         more = True
                         break
@@ -2868,7 +2874,7 @@ class Capabilities:
         if not more and start > max(n, 1):
             # Show where the file ends, newest lines kept within budget.
             for number, line, length in reversed(skipped):
-                text = _numbered(number, line.rstrip("\r\n"), length, budget)
+                text = _numbered(number, line.rstrip("\r\n"), length, budget, room is not None)
                 if out and used + cost(text) > budget:
                     break
                 out.insert(0, text)

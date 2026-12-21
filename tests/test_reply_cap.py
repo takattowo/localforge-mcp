@@ -42,8 +42,27 @@ def read_lines(server, path, start, end):
     while start <= end:
         value, _ = call(server, "filesystem", {"action": "read", "path": str(path), "line_start": start, "line_end": end})
         lines += numbered(value["content"])
+        assert value.get("next_line", end + 1) > start, value  # else following next_line never ends
         start = value.get("next_line", end + 1)
     return lines
+
+
+def follow(server, path, start=1):
+    """Every (number, text) line of path from start on, following next_line through direct reads."""
+    shown = []
+    while start is not None:
+        value, _ = call(server, "filesystem", {"action": "read", "path": str(path), "line_start": start})
+        assert value["content"] and value.get("next_line", sys.maxsize) > start, value
+        shown += [(int(number), text) for number, text in
+                  (line.split("\t", 1) for line in value["content"].split("\n"))]
+        start = value.get("next_line")
+    return shown
+
+
+def same_or_cut(text, line):
+    """text is line, or a start of it marked with the line's whole length."""
+    found = re.fullmatch(r"(.*)\.\.\.\[line cut: (\d+) chars\]", text, re.S)
+    return text == line or bool(found and line.startswith(found.group(1)) and int(found.group(2)) == len(line))
 
 
 def search_all(server, arguments, page):
@@ -205,6 +224,34 @@ def test_a_direct_line_read_stops_at_the_line_that_would_pass_the_cap_counting_j
     assert "note" not in value and value["truncated"] and value["next_line"] == value["line_end"] + 1
     assert len(text) > CAP - 1500  # a full page
     assert read_lines(server, tmp_path / "a.txt", 1, 2500) == lines
+
+
+@pytest.mark.parametrize("room", [2000, 3000, 5000])
+@pytest.mark.parametrize("dense", ['"', "\\", "\x01"])
+def test_a_dense_line_over_a_small_cap_is_cut_to_fit_and_the_read_goes_on(tmp_path, room, dense):
+    server = make(tmp_path, max_reply_chars=room)
+    lines = [dense * 2500] + [f'{n}: "x" \\ {dense * (n % 7)}' for n in range(2, 40)] + [dense * 3000, "end"]
+    (tmp_path / "a.txt").write_bytes(("\n".join(lines) + "\n").encode())
+    shown = follow(server, tmp_path / "a.txt")
+    assert [number for number, _ in shown] == list(range(1, len(lines) + 1))
+    assert all(same_or_cut(text, lines[number - 1]) for number, text in shown)
+    assert shown[0][1].startswith(dense) and shown[-1][1] == "end"
+
+
+def test_line_reads_in_a_batch_whose_first_line_passes_its_share_keep_that_line_cut_and_go_on(tmp_path):
+    server = make(tmp_path)
+    dense = ['"', "\\", "\x01"]
+    for n in range(16):
+        (tmp_path / f"f{n}.txt").write_bytes((dense[n % 3] * 2500 + "\nline two\nline three\n").encode())
+    value, _ = call(server, "batch", {"calls": [{"tool": "filesystem", "arguments": {
+        "action": "read", "path": f"f{n}.txt", "line_start": 1, "line_end": 3}} for n in range(16)]})
+    for n, entry in enumerate(value["results"]):
+        got = entry["result"]
+        number, text = got["content"].split("\n")[0].split("\t", 1)
+        assert number == "1" and text.startswith(dense[n % 3]) and same_or_cut(text, dense[n % 3] * 2500)
+        assert got["next_line"] == got["line_end"] + 1 > 1
+        assert [text for _, text in follow(server, tmp_path / f"f{n}.txt", got["next_line"])] == \
+            ["line two", "line three"][got["line_end"] - 1:]
 
 
 @pytest.mark.parametrize("encoding,newline", [("utf-8", "\n"), ("utf-8", "\r\n"), ("utf-16", "\n")])
