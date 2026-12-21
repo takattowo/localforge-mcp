@@ -179,7 +179,8 @@ def _cut(part, limit, spill, saved):
                 out[-1]["more_in_file"] = True
                 break
         node[key], node["match_count"], node["truncated"] = out, shown, True
-        node.setdefault("total_matches", total)
+        if "total_matches" not in node and "total_matches_at_least" not in node:
+            node["total_matches"] = total
         node.pop("next_offset", None)  # it would skip the matches cut here
         return (f"{where} ({shown} of {total} matches; page with offset 0, then each next_offset, "
                 f"and max_results {max(shown, 1)})")
@@ -227,10 +228,10 @@ def _lead(phrases, room, cut_lists=False):
 
 
 def _noted(value, note, extra=None):
-    own = value.pop("note", None)
+    own = value.get("note")
     if own is not None:
         note += " " + (own if isinstance(own, str) else json.dumps(own, ensure_ascii=False))
-    return {"note": note, **(extra or {}), **value}
+    return {"note": note, **(extra or {}), **{key: item for key, item in value.items() if key != "note"}}
 
 
 def _cut_lists(node, items):
@@ -257,7 +258,7 @@ def fit(value, room, spill, text=None):
     if not isinstance(whole, dict):
         return _preview(whole, text, room, spill)
     sizes = [part[4] for part in _parts(json.loads(text), "", [])]
-    saved, budget, out, phrases = {}, room - NOTE_ROOM, whole, []
+    saved, budget, work, phrases = {}, room - NOTE_ROOM, whole, []
     for _ in range(8):
         level_at = max(MIN_PART, level(sizes, len(text) - budget))
         work = json.loads(text)
@@ -270,19 +271,36 @@ def fit(value, room, spill, text=None):
         if level_at == MIN_PART:
             break
         budget -= len(sent) - room + 100
-    # Still over: many small items. The whole reply is saved, and lists keep their first items.
+    # Still over: many small items. The whole reply is saved, and lists keep the most first items that fit.
     try:
         path = spill(json.dumps(whole, ensure_ascii=False, indent=1), ".json")
     except OSError:
         path = None
-    work = {key: item for key, item in out.items() if key != "note"}
     note = _lead(phrases, room, cut_lists=True)
-    for items in (256, 64, 16, 4, 1):
+
+    def listed(items):
         cut = _noted(_cut_lists(work, items), note, {"result_path": path})
-        sent = json.dumps(cut, ensure_ascii=False, separators=(",", ":"))
-        if len(sent) <= room:
-            return cut, sent, True
+        return cut, json.dumps(cut, ensure_ascii=False, separators=(",", ":"))
+    low, high = 0, _longest(work)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(listed(middle)[1]) <= room:
+            low = middle
+        else:
+            high = middle - 1
+    cut, sent = listed(low)
+    if low and len(sent) <= room:
+        return cut, sent, True
     return _preview(whole, text, room, spill, path)
+
+
+def _longest(node):
+    """Length of the longest list in node."""
+    if isinstance(node, dict):
+        return max((_longest(item) for item in node.values()), default=0)
+    if isinstance(node, list):
+        return max([len(node), *(_longest(item) for item in node)])
+    return 0
 
 
 def _preview(whole, text, room, spill, path=None):

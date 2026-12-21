@@ -484,6 +484,22 @@ def test_fitting_a_megabyte_read_or_a_big_multi_search_takes_well_under_a_second
     assert time.perf_counter() - started < 1
 
 
+def test_a_cut_keeps_the_reply_s_own_note_and_a_lower_bound_on_the_total(tmp_path):
+    from agent_runtime import fit
+    saved = []
+
+    def spill(text, suffix):
+        saved.append(text)
+        return str(tmp_path / f"s{len(saved)}{suffix}")
+    many = {"note": "own note", "items": [{"n": n} for n in range(3000)]}
+    out, sent, cut = fit.fit(many, CAP, spill)
+    assert cut and len(sent) <= CAP and out["note"].endswith(" own note") and json.loads(saved[-1]) == many
+    found = {"results": [{"path": "a.txt", "matches": [{"line": n, "text": "m" * 80} for n in range(500)]}],
+             "match_count": 500, "truncated": True, "total_matches_at_least": 5000}
+    out, sent, cut = fit.fit(found, CAP, spill)
+    assert cut and len(sent) <= CAP and out["total_matches_at_least"] == 5000 and "total_matches" not in out
+
+
 def test_every_tool_s_direct_reply_to_a_big_input_fits_the_cap(tmp_path):
     from test_documents import make_docx, wp
     from test_runtime import _git_repo
