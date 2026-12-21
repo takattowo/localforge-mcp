@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import __version__
-from .config import Config, MIN_REPLY_CHARS
+from .config import Config
 from .errors import RuntimeFault
 from .fit import fit as fit_reply
 from .security import PathPolicy, Policy, READ_ACTIONS
@@ -1189,14 +1189,15 @@ class Server:
             def spill(data, suffix):
                 return self.cap.spill(prefix, data, suffix, prune=False)
             try:
-                for _ in range(4):
+                for tries in range(4):
                     # One saved map for every try, so a part cut again is saved once.
                     fitted, sent, _ = fit_reply(value, room, spill, text, saved)
                     size = len(sent.encode("utf-8", "surrogatepass"))
                     if size <= limit:
                         return fitted, sent
-                    # Up to 4 bytes a character: a smaller room until the bytes fit too.
-                    room = max(MIN_REPLY_CHARS // 2, room * limit // size - 64)
+                    # Up to 4 bytes a character: a room as much smaller as the bytes are over, the last try at
+                    # limit // 4 characters, which always fit them.
+                    room = limit // 4 if tries == 2 else max(limit // 4, len(sent) * limit // size - 64)
             finally:
                 if saved:
                     self.cap.prune_spill()  # once a reply, however many parts it saved

@@ -94,10 +94,11 @@ def test_the_reply_cap_defaults_to_19500_and_refuses_a_tiny_one(tmp_path):
 
 
 def test_a_relay_limit_under_the_cap_minimum_is_refused_while_the_cap_is_on(tmp_path):
-    with pytest.raises(ValueError, match=r"max_result_bytes .*2000.*max_reply_chars 0"):
-        make(tmp_path, max_result_bytes=1999)
+    # 4 bytes a character: a room of MIN_REPLY_CHARS characters can take 8000 bytes.
+    with pytest.raises(ValueError, match=r"max_result_bytes .*8000.*max_reply_chars 0"):
+        make(tmp_path, max_result_bytes=7999)
     assert make(tmp_path, max_result_bytes=1024, max_reply_chars=0).cfg.max_result_bytes == 1024
-    assert make(tmp_path, max_result_bytes=2000)._reply_room() == 2000
+    assert make(tmp_path, max_result_bytes=8000)._reply_room() == 8000
 
 
 def test_the_program_description_names_the_limit_its_reply_is_held_to(tmp_path):
@@ -193,12 +194,42 @@ def test_a_part_cut_again_for_the_byte_limit_is_saved_once(tmp_path):
 
 
 def test_the_byte_limit_holds_when_characters_take_several_bytes(tmp_path):
-    server = make(tmp_path, max_result_bytes=2000)
+    server = make(tmp_path, max_result_bytes=8000)
     for _ in range(3000):
         server.call("todo", {"action": "add", "title": "\U0001F600" * 99})  # 4 bytes each
     value, text = call(server, "todo", {"action": "get"})
-    assert len(text.encode()) <= 2000
+    assert len(text.encode()) <= 8000
     assert len(json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))["todos"]) == 3000
+
+
+@pytest.mark.parametrize("char", ["日本語", "\U0001F600"])
+def test_multibyte_pages_at_the_smallest_relay_limit_fit_its_bytes_and_read_on_to_the_exact_end(tmp_path, char):
+    limit = 8000
+    server = make(tmp_path, max_result_bytes=limit)
+    lines = [f"{n} " + char * (90 // len(char)) for n in range(1, 401)]
+    body = "\n".join(lines) + "\n"
+    (tmp_path / "a.txt").write_bytes(body.encode())
+
+    def read(arguments):
+        value, text = call(server, "filesystem", {"action": "read", "path": "a.txt", **arguments})
+        assert len(text) <= limit and len(text.encode()) <= limit and "result_too_large" not in value, value
+        return value
+    shown, start = [], 1
+    while start is not None:
+        value = read({"line_start": start})
+        assert value["content"] and value.get("next_line", sys.maxsize) > start, value
+        shown, start = shown + numbered(value["content"]), value.get("next_line")
+    assert shown == lines
+    got, offset = "", 0
+    while offset is not None:
+        value = read({"full": True, "offset": offset})
+        content = value["content"]
+        if "...[cut: " in content:  # the final fit cut the page: it is saved whole
+            head, path, _ = rest_of(content)
+            content = raw(path)
+            assert content.startswith(head)
+        got, offset = got + content, value.get("next_offset")
+    assert got == body
 
 
 def test_a_batch_cuts_its_biggest_entries_and_keeps_small_ones_whole_without_running_any_again(tmp_path):

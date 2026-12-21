@@ -129,10 +129,11 @@ class Config:
             reply = self.max_reply_chars = int(reply)  # a JSON config can give 19500.0
         if isinstance(reply, bool) or not isinstance(reply, int) or (reply != 0 and reply < MIN_REPLY_CHARS):
             raise ValueError(f"max_reply_chars must be 0 (off) or a whole number of at least {MIN_REPLY_CHARS}")
-        if reply and int(self.max_result_bytes) < MIN_REPLY_CHARS:
-            # The room is the smaller of the two, and it needs MIN_REPLY_CHARS for notes and continuation keys.
-            raise ValueError(f"max_result_bytes must be at least {MIN_REPLY_CHARS} while max_reply_chars is on: raise "
-                             "max_result_bytes, or set max_reply_chars 0 to turn the cap off")
+        if reply and int(self.max_result_bytes) < 4 * MIN_REPLY_CHARS:
+            # The room is the smaller of the two, and it needs MIN_REPLY_CHARS characters for notes and continuation
+            # keys, which take up to 4 bytes each.
+            raise ValueError(f"max_result_bytes must be at least {4 * MIN_REPLY_CHARS} while max_reply_chars is on: "
+                             "raise max_result_bytes, or set max_reply_chars 0 to turn the cap off")
 
     @classmethod
     def load(cls, path: str | None = None) -> "Config":
