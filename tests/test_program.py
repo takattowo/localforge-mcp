@@ -414,8 +414,10 @@ def test_a_spilled_reply_shows_the_first_and_last_calls_and_a_short_preview(tmp_
 
 
 def test_only_the_newest_100_saved_files_are_kept(tmp_path, monkeypatch):
-    from agent_runtime import program
+    from agent_runtime import capabilities, program
     monkeypatch.setattr(program, "REPLY_BYTES", 1000)
+    # Pinned: the real SPILL_KEEP (500) would need 500 files here.
+    monkeypatch.setattr(capabilities, "SPILL_KEEP", 100)
     server = make(tmp_path)
     spill = Path(server.cap.spill_dir)
     for i in range(105):
