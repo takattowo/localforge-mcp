@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -400,3 +401,160 @@ def test_a_direct_program_reply_fits_the_cap_and_its_calls_get_whole_results(tmp
     saved = json.loads(raw(value["spilled"]["path"]))
     assert saved["value"]["big"] == "b" * 25000 and saved["value"]["read_chars"] > 50_000
     assert value["preview"] and value["spilled"]["bytes"] > 25000
+
+
+def test_nested_calls_come_back_whole_and_only_the_batch_reply_is_cut(tmp_path):
+    log = tmp_path / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    (tmp_path / "a.txt").write_bytes("".join(f"{n} {'r' * 60}\n" for n in range(3000)).encode())
+    read = {"tool": "filesystem", "arguments": {"action": "read", "path": "a.txt", "line_start": 1, "line_end": 3000}}
+    call(server, "batch", {"calls": [read, read]})
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    nested = [line for line in lines if line.get("nested")]
+    batch = next(line for line in lines if line["tool"] == "batch")
+    assert len(nested) == 2 and all(line["chars"] > 50_000 and "cut" not in line for line in nested)
+    assert batch["cut"] and batch["sent"] <= CAP and batch["chars"] > 100_000
+
+
+def test_a_minified_file_pages_by_bytes_to_its_exact_end(tmp_path):
+    server = make(tmp_path)
+    body = "".join(f'{{"k{n}":"v\\\\{n}"}},' for n in range(20000))  # one 300K line of quotes and backslashes
+    (tmp_path / "min.json").write_bytes(body.encode())
+    got, offset = "", 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "read", "path": "min.json", "full": True, "offset": offset})
+        got += value["content"]
+        offset = value.get("next_offset")
+    assert got == body
+
+
+def test_a_plain_read_of_a_file_of_exactly_read_outline_bytes_fits_and_pages(tmp_path):
+    server = make(tmp_path)
+    body = '"\\' * 9000
+    (tmp_path / "q.txt").write_bytes(body.encode())
+    assert (tmp_path / "q.txt").stat().st_size == server.cfg.read_outline_bytes
+    value, _ = call(server, "filesystem", {"action": "read", "path": "q.txt"})
+    got = value["content"]
+    while "next_offset" in value:
+        value, _ = call(server, "filesystem", {"action": "read", "path": "q.txt", "offset": value["next_offset"]})
+        got += value["content"]
+    assert got == body
+
+
+def test_a_cap_near_the_minimum_still_fits_every_reply_and_reads_page_through(tmp_path):
+    server = make(tmp_path, max_reply_chars=2000)
+    lines = [f'{n}: "x" \\ C:\\dir' for n in range(1, 401)]
+    (tmp_path / "a.txt").write_bytes(("\n".join(lines) + "\n").encode())
+    server.call("todo", {"action": "add", "title": "t" * 5000})
+    for name, arguments in [("filesystem", {"action": "read", "path": "a.txt", "full": True}),
+                            ("search", {"query": "x", "path": ".", "max_results": 400}),
+                            ("execute", {"command": [sys.executable, "-c", OUT_SCRIPT]}),
+                            ("todo", {"action": "get"}),
+                            ("batch", {"calls": [{"tool": "filesystem", "arguments": {"action": "read", "path": "a.txt",
+                                                                                     "line_start": 1, "line_end": 400}}] * 3})]:
+        call(server, name, arguments)
+    assert read_lines(server, tmp_path / "a.txt", 1, 400) == lines
+
+
+def test_cuts_still_fit_when_nothing_can_be_saved(tmp_path):
+    (tmp_path / "file").write_text("x")
+    server = make(tmp_path, spill_dir=str(tmp_path / "file"))
+    assert server.cap.spill_dir is None
+    server.call("todo", {"action": "add", "title": "s" * 40_000})
+    value, _ = call(server, "todo", {"action": "get"})
+    assert value["todos"][0]["title"].endswith("characters shown; saving the whole text failed]")
+    value, _ = call(server, "execute", {"command": [sys.executable, "-c", OUT_SCRIPT]})
+    assert value["stdout_truncated"] and "stdout_path" not in value
+
+
+def test_fitting_a_megabyte_read_or_a_big_multi_search_takes_well_under_a_second(tmp_path):
+    server = make(tmp_path)
+    body = "".join(f'{n} "q" \\ {"é" * 60}\n' for n in range(14000))
+    big = {"path": "x", "content": body, "offset": 0, "bytes_returned": len(body.encode()), "size": 1, "truncated": False}
+    found = {"results": [{"index": i, "label": None, "match_count": 110, "truncated": False, "results": [
+        {"path": f"f{i}.txt", "matches": [{"line": n, "text": "m" * 60} for n in range(110)]}]} for i in range(10)]}
+    for value in (big, found):
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        started = time.perf_counter()
+        _, sent = server._fit_result("filesystem", value, text)
+        assert time.perf_counter() - started < 0.5 and len(sent) <= CAP
+    (tmp_path / "m.txt").write_bytes(body.encode())
+    started = time.perf_counter()
+    call(server, "filesystem", {"action": "read", "path": "m.txt", "full": True})
+    assert time.perf_counter() - started < 1
+
+
+def test_every_tool_s_direct_reply_to_a_big_input_fits_the_cap(tmp_path):
+    from test_documents import make_docx, wp
+    from test_runtime import _git_repo
+    fake = {"command": sys.executable, "args": ["-u", str(Path(__file__).with_name("fake_mcp_server.py"))]}
+    (tmp_path / "hub.json").write_text(json.dumps({"mcpServers": {"fake": fake}}))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_repo(repo, ["".join(f'subject {n} {k} "q"' for k in range(500)) for n in range(3)])
+    server = make(tmp_path, mcp_servers_file=str(tmp_path / "hub.json"), call_log=str(tmp_path / "calls.jsonl"))
+    try:
+        slash = "\\"
+        body = "".join(f'{n}: "{slash * 10}" ' + "z" * 80 + "\n" for n in range(1200))
+        for k in range(5):
+            (repo / f"big{k}.txt").write_text(body)
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            (repo / name).write_text('"rule" ' * 1100)
+        for n in range(60):
+            (repo / f"m{n:02}.py").write_text("".join(f"def f_{n}_{k}(a, b):\n    return a\n\n" for k in range(40)))
+        docx = make_docx(repo, "".join(wp(f'para {n} "q" ' + "w" * 1500, before=n > 0) for n in range(30)))
+        patch = "".join(f"--- /dev/null\n+++ b/new{n}.txt\n@@ -0,0 +1,200 @@\n" + "".join(f"+{k} {'y' * 40}\n" for k in range(200))
+                        for n in range(10))
+        server.call("todo", {"action": "add", "title": body})
+        server.call("process", {"action": "start", "process_id": "p", "command": [sys.executable, "-c", OUT_SCRIPT]})
+        server.call("process", {"action": "wait", "process_id": "p", "wait_ms": 30000})
+        server.call("workspace", {"action": "set_cwd", "path": str(repo)})
+        big, search = str(repo / "big0.txt"), {"query": "z", "path": str(repo), "max_results": 5000}
+        calls = [
+            ("workspace", {"action": "get"}),
+            ("workspace", {"action": "map", "path": str(repo), "budget_tokens": 8000}),
+            ("filesystem", {"action": "read", "path": big}),
+            ("filesystem", {"action": "read", "path": big, "full": True}),
+            ("filesystem", {"action": "read", "path": big, "line_start": 1, "line_end": 2000}),
+            ("filesystem", {"action": "read", "path": big, "line_start": -2000}),
+            ("filesystem", {"action": "read", "path": docx}),
+            ("filesystem", {"action": "read", "path": str(repo)}),
+            ("filesystem", {"action": "list", "path": str(repo), "limit": 1000}),
+            ("filesystem", {"action": "write", "path": str(repo / "w.txt"), "content": body}),
+            ("filesystem", {"action": "replace_text", "path": str(repo / "w.txt"), "old_text": "0: ",
+                            "new_text": '"zero" ' * 60, "replace_all": True}),
+            ("filesystem", {"action": "apply_patch", "patch": patch, "cwd": str(repo)}),
+            ("filesystem", {"action": "checkpoints", "limit": 1000}),
+            ("search", search),
+            ("search", {**search, "context_lines": 5}),
+            ("search", {**search, "files_only": True}),
+            ("search", {**search, "count": True}),
+            ("multi_search", {"searches": [search] * 4}),
+            ("multi_search", {"searches": [search], "ranges": True, "range_text": True, "max_ranges": 500}),
+            ("batch", {"calls": [{"tool": "filesystem", "arguments": {"action": "read", "path": big, "full": True}}] * 16}),
+            ("batch", {"calls": [{"tool": "search", "arguments": search}] * 4 + [
+                {"tool": "execute", "arguments": {"command": [sys.executable, "-c", OUT_SCRIPT]}}] * 4}),
+            ("git", {"action": "log", "cwd": str(repo)}),
+            ("git", {"action": "status", "cwd": str(repo), "include_untracked": True}),
+            ("git", {"action": "diff", "cwd": str(repo), "include_untracked": True}),
+            ("execute", {"command": [sys.executable, "-c", OUT_SCRIPT], "cwd": str(repo)}),
+            ("process", {"action": "read", "process_id": "p"}),
+            ("process", {"action": "read", "process_id": "p", "format": "chunks"}),
+            ("process", {"action": "read", "process_id": "p", "max_lines": 100000}),
+            ("process", {"action": "wait", "process_id": "p", "tail_lines": 1000}),
+            ("process", {"action": "list"}),
+            ("todo", {"action": "get"}),
+            ("program", {"code": "return ['x' * 1000] * 100"}),
+            ("mcp", {"action": "call", "server": "fake", "tool": "echo", "arguments": {"message": body}}),
+            ("mcp", {"action": "search", "query": ""}),
+        ]
+        for request_id, (name, arguments) in enumerate(calls):
+            call(server, name, arguments, request_id)
+        logged = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        direct = [line for line in logged if not line.get("nested")][-len(calls):]
+        assert all(line.get("sent", line.get("chars", 0)) <= CAP for line in direct)
+        # Most tools fit their own page; batch and tools without one are cut by the final fit.
+        cut = {(line["tool"], line.get("action")) for line in direct if line.get("cut")}
+        assert ("batch", None) in cut and ("search", None) not in cut and ("execute", None) not in cut
+    finally:
+        server.cleanup()

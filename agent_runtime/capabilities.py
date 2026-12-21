@@ -696,7 +696,8 @@ GIT_STATE_MAX_DIRTY = 50
 REPO_MAP_GIT_TIMEOUT_SECONDS = 10
 PATH_LOCK_STRIPES = 4096
 # Saved outputs kept in the spill folder; older ones are pruned.
-SPILL_KEEP = 100
+# A cut reply saves each cut part as its own file (a batch of 16 cut entries: 16), so this keeps many replies' worth.
+SPILL_KEEP = 500
 # Every spill file starts with this; pruning touches nothing else.
 SPILL_PREFIX = "lf-"
 # ripgrep's stderr when a pattern does not compile (default engine, PCRE2, or over its size limit).
