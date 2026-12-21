@@ -2587,7 +2587,8 @@ class Capabilities:
         entries remain after them (more: past the page itself; by default, from result's total)."""
         room = self._room()
         if room is None or fit.size(result) <= room - READ_REPLY_KEYS:
-            if more if more is not None else offset + len(result[key]) < result.get("total", 0):
+            remains = more if more is not None else offset + len(result[key]) < result.get("total", 0)
+            if remains:
                 result["next_offset"] = offset + len(result[key])
             return result
         budget, keep = room - READ_REPLY_KEYS - fit.size({**result, key: []}), 0
