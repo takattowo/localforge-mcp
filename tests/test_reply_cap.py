@@ -202,6 +202,23 @@ def test_the_byte_limit_holds_when_characters_take_several_bytes(tmp_path):
     assert len(json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))["todos"]) == 3000
 
 
+def test_the_relay_preview_after_every_fit_try_names_the_whole_reply_the_fit_saved(tmp_path, monkeypatch):
+    import agent_runtime.server as module
+    real = module.fit_reply
+
+    def stuck(value, room, spill, text=None, saved=None):
+        real(value, room, spill, text, saved)  # saves the whole reply, as cutting many small items does
+        return value, text, True  # and yet hands back a reply still over the bytes
+    monkeypatch.setattr(module, "fit_reply", stuck)
+    server = make(tmp_path, max_result_bytes=8000)
+    for n in range(300):
+        server.call("todo", {"action": "add", "title": f"t{n} " + "x" * 40})
+    value, text = call(server, "todo", {"action": "get"})
+    assert value["result_too_large"] and len(text.encode()) <= 8000
+    assert list(Path(server.cap.spill_dir).glob("lf-*")) == [Path(value["result_path"])]
+    assert len(json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))["todos"]) == 300
+
+
 @pytest.mark.parametrize("char", ["日本語", "\U0001F600"])
 def test_multibyte_pages_at_the_smallest_relay_limit_fit_its_bytes_and_read_on_to_the_exact_end(tmp_path, char):
     limit = 8000

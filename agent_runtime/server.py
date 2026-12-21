@@ -1182,9 +1182,9 @@ class Server:
         limit; anything else is replaced by a short raw-JSON preview.
         Both carry the saved path. Returns (value, text).
         """
-        room = self._reply_room()
+        room, saved = self._reply_room(), {}
         if room is not None:
-            limit, prefix, saved = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut", {}
+            limit, prefix = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut"
 
             def spill(data, suffix):
                 return self.cap.spill(prefix, data, suffix, prune=False)
@@ -1208,11 +1208,13 @@ class Server:
         size = len(text.encode("utf-8", "surrogatepass"))
         if size <= limit:
             return value, text
-        try:
-            path = self.cap.spill(f"{_bare_tool_name(name)}-result",
-                                  json.dumps(value, ensure_ascii=False, indent=1), ".json")
-        except OSError:
-            path = None
+        path = saved.get("")  # the whole reply, when fit() saved it already
+        if path is None:
+            try:
+                path = self.cap.spill(f"{_bare_tool_name(name)}-result",
+                                      json.dumps(value, ensure_ascii=False, indent=1), ".json")
+            except OSError:
+                path = None
         # A document read refuses line ranges and limit_bytes: it narrows by pages and max_chars.
         document = isinstance(value, dict) and "pages_total" in value
         narrow = ("narrow the call (pages, max_chars)." if document
