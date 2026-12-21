@@ -20,7 +20,7 @@ NEVER create or change files through `execute`, `process`, or any script (python
 - Edits return a `diff`; do not re-read a file just to confirm an edit. A failed edit shows the closest lines; fix old_text from them.
 - A cut `execute` output has `stdout_path`/`stderr_path`, and an oversized result has `result_path`: read or search that file instead of re-running the command.
 - `filesystem` action `read` with line_start/line_end returns numbered lines; continue from next_line.
-- One direct reply holds at most `max_reply_chars` characters (default 19,500; 0 turns it off): a longer one comes back as a page (follow its next_line, next_offset, next_page, next_after or hint) or cut, with a note saying what was cut and markers naming the file that holds the rest; an error reply is held to it as Quick counts errors (escaped again, so quotes and non-ASCII count more).
+- One direct reply holds at most `max_reply_chars` characters (default 19,500; 0 turns it off): a longer one comes back as a page (follow its next_line, next_offset, next_page, next_after or hint) or cut, with a note saying what was cut and markers naming the file that holds the rest; a refused call's or failed command's reply is held to it as Quick counts errors (escaped again, so quotes and non-ASCII count more).
 
 ## Commands
 - Prefer argv arrays: {"command": ["npm", "test"], "cwd": "C:\\src\\app"}. A string command runs in the shell the `execute` description names.
