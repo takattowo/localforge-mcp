@@ -25,7 +25,7 @@ MAX_WAIT_TAIL_LINES = 1000
 MAX_WAIT_MS = 270_000
 # wait match marks kept per process (see Managed.marks).
 MAX_WAIT_MARKS = 32
-# JSON a chunk of read format chunks takes besides its text.
+# What one chunk of a read with format chunks takes in JSON besides its text (seq, stream, at).
 CHUNK_KEYS = 64
 # How long wait gives output still held after the process exits.
 EXIT_GRACE_SECONDS = 1.0
@@ -628,6 +628,10 @@ class ProcessManager:
         if item.proc.poll() is not None and held(item):
             result["output_held"] = True
         room = self.room()
+        if room is not None and isinstance(matched, str) and fit.chars(matched) > room // 4:
+            # A direct call: a long matched line keeps its head, so the tail keeps its room.
+            marker = f"...[line cut: {len(matched)} chars]"
+            result["matched"] = matched[:fit.head(matched, room // 4 - len(marker))] + marker
         budget = None if room is None else room - fit.PAGE_KEYS - fit.size({**result, "tail": "", "tail_truncated": True})
         if budget is not None and fit.chars(tail) > budget:
             # A direct call: the last lines that fit, or the end of the last one.

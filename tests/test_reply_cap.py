@@ -587,6 +587,17 @@ def test_a_direct_process_wait_keeps_the_last_tail_lines_that_fit(tmp_path):
     assert lines == [f'line {n} "q" ' + "x" * 50 for n in range(2000 - len(lines), 2000)]
 
 
+def test_a_direct_process_wait_matching_a_huge_line_still_returns_the_tail_lines(tmp_path):
+    server = make(tmp_path)
+    script = "print('MATCH ' + 'm' * 300000)\nfor n in range(5): print('after', n)"
+    server.call("process", {"action": "start", "process_id": "h", "command": [sys.executable, "-c", script]})
+    server.call("process", {"action": "wait", "process_id": "h", "wait_ms": 20000})
+    value, _ = call(server, "process", {"action": "wait", "process_id": "h", "pattern": "MATCH", "wait_ms": 5000})
+    assert value["reason"] == "matched" and value["matched"].startswith("MATCH mmm")
+    assert value["matched"].endswith("...[line cut: 300006 chars]")
+    assert value["tail"].split("\n")[-5:] == [f"after {n}" for n in range(5)]
+
+
 def test_a_direct_workspace_map_lowers_its_budget_to_fit(tmp_path):
     server = make(tmp_path)
     for n in range(150):
