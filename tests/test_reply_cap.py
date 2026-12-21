@@ -791,6 +791,37 @@ def test_a_search_in_a_batch_whose_first_match_passes_its_share_keeps_that_match
         assert all(same_or_cut(match["text"], "needle " + "w" * 2500) for match in matches)
 
 
+def test_a_paged_search_cut_by_the_final_fit_keeps_its_cursor_and_reads_every_match_once(tmp_path):
+    server = make(tmp_path, max_result_bytes=8000)  # pages sized in characters, cut again for the bytes
+    folder = tmp_path / "s"
+    folder.mkdir()
+    for n in range(3):
+        (folder / f"f{n}.txt").write_bytes("".join(f"needle {n} {k} " + "日本語" * 40 + "\U0001F600" * 20 + "\n"
+                                                   for k in range(20)).encode())
+    every = [(f"f{n}.txt", k + 1) for n in range(3) for k in range(20)]
+    seen, offset, cut = [], 5, 0
+    while offset is not None:
+        value, text = call(server, "search", {"query": "needle", "path": str(folder), "offset": offset,
+                                              "max_results": 200})
+        assert len(text.encode()) <= 8000
+        cut += value.get("note", "").startswith("Cut to fit")
+        matches = [(Path(entry["path"]).name, match["line"]) for entry in value["results"] for match in entry["matches"]]
+        assert matches and value.get("next_offset", sys.maxsize) > offset, value
+        seen, offset = seen + matches, value.get("next_offset")
+    assert cut and seen == every[5:]
+
+
+def test_a_paged_search_in_a_batch_cut_to_its_share_keeps_a_cursor_where_its_matches_end(tmp_path):
+    server = make(tmp_path)
+    every = make_haystack(tmp_path)
+    search = {"query": "needle", "path": ".", "offset": 3, "max_results": 1000}
+    value, _ = call(server, "batch", {"calls": [{"tool": "search", "arguments": search}] * 2})
+    for entry in value["results"]:
+        shown = [(group["path"], match["line"]) for group in entry["result"]["results"] for match in group["matches"]]
+        assert 0 < len(shown) < 1000 and shown == every[3:3 + len(shown)]
+        assert entry["result"]["next_offset"] == 3 + len(shown), entry["result"].get("note")
+
+
 def test_multi_search_entries_share_the_cap_and_small_ones_stay_whole(tmp_path):
     server = make(tmp_path)
     every = make_haystack(tmp_path)

@@ -237,6 +237,10 @@ def _cut(part, limit, save):
             node["total_matches"] = total
         if shown == total:
             return f"{where} (a match's lines cut to fit)"
+        if isinstance(node.get("offset"), int):
+            # A page in path order (the search got an offset): the matches kept are its first ones.
+            node["next_offset"] = node["offset"] + shown
+            return f"{where} ({shown} of {total} matches; next_offset continues)"
         node.pop("next_offset", None)  # it would skip the matches cut here
         return (f"{where} ({shown} of {total} matches; page with offset 0, then each next_offset, "
                 f"and max_results {max(shown, 1)})")

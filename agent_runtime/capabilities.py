@@ -3130,6 +3130,8 @@ class Capabilities:
             out.update(results=found[start:start + maximum], truncated=len(found) > start + maximum)
         elif offset is not None:
             out["results"] = out["results"][start:]
+        if offset is not None:
+            out["offset"] = start  # where this page starts, so a page cut again later can say where the next one does
         if out.get("incomplete") or out.get("exit_code") not in (None, 0, 1, 2):
             # ripgrep stopped early (see error): matches may be missing, so no next page. Exit 2 (files it
             # could not read, see error) skips the same files on every page, so paging still holds, unless
