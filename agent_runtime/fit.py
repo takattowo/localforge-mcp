@@ -30,6 +30,8 @@ STREAM_CUT = re.compile(r"\n\.\.\.\[\d+ bytes cut\]\.\.\.\n")
 # Handles and guidance the caller passes back or follows.
 KEEP_KEYS = {"cwd", "note", "hint", "notes", "label", "tool", "error_type", "reason"}
 CURSORS = ("next_line", "next_offset", "next_page", "next_after")
+# The lists a paged reply holds its page in: list and checkpoints entries, search results and counts.
+PAGE_LISTS = ("entries", "checkpoints", "results", "counts")
 BIG = 10 ** 12  # stands in for a line or byte number when sizing a marker
 # Most files one reply saves (cut parts and the whole reply); past that a cut part says it is in the whole reply.
 MAX_SAVES = 32
@@ -308,9 +310,16 @@ def _noted(value, note, extra=None):
 
 
 def _cut_lists(node, items, path):
-    """node with every list cut to its first items entries and a marker; lists under kept keys stay whole."""
+    """node with every list cut to its first items entries and a marker; lists under kept keys stay whole. A page
+    (a reply with its offset) whose own list is cut goes on after the items kept: next_offset is set to them, also on
+    a last page, and never past an item the cut left out."""
     if isinstance(node, dict):
-        return {key: item if _kept(key) else _cut_lists(item, items, path) for key, item in node.items()}
+        out = {key: item if _kept(key) else _cut_lists(item, items, path) for key, item in node.items()}
+        start, cursor = node.get("offset"), node.get("next_offset")
+        if isinstance(start, int) and any(isinstance(node.get(key), list) and len(node[key]) > items
+                                          for key in PAGE_LISTS):
+            out["next_offset"] = min(cursor, start + items) if isinstance(cursor, int) else start + items
+        return out
     if isinstance(node, list):
         kept = [_cut_lists(item, items, path) for item in node[:items]]
         if len(node) > items:

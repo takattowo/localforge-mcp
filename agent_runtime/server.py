@@ -1368,6 +1368,8 @@ class Server:
             # result; Quick showed both copies on failed calls, so it
             # is opt-in.
             text = sent = ""
+            # From the reply as the tool gave it: a cut one (fit's last resort) may not hold ok any more.
+            failed = params["name"] == "program" and value.get("ok") is False
             try:
                 text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 value, sent = self._fit_result(params["name"], value, text)
@@ -1378,7 +1380,7 @@ class Server:
             # filesystem read gives one image, mcp call a list.
             for image in images if isinstance(images, list) else [images] if images else []:
                 result["content"].append({"type": "image", **image})
-            if params["name"] == "program" and value.get("ok") is False:
+            if failed:
                 result["isError"] = True
             if self.cfg.structured_content:
                 result["structuredContent"] = value

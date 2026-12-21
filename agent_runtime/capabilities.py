@@ -1856,7 +1856,7 @@ class Capabilities:
                 # One past the page, to tell whether more remain.
                 entries = store.list(path=file, folder=folder, group=group, limit=off + lim + 1, where=readable)[off:]
                 stats = store.stats()
-                result = {"checkpoints": entries[:lim], "root": stats["root"], "entries": stats["entries"],
+                result = {"checkpoints": entries[:lim], "offset": off, "root": stats["root"], "entries": stats["entries"],
                           "bytes": stats["bytes"]}
                 if path is not None or group is not None:
                     result["note"] = "entries and bytes count the whole store, not only the checkpoints listed."
@@ -2095,10 +2095,13 @@ class Capabilities:
                     while decoder.getstate()[0] and end < most:
                         decoder.decode(data[end:end + 1])
                         end += 1
+            more = len(data) > end  # the read itself found bytes past the page
             data = data[:end]
             _refuse_binary(data, encoding, "read")
             size = target.stat().st_size
-            truncated = offset + len(data) < size  # the file goes on past this page
+            # The file goes on past this page: by what the read found, or by its size (the extension can take every
+            # byte the read got); an empty page never does, so following next_offset always moves on.
+            truncated = more or (end > 0 and offset + end < size)
             content = data.decode(codec, "replace")
             if offset == 0:
                 content, _ = _split_bom(content)

@@ -815,12 +815,71 @@ def test_a_paged_search_cut_by_the_final_fit_keeps_its_cursor_and_reads_every_ma
     while offset is not None:
         value, text = call(server, "search", {"query": "needle", "path": str(folder), "offset": offset,
                                               "max_results": 200})
-        assert len(text.encode()) <= 8000
+        assert len(text.encode()) <= 8000 and value["offset"] == offset  # each page says where it starts
         cut += value.get("note", "").startswith("Cut to fit")
         matches = [(Path(entry["path"]).name, match["line"]) for entry in value["results"] for match in entry["matches"]]
         assert matches and value.get("next_offset", sys.maxsize) > offset, value
         seen, offset = seen + matches, value.get("next_offset")
     assert cut and seen == every[5:]
+
+
+@pytest.mark.parametrize("kind", ["list", "files", "checkpoints"])
+def test_a_paged_list_cut_to_its_first_items_by_the_final_fit_goes_on_after_them(tmp_path, kind):
+    server = make(tmp_path, max_result_bytes=8000)  # pages sized in characters, cut again for the bytes
+    folder = tmp_path / "d"
+    folder.mkdir()
+    names = [f"{n:03}-" + "日本語" * 24 + ".txt" for n in range(120)]
+    for name in names:
+        if kind == "checkpoints":
+            server.call("filesystem", {"action": "write", "path": str(folder / name), "content": "x"})
+        else:
+            (folder / name).write_bytes(b"x")
+    if kind == "checkpoints":
+        names = [entry["id"] for entry in server.call("filesystem", {"action": "checkpoints", "limit": 1000})["checkpoints"]]
+    tool, key, arguments = {
+        "list": ("filesystem", "entries", {"action": "list", "path": str(folder), "limit": 1000}),
+        "files": ("search", "results", {"path": str(folder), "files_only": True, "max_results": 1000}),
+        "checkpoints": ("filesystem", "checkpoints", {"action": "checkpoints", "limit": 1000})}[kind]
+    seen, offset, cut = [], 0, 0
+    while offset is not None:
+        value, text = call(server, tool, {**arguments, "offset": offset})
+        assert len(text.encode()) <= 8000 and value.get("next_offset", sys.maxsize) > offset, value
+        cut += value.get("note", "").startswith("Cut to fit")
+        items = [item for item in value[key] if isinstance(item, dict)]  # the last may be the cut marker
+        seen += [item["id"] if kind == "checkpoints" else Path(item["path"]).name for item in items]
+        offset = value.get("next_offset")
+    assert cut and seen == names
+
+
+def test_a_byte_read_goes_on_when_the_file_says_it_is_smaller_than_it_is(tmp_path, monkeypatch):
+    # Some files hold more than their size says (procfs, FUSE, a share's cached size): what the read found counts too.
+    body = "".join(f"line {n}\n" for n in range(300)).encode()
+    (tmp_path / "a.txt").write_bytes(body)
+    real = Path.stat
+
+    class Smaller:  # the file's own stat, but saying it holds nothing
+        def __init__(self, st):
+            self.st = st
+
+        def __getattr__(self, name):
+            return 0 if name == "st_size" else getattr(self.st, name)
+    monkeypatch.setattr(Path, "stat", lambda self, *args, **kwargs: Smaller(real(self, *args, **kwargs))
+                        if self.name == "a.txt" else real(self, *args, **kwargs))
+    server, whole, offset = make(tmp_path), b"", 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "read", "path": str(tmp_path / "a.txt"), "max_bytes": 100,
+                                               "offset": offset})
+        whole, offset = whole + value["content"].encode(), value.get("next_offset")
+    assert whole == body
+
+
+def test_a_failing_program_keeps_is_error_whatever_shape_its_reply_is_cut_to(tmp_path, monkeypatch):
+    # fit's last resort ({note, result_path, preview}) has no ok: the flag comes from the program's own reply.
+    preview = {"note": "Cut to fit one reply", "result_path": None, "preview": "{"}
+    monkeypatch.setattr("agent_runtime.server.fit_reply", lambda value, room, spill, text=None, saved=None, lead=None:
+                        (preview, json.dumps(preview), True))
+    value, _, is_error = respond(make(tmp_path), "program", {"code": "raise ValueError('boom')"})
+    assert value == preview and is_error
 
 
 def test_a_paged_search_in_a_batch_cut_to_its_share_keeps_a_cursor_where_its_matches_end(tmp_path):
