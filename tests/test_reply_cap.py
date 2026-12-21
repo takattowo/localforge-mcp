@@ -151,13 +151,16 @@ def test_an_error_reply_over_the_cap_keeps_its_shape_with_its_message_cut_and_sa
 
 
 def test_an_error_reply_is_held_to_the_relay_limit_in_bytes_too_with_the_cap_on_or_off(tmp_path):
+    # A long action, not a long path: before Python 3.13, Windows path calls (os.stat) refuse a path over 32,767
+    # characters with ValueError, before any error reply is built.
+    (tmp_path / "p.txt").write_text("hello\n")
     server = make(tmp_path, max_result_bytes=30_000)
-    value, text, is_error = respond(server, "filesystem", {"action": "read", "path": "\U0001F600" * 30_000})
+    value, text, is_error = respond(server, "filesystem", {"action": "\U0001F600" * 30_000, "path": "p.txt"})
     assert is_error and len(text) <= CAP and len(text.encode()) <= 30_000 and set(value) == {"code", "message"}
     head, path, _ = rest_of(value["message"])
     assert raw(path).startswith(head) and "\U0001F600" * 30_000 in raw(path)
     server = make(tmp_path, max_reply_chars=0)
-    value, text, is_error = respond(server, "filesystem", {"action": "read", "path": "y" * 400_000})
+    value, text, is_error = respond(server, "filesystem", {"action": "y" * 400_000, "path": "p.txt"})
     assert is_error and len(text.encode()) <= 200_000 and set(value) == {"code", "message"}
     head, path, _ = rest_of(value["message"])
     assert raw(path).startswith(head) and "y" * 400_000 in raw(path)
