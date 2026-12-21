@@ -1336,15 +1336,26 @@ class Capabilities:
                 self._repomap_cache.clear()
             # The budget is for the whole call: listing the files and waiting for the lock count too.
             seconds = round(max(1, self.cfg.repo_map_time_budget_seconds - (time.monotonic() - t0)), 1)
-            result = repomap.build_map(root, files=files, budget_tokens=budget, focus=focus,
-                                       max_files=int(self.cfg.repo_map_max_files),
-                                       max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
-                                       time_budget_seconds=seconds,
-                                       cache=self._repomap_cache if limit else None)
+            room, lowered, result = self._room(), False, {}
+            for attempt in range(4):
+                result = repomap.build_map(root, files=files, budget_tokens=budget, focus=focus,
+                                           max_files=int(self.cfg.repo_map_max_files),
+                                           max_file_bytes=int(self.cfg.repo_map_max_file_bytes),
+                                           time_budget_seconds=seconds,
+                                           cache=self._repomap_cache if limit else None)
+                if room is None or budget <= 100 or attempt == 3:
+                    break
+                fits = room - fit.PAGE_KEYS
+                if fit.size(result) <= fits:
+                    break
+                # A direct call: a smaller map (the files parsed above are cached), until the reply fits.
+                budget, lowered = max(100, int(budget * fits / fit.size(result) * 0.9)), True
             if len(self._repomap_cache) > limit:  # one repo can be bigger than the cap
                 self._repomap_cache.clear()
         result["root"] = str(root)
         result["notes"].extend(listing_notes)
+        if lowered:
+            result["notes"].append(f"One reply holds at most {room} characters, so budget_tokens was lowered to {budget}.")
         return result
 
     def _repo_map_files(self, root):

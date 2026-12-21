@@ -377,3 +377,26 @@ def test_a_direct_process_wait_keeps_the_last_tail_lines_that_fit(tmp_path):
     lines = value["tail"].split("\n")
     assert 100 < len(lines) < 1000
     assert lines == [f'line {n} "q" ' + "x" * 50 for n in range(2000 - len(lines), 2000)]
+
+
+def test_a_direct_workspace_map_lowers_its_budget_to_fit(tmp_path):
+    server = make(tmp_path)
+    for n in range(150):
+        body = "".join(f"def handler_{n}_{k}(request, \"q\"=None):\n    return {k}\n\n" for k in range(20))
+        (tmp_path / f"module_{n:03}.py").write_text(f"import module_{(n + 1) % 150:03}\n" + body.replace('"q"', "q"))
+    value, _ = call(server, "workspace", {"action": "map", "path": str(tmp_path), "budget_tokens": 8000})
+    assert "note" not in value and value["truncated"]
+    assert any(note.startswith("One reply holds at most 19500 characters, so budget_tokens was lowered to ")
+               for note in value["notes"])
+
+
+def test_a_direct_program_reply_fits_the_cap_and_its_calls_get_whole_results(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes("".join(f"{n} {'r' * 60}\n" for n in range(3000)).encode())
+    code = ("read = lf.filesystem(action='read', path='a.txt', line_start=1, line_end=3000)\n"
+            "return {'read_chars': len(read['content']), 'big': 'b' * 25000}")
+    value, _ = call(server, "program", {"code": code})
+    assert value["ok"] and "note" not in value
+    saved = json.loads(raw(value["spilled"]["path"]))
+    assert saved["value"]["big"] == "b" * 25000 and saved["value"]["read_chars"] > 50_000
+    assert value["preview"] and value["spilled"]["bytes"] > 25000

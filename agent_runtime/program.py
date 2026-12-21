@@ -19,6 +19,7 @@ import traceback
 import types
 
 from .errors import RuntimeFault
+from . import fit
 
 FILENAME = "<program>"
 # Functions and classes a program defines get this __module__.
@@ -31,7 +32,8 @@ TAKEN = frozenset(("lf", "keep", "forget", "print", "LocalForgeError", "__builti
 # How long a stopped program gets to end before the reply goes without it.
 GRACE_SECONDS = 1.0
 CANCELLED = ("Cancelled", "The run was cancelled.")
-# A bigger reply is saved to the spill folder; the model gets its path, a preview and the calls that fit.
+# A bigger reply is saved to the spill folder; the model gets its path, a preview and the calls that fit. A direct
+# call's room (max_reply_chars, counted as JSON characters) takes its place.
 REPLY_BYTES = 30_000
 # A spilled reply's preview: enough to see the start, the rest is in the file.
 PREVIEW_BYTES = 4_000
@@ -311,8 +313,8 @@ def _size(body):
     return len(_json(body).encode("utf-8", "surrogatepass"))
 
 
-def _with_calls(head, rows, total=None, **tail):
-    """head with as many call rows, from the start, as fit REPLY_BYTES; calls_omitted counts the rest of total."""
+def _with_calls(head, rows, total=None, limit=REPLY_BYTES, measure=_size, **tail):
+    """head with as many call rows, from the start, as fit limit; calls_omitted counts the rest of total."""
     total = len(rows) if total is None else total
 
     def part(count):
@@ -325,7 +327,7 @@ def _with_calls(head, rows, total=None, **tail):
     low, high = 0, len(rows)
     while low < high:
         middle = (low + high + 1) // 2
-        if _size(part(middle)) <= REPLY_BYTES:
+        if measure(part(middle)) <= limit:
             low = middle
         else:
             high = middle - 1
@@ -333,10 +335,13 @@ def _with_calls(head, rows, total=None, **tail):
 
 
 def _fit(body, server):
-    """body if it fits REPLY_BYTES; else the whole reply is saved and comes back as its path and a preview."""
+    """body if it fits REPLY_BYTES (a direct call's room); else the whole reply is saved and comes back as its path
+    and a preview."""
+    room = server.cap._room()
+    limit, measure = (REPLY_BYTES, _size) if room is None else (room, fit.size)
     text = _json(body)
     size = len(text.encode("utf-8", "surrogatepass"))
-    if size <= REPLY_BYTES:
+    if measure(body) <= limit:
         return body
     head = {"ok": body["ok"]}
     error = body.get("error")
@@ -344,29 +349,29 @@ def _fit(body, server):
         path = server.cap.spill("program-result", text, ".json")
     except OSError as e:
         path, error = None, {"kind": "InternalError",
-                             "message": f"The reply is {size} bytes, over {REPLY_BYTES}, and could not be saved: {e}"}
+                             "message": f"The reply is {size} bytes, over {limit}, and could not be saved: {e}"}
         head["ok"] = False
     if error:
         # An error message gets at most an eighth of the cap.
-        head["error"] = {"kind": error["kind"], "message": _clip(error["message"], REPLY_BYTES // 8)}
+        head["error"] = {"kind": error["kind"], "message": _clip(error["message"], limit // 8)}
     if "kept" in body:
         # shortcut: kept names are never cut, so hundreds of long ones could still go over the cap.
         head["kept"] = body["kept"]
     if path is None:
-        return _with_calls(head, body["calls"])
+        return _with_calls(head, body["calls"], limit=limit, measure=measure)
     head["spilled"] = {"path": path, "bytes": size}
     if "completed" in body:
         head["completed"] = body["completed"]
     rows = body["calls"]
     if len(rows) > 2 * END_CALLS:
         rows = rows[:END_CALLS] + rows[-END_CALLS:]
-    reply = _with_calls(head, rows, len(body["calls"]), preview="")
+    reply = _with_calls(head, rows, len(body["calls"]), limit=limit, measure=measure, preview="")
     # The longest start of the whole reply that fits PREVIEW_BYTES and the cap.
     low, high = 0, min(len(text), PREVIEW_BYTES)
     while low < high:
         middle = (low + high + 1) // 2
         if (len(text[:middle].encode("utf-8", "surrogatepass")) <= PREVIEW_BYTES
-                and _size(dict(reply, preview=text[:middle])) <= REPLY_BYTES):
+                and measure(dict(reply, preview=text[:middle])) <= limit):
             low = middle
         else:
             high = middle - 1
