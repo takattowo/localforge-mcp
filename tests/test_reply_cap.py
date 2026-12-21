@@ -31,6 +31,30 @@ def rest_of(text):
     return head, found.group(1), int(found.group(2))
 
 
+def numbered(content):
+    return [line.split("\t", 1)[1] for line in content.split("\n")] if content else []
+
+
+def read_lines(server, path, start, end):
+    """Lines start to end of path, following next_line through direct reads."""
+    lines = []
+    while start <= end:
+        value, _ = call(server, "filesystem", {"action": "read", "path": str(path), "line_start": start, "line_end": end})
+        lines += numbered(value["content"])
+        start = value.get("next_line", end + 1)
+    return lines
+
+
+def search_all(server, arguments, page):
+    """Every match of a search, paged with offset and max_results page through direct calls."""
+    found, offset = [], 0
+    while offset is not None:
+        value, _ = call(server, "search", {**arguments, "offset": offset, "max_results": page})
+        found += [(entry["path"], match["line"]) for entry in value["results"] for match in entry["matches"]]
+        offset = value.get("next_offset")
+    return found
+
+
 def test_the_reply_cap_defaults_to_19500_and_refuses_a_tiny_one(tmp_path):
     assert make(tmp_path).cfg.max_reply_chars == 19_500
     assert make(tmp_path, max_reply_chars=0).cfg.max_reply_chars == 0
@@ -113,3 +137,52 @@ def test_many_small_items_keep_the_first_ones_and_the_whole_reply_is_saved(tmp_p
     saved = json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))
     assert [todo["title"] for todo in saved["todos"]] == [f"t{n}" for n in range(3000)]
     assert "long lists to their first items" in value["note"]
+
+
+def test_line_reads_in_a_batch_are_cut_at_a_line_end_and_next_line_reads_the_rest(tmp_path):
+    server = make(tmp_path)
+    lines = [f'{n}: "q" \\ {"y" * (n % 40)}' for n in range(1, 3001)]
+    (tmp_path / "a.txt").write_bytes(("\n".join(lines) + "\n").encode())
+    value, _ = call(server, "batch", {"calls": [
+        {"tool": "filesystem", "arguments": {"action": "read", "path": "a.txt", "line_start": 1, "line_end": 2000}},
+        {"tool": "filesystem", "arguments": {"action": "read", "path": "a.txt", "line_start": 1001, "line_end": 3000}}]})
+    assert "results[0].result.content (next_line continues)" in value["note"]
+    for entry, (start, end) in zip(value["results"], [(1, 2000), (1001, 3000)]):
+        got = entry["result"]
+        assert got["truncated"] and got["line_start"] == start and got["next_line"] == got["line_end"] + 1
+        shown = numbered(got["content"])
+        assert shown == lines[start - 1:got["line_end"]]
+        assert shown + read_lines(server, tmp_path / "a.txt", got["next_line"], end) == lines[start - 1:end]
+
+
+def test_byte_reads_in_a_batch_are_cut_at_a_line_end_and_say_where_the_rest_starts(tmp_path):
+    server = make(tmp_path)
+    body = "".join(f"{n}: {'z' * 50}\r\n" for n in range(1, 801))
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_bytes(body.encode())
+    value, _ = call(server, "batch", {"calls": [
+        {"tool": "filesystem", "arguments": {"action": "read", "path": name, "full": True}} for name in ("a.txt", "b.txt")]})
+    for entry in value["results"]:
+        got = entry["result"]
+        head, path, line = rest_of(got["content"])
+        assert got["truncated"] and "bytes_returned" not in got
+        assert raw(path) == body and head.endswith("\r\n") and body.startswith(head)
+        assert line == head.count("\n") + 1 and f"filesystem read line_start {line}]" in got["content"]
+        rest = read_lines(server, tmp_path / "a.txt", line, 800)
+        assert head + "".join(text + "\r\n" for text in rest) == body
+
+
+def test_searches_in_a_batch_keep_the_matches_that_fit_and_say_how_to_page_them_all(tmp_path):
+    server = make(tmp_path)
+    for n in range(30):
+        (tmp_path / f"f{n:02}.txt").write_text("".join(f"needle {n} {k} {'p' * 40}\n" for k in range(50)))
+    search = {"query": "needle", "path": ".", "max_results": 1000}
+    value, _ = call(server, "batch", {"calls": [{"tool": "search", "arguments": search}] * 2})
+    every = [(f"f{n:02}.txt", k + 1) for n in range(30) for k in range(50)]
+    for index, entry in enumerate(value["results"]):
+        got = entry["result"]
+        kept = got["match_count"]
+        assert got["truncated"] and 0 < kept < 1000 and got["total_matches"] == 1500
+        assert f"results[{index}].result.results ({kept} of 1000 matches; page with offset 0, then each next_offset, " \
+               f"and max_results {kept})" in value["note"]
+        assert sorted(search_all(server, {"query": "needle", "path": "."}, kept)) == every
