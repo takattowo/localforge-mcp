@@ -822,6 +822,26 @@ def test_a_paged_search_in_a_batch_cut_to_its_share_keeps_a_cursor_where_its_mat
         assert entry["result"]["next_offset"] == 3 + len(shown), entry["result"].get("note")
 
 
+def test_multi_search_entries_whose_first_match_passes_their_share_keep_it_cut_and_a_paged_one_reads_on(tmp_path):
+    server = make(tmp_path)
+    folder, wanted = long_line_haystack(tmp_path, lines=16, width=30_000)
+    whole = "needle " + "w" * 30_000
+    paged = {"query": "needle", "path": str(folder), "context_lines": 3, "offset": 0, "max_results": 200}
+    spread = {"query": "needle", "path": str(folder), "context_lines": 3}
+    seen, offset = [], 0
+    while offset is not None:
+        value, _ = call(server, "multi_search", {"searches": [{**paged, "offset": offset}, *[spread] * 4]})
+        for entry in value["results"]:
+            matches = [match for group in entry["results"] for match in group["matches"]]
+            assert matches and matches[0]["text"] != whole and all(same_or_cut(m["text"], whole) for m in matches)
+        assert all(entry["results"][0]["matches"][0]["line"] == wanted[0] for entry in value["results"][1:])
+        first = value["results"][0]
+        seen += [match["line"] for group in first["results"] for match in group["matches"]]
+        assert first.get("next_offset", sys.maxsize) > offset, first
+        offset = first.get("next_offset")
+    assert seen == wanted
+
+
 def test_multi_search_entries_share_the_cap_and_small_ones_stay_whole(tmp_path):
     server = make(tmp_path)
     every = make_haystack(tmp_path)
@@ -1079,6 +1099,24 @@ def test_a_part_name_too_long_to_list_leaves_no_empty_list_in_the_note():
     from agent_runtime import fit
     out, _, _ = fit.fit({"k" * 700: "x" * 30_000, "b": "y" * 30_000}, CAP, lambda text, suffix: "saved.txt")
     assert out["note"] == "Cut to fit one reply (19500 characters at most): 2 more."
+
+
+def test_a_lone_search_match_over_the_room_is_cut_in_place_and_the_page_keeps_its_next_offset():
+    from agent_runtime import fit
+    before, after = [f"{n}\t" + "b" * 400 for n in (4, 5, 6)], [f"{n}\t" + "a" * 400 for n in (8, 9, 10)]
+    for text in ("m" * 30_000, "m" * 100):
+        match = {"line": 7, "text": text, "before": before, "after": after}
+        page = {"match_count": 1, "results": [{"path": "p", "matches": [match]}], "next_offset": 42, "truncated": True}
+        out, sent, cut = fit.fit(page, 2000, lambda text, suffix: "saved.txt")
+        got = out["results"][0]["matches"][0]
+        assert cut and len(sent) <= 2000 and got["line"] == 7 and out["match_count"] == 1
+        assert out["next_offset"] == 42 and "results (a match's lines cut to fit)" in out["note"]
+        # Its context lines go first, the farthest from the match first, then its text is cut as a long line is.
+        assert got["before"] == before[len(before) - len(got["before"]):] and got["after"] == after[:len(got["after"])]
+        if len(text) > 2000:
+            assert got["before"] == got["after"] == [] and same_or_cut(got["text"], text) and got["text"] != text
+        else:
+            assert got["text"] == text and 0 < len(got["before"]) + len(got["after"]) < 6
 
 
 def test_fitting_a_megabyte_read_or_a_big_multi_search_takes_well_under_a_second(tmp_path):
