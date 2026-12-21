@@ -165,13 +165,14 @@ def test_an_error_reply_is_held_to_the_relay_limit_in_bytes_too_with_the_cap_on_
 def test_an_error_reply_whose_compact_json_fits_is_sent_whole(tmp_path, monkeypatch):
     from agent_runtime.errors import RuntimeFault
     server = make(tmp_path)
-    message = "m" * (CAP - len('{"code":"x","message":""}'))  # 3 characters over with spaces after : and ,
+    # As Quick counts an error, 3 characters over with spaces after : and ,.
+    message = "m" * (CAP - shown_as_error('{"code":"x","message":""}'))
 
     def fails(arguments):
         raise RuntimeFault("x", message)
     monkeypatch.setattr(server, "_todo", fails)
     value, text, is_error = respond(server, "todo", {"action": "get"})
-    assert is_error and value == {"code": "x", "message": message} and len(text) == CAP
+    assert is_error and value == {"code": "x", "message": message} and shown_as_error(text) == CAP
 
 
 def test_an_error_whose_data_cannot_be_cut_keeps_its_code_and_names_where_it_is_whole(tmp_path, monkeypatch):
@@ -187,6 +188,87 @@ def test_an_error_whose_data_cannot_be_cut_keeps_its_code_and_names_where_it_is_
     assert found, value["message"]
     assert json.loads(Path(found.group(1)).read_text(encoding="utf-8")) == {
         "code": "not_found", "message": "no such todo", "data": {"path": "p" * 30_000}}
+
+
+def shown_as_error(text):
+    """The characters Quick counts for a reply it shows as an error: its whole result envelope, escaped again."""
+    return len(json.dumps({"content": [{"type": "text", "text": text}], "isError": True}))
+
+
+FAILED_OUTPUT = {
+    "quotes_6000": '"' * 6000,
+    "quotes_20000": '"' * 20_000,
+    "japanese_12000": "日本語" * 4000,
+    "emoji_6000": "\U0001F600" * 6000,
+    "pytest_failures": "".join(f'FAILED tests/test_x.py::t{n} - assert "a" == "b"\n' for n in range(3000)),
+}
+
+
+@pytest.mark.parametrize("name,limit", [*((name, None) for name in FAILED_OUTPUT), ("emoji_6000", 8000),
+                                        ("japanese_12000", 8000)])
+def test_a_failing_command_fits_the_cap_as_quick_counts_an_error_and_saves_its_output_whole(tmp_path, name, limit):
+    server, output = make(tmp_path, **({"max_result_bytes": limit} if limit else {})), FAILED_OUTPUT[name]
+    room = min(CAP, limit or CAP)
+    (tmp_path / "out.txt").write_bytes(output.encode())
+    script = "import sys; sys.stdout.buffer.write(open('out.txt', 'rb').read()); sys.exit({})"
+    value, text, _ = respond(server, "execute", {"command": [sys.executable, "-c", script.format(1)],
+                                                 "cwd": str(tmp_path)})
+    assert shown_as_error(text) <= room and len(text.encode()) <= (limit or 200_000)
+    assert "counted as Quick shows an error" in value["note"]
+    if "preview" in value:  # fit's last resort, at the smallest relay limit: the start of the reply, saved whole
+        assert limit and value["preview"].startswith('{"success":false,')
+        value = json.loads(raw(value["result_path"]))
+    assert value["success"] is False and (value["stdout"] == output or raw(value["stdout_path"]) == output)
+    if limit is None:
+        # The same output from a command that succeeds is not shown as an error: the tool's own page, as before.
+        value, text, is_error = respond(server, "execute", {"command": [sys.executable, "-c", script.format(0)],
+                                                            "cwd": str(tmp_path)})
+        assert value["success"] is True and not is_error and len(text) <= CAP and "note" not in value
+        assert value["stdout"] == output or raw(value["stdout_path"]) == output
+
+
+def test_a_failing_git_command_fits_the_cap_as_quick_counts_an_error(tmp_path):
+    from test_runtime import _git_repo
+    _git_repo(tmp_path, ["one"])
+    (tmp_path / "f.txt").write_bytes("".join(f'"q" 日本 \\ {n}   \n' for n in range(1500)).encode())
+    server = make(tmp_path)
+    value, text, _ = respond(server, "git", {"action": "run", "args": ["diff", "--check"], "cwd": str(tmp_path)})
+    assert value["success"] is False and shown_as_error(text) <= CAP and len(text.encode()) <= 200_000
+    whole = raw(value["stdout_path"]) if value.get("stdout_path") else value["stdout"]
+    assert whole.count("trailing whitespace") == 1500 and "counted as Quick shows an error" in value["note"]
+
+
+@pytest.mark.parametrize("path", ['"' * 6000, ("日本語" * 1334)[:4000]], ids=["quotes", "japanese"])
+def test_a_fault_reply_fits_the_cap_as_quick_counts_an_error(tmp_path, path):
+    server = make(tmp_path)
+    value, text, is_error = respond(server, "filesystem", {"action": "read", "path": path})
+    assert is_error and set(value) == {"code", "message"} and shown_as_error(text) <= CAP
+    assert len(text.encode()) <= 200_000
+
+
+def test_a_failing_program_fits_the_cap_as_quick_counts_an_error(tmp_path):
+    server = make(tmp_path)
+    value, text, is_error = respond(server, "program", {"code": "print('\"' * 9000)\nraise ValueError('boom')"})
+    assert is_error and value["ok"] is False and shown_as_error(text) <= CAP
+    assert "counted as Quick shows an error" in value["note"]
+
+
+def test_an_error_reply_still_over_after_every_try_keeps_its_code_and_where_it_is_whole(tmp_path, monkeypatch):
+    import agent_runtime.server as module
+    from agent_runtime.errors import RuntimeFault
+
+    def stuck(value, room, spill, text=None, saved=None, lead=None):
+        return value, text, True  # a cut that never gets under the room
+    monkeypatch.setattr(module, "fit_reply", stuck)
+    server = make(tmp_path)
+
+    def fails(arguments):
+        raise RuntimeFault("not_found", '"' * 30_000)
+    monkeypatch.setattr(server, "_todo", fails)
+    value, text, is_error = respond(server, "todo", {"action": "get"})
+    assert is_error and shown_as_error(text) <= CAP and value["code"] == "not_found"
+    found = re.fullmatch(r"\.\.\.\[cut: the whole error is in (.+)\]", value["message"])
+    assert found and json.loads(raw(found.group(1))) == {"code": "not_found", "message": '"' * 30_000}
 
 
 def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp_path):
@@ -246,8 +328,8 @@ def test_the_relay_preview_after_every_fit_try_names_the_whole_reply_the_fit_sav
     import agent_runtime.server as module
     real = module.fit_reply
 
-    def stuck(value, room, spill, text=None, saved=None):
-        real(value, room, spill, text, saved)  # saves the whole reply, as cutting many small items does
+    def stuck(value, room, spill, text=None, saved=None, lead=None):
+        real(value, room, spill, text, saved, lead)  # saves the whole reply, as cutting many small items does
         return value, text, True  # and yet hands back a reply still over the bytes
     monkeypatch.setattr(module, "fit_reply", stuck)
     server = make(tmp_path, max_result_bytes=8000)

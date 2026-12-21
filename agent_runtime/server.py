@@ -229,6 +229,15 @@ PREVIEW_MARKER_ROOM = 80
 # Cursors and counts that describe the uncut result: following them
 # from a cut preview would skip what was cut, so they are dropped.
 PREVIEW_STALE_KEYS = ("next_line", "next_offset", "next_page", "next_after", "line_end", "bytes_returned")
+# Quick shows a reply it takes for an error (isError, or a top-level success false) as its whole result envelope,
+# escaped again with json's defaults, and counts that: ERROR_ENVELOPE + len(json.dumps(text)) characters, so one
+# character of the text counts up to 12 (an emoji: two \u escapes).
+ERROR_ENVELOPE = 58
+
+
+def _error_chars(text):
+    """Characters Quick counts for a reply text it shows as an error."""
+    return ERROR_ENVELOPE + len(json.dumps(text))
 
 def _safe_text(text):
     # Lone surrogates (Windows file names) cannot be sent as UTF-8.
@@ -1170,11 +1179,15 @@ class Server:
         cap = int(self.cfg.max_reply_chars)
         return min(cap, int(self.cfg.max_result_bytes)) if cap else None
 
-    def _fit_bytes(self, prefix, value, text, room, saved, shape=None):
+    def _fit_bytes(self, prefix, value, text, room, saved, shape=None, error=False):
         """(value, text, fits): a reply fitted by fit.py to room characters and, trying smaller rooms, to
-        max_result_bytes; fits is False when its bytes are still over. Cut parts are saved with prefix, and saved maps
-        each to its path ("" is the whole reply). shape(value, room) remakes a cut reply before it is measured."""
-        limit = int(self.cfg.max_result_bytes)
+        max_result_bytes and, for a reply Quick shows as an error (error), to room characters as Quick counts it
+        (_error_chars); fits is False when it is still over. Cut parts are saved with prefix, and saved maps each to
+        its path ("" is the whole reply). shape(value, room) remakes a cut reply before it is measured."""
+        limit, most = int(self.cfg.max_result_bytes), room
+        # The last try: at most 4 bytes a character, and in an error at most 12 characters as Quick counts it.
+        floor = min(limit // 4, (most - ERROR_ENVELOPE - 2) // 12) if error else limit // 4
+        lead = fit.ERROR_LEAD.format(room=most) if error else None
 
         def spill(data, suffix):
             return self.cap.spill(prefix, data, suffix, prune=False)
@@ -1182,16 +1195,21 @@ class Server:
             tries = 0
             while True:
                 # One saved map for every try, so a part cut again is saved once.
-                fitted, sent, cut = fit_reply(value, room, spill, text, saved)
+                fitted, sent, cut = fit_reply(value, room, spill, text, saved, lead)
                 if cut and shape:
                     fitted = shape(fitted, room)
                     sent = json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
                 size = len(sent.encode("utf-8", "surrogatepass"))
-                if size <= limit or tries == 3:
-                    return fitted, sent, size <= limit
-                # Up to 4 bytes a character: a room as much smaller as the bytes are over, the last try at
-                # limit // 4 characters, which always fit them.
-                room = limit // 4 if tries == 2 else max(limit // 4, len(sent) * limit // size - 64)
+                shown = _error_chars(sent) if error else len(sent)
+                fits = size <= limit and (shown <= most or not error)
+                if fits or tries == 3:
+                    return fitted, sent, fits
+                # A room as much smaller as the worse of the two is over, the last try at the floor, which always
+                # fits both.
+                step = len(sent) * limit // size
+                if error:
+                    step = min(step, len(sent) * most // shown)
+                room = floor if tries == 2 else max(floor, step - 64)
                 tries += 1
         finally:
             if saved:
@@ -1211,7 +1229,10 @@ class Server:
         """
         room, saved = self._reply_room(), {}
         if room is not None:
-            fitted, sent, fits = self._fit_bytes(f"{_bare_tool_name(name)}-cut", value, text, room, saved)
+            # What Quick shows as an error: isError (a program with ok false, see handle) or a top-level success false.
+            error = isinstance(value, dict) and (value.get("success") is False
+                                                 or (name == "program" and value.get("ok") is False))
+            fitted, sent, fits = self._fit_bytes(f"{_bare_tool_name(name)}-cut", value, text, room, saved, error=error)
             if fits:
                 return fitted, sent
             # Still over the bytes: the max_result_bytes preview below, which always holds them.
@@ -1386,13 +1407,16 @@ class Server:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
 
     def _fault_text(self, fault):
-        """An error reply's text: as it is when it fits the reply room and max_result_bytes (max_result_bytes alone
-        with the cap off), else with its message cut to a head and saved whole, as fit.py cuts any string, and the
-        reply keeps its {code, message} shape: fit's lead note is left out."""
-        text, limit = json.dumps(fault, ensure_ascii=False), int(self.cfg.max_result_bytes)
-        room = self._reply_room() or limit
-        if len(text) <= room and len(text.encode("utf-8", "surrogatepass")) <= limit:
+        """An error reply's text: as it is when it fits the reply room, counted as Quick counts an error, and
+        max_result_bytes (max_result_bytes alone with the cap off), else with its message cut to a head and saved
+        whole, as fit.py cuts any string, and the reply keeps its {code, message} shape: fit's lead note is left out."""
+        text, limit, room = json.dumps(fault, ensure_ascii=False), int(self.cfg.max_result_bytes), self._reply_room()
+        error, room = room is not None, room or limit  # counted as Quick counts an error while the cap is on
+        if (_error_chars(text) if error else len(text)) <= room and len(text.encode("utf-8", "surrogatepass")) <= limit:
             return text
+
+        def marker(path):
+            return f"...[cut: the whole error is in {path}]" if path else "...[cut: saving the whole error failed]"
 
         def shape(fitted, room):
             fitted.pop("note", None)
@@ -1400,13 +1424,22 @@ class Server:
                 return fitted
             # fit's last resort, the start of the reply's JSON (data under kept keys too long): the start of the
             # message, and where the whole error is saved.
-            path = fitted.get("result_path")
-            marker = f"...[cut: the whole error is in {path}]" if path else "...[cut: saving the whole error failed]"
+            cut = marker(fitted.get("result_path"))
             out, message = {"code": fault["code"], "message": ""}, str(fault.get("message", ""))
-            out["message"] = message[:fit.head(message, room - fit.size(out) - fit.chars(marker))] + marker
+            out["message"] = message[:fit.head(message, room - fit.size(out) - fit.chars(cut))] + cut
             return out
-        compact = json.dumps(fault, ensure_ascii=False, separators=(",", ":"))
-        return self._fit_bytes("error-cut", fault, compact, room, {}, shape)[1]
+        compact, saved = json.dumps(fault, ensure_ascii=False, separators=(",", ":")), {}
+        _, sent, fits = self._fit_bytes("error-cut", fault, compact, room, saved, shape, error)
+        if fits:
+            return sent
+        # Still over after every try: only the code, and where the whole error is.
+        path = saved.get("")
+        if not path:
+            try:
+                path = self.cap.spill("error-cut", json.dumps(fault, ensure_ascii=False, indent=1), ".json")
+            except OSError:
+                path = None
+        return json.dumps({"code": fault["code"], "message": marker(path)}, ensure_ascii=False, separators=(",", ":"))
 
     def run_stdio(self, out=None):
         """Serve newline-delimited JSON-RPC on stdio with concurrent tool calls.

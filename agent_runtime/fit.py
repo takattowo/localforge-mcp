@@ -18,6 +18,8 @@ MIN_PART = 300
 NOTE_ROOM = 900
 NOTE_PARTS_CHARS = 600
 LEAD = "Cut to fit one reply ({room} characters at most): "
+# The lead of a reply Quick shows as an error: it counts that escaped again, inside its envelope (see server.py).
+ERROR_LEAD = "Cut to fit one reply ({room} characters at most, counted as Quick shows an error): "
 NUMBERED = re.compile(r"(\d+)\t")
 # The marker a line-mode read ends a cut line with (with the line's whole length, or without).
 LINE_CUT_END = re.compile(r" ?\.\.\.\[line cut(?:: \d+ chars)?\]$")
@@ -281,7 +283,7 @@ def _whole(path):
     return "the whole reply is in result_path" if path else "saving the whole reply failed"
 
 
-def _lead(phrases, room, cut_lists=False, path=None):
+def _lead(phrases, start, cut_lists=False, path=None):
     listed, shown = "", 0
     for phrase in phrases:
         if len(listed) + len(phrase) > NOTE_PARTS_CHARS:
@@ -291,7 +293,7 @@ def _lead(phrases, room, cut_lists=False, path=None):
         listed += ("; " if listed else "") + f"{len(phrases) - shown} more"
     if cut_lists:
         listed += ("; " if listed else "") + f"long lists to their first items ({_whole(path)})"
-    return LEAD.format(room=room) + listed + "."
+    return start + listed + "."
 
 
 def _noted(value, note, extra=None):
@@ -313,16 +315,18 @@ def _cut_lists(node, items, path):
     return node
 
 
-def fit(value, room, spill, text=None, saved=None):
+def fit(value, room, spill, text=None, saved=None, lead=None):
     """(value, text, cut): value as it is when its compact JSON fits room characters, else cut to fit.
 
     spill(text, suffix) saves text whole and returns its path, raising OSError when it can't. saved maps what was
-    saved to its path; pass one map to several fits of one value, so each part is saved once.
+    saved to its path; pass one map to several fits of one value, so each part is saved once. lead starts the note
+    of a cut reply (default LEAD with room).
     """
     text = text if text is not None else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= room:
         return value, text, False
     saved = {} if saved is None else saved
+    lead = LEAD.format(room=room) if lead is None else lead
     whole = json.loads(text)
 
     def whole_path():
@@ -338,7 +342,7 @@ def fit(value, room, spill, text=None, saved=None):
                             else _spilled(spill, part, suffix))
         return saved[where]
     if not isinstance(whole, dict):
-        return _preview(text, room, whole_path())
+        return _preview(text, room, whole_path(), lead)
     sizes = [part[4] for part in _parts(json.loads(text), "", [])]
     budget, work, phrases = room - NOTE_ROOM, whole, []
     for _ in range(8):
@@ -346,7 +350,7 @@ def fit(value, room, spill, text=None, saved=None):
         work = json.loads(text)
         phrases = [phrase for part in _parts(work, "", []) if part[4] > level_at
                    for phrase in [_cut(part, level_at, save)] if phrase]
-        out = _noted(work, _lead(phrases, room), {"result_path": saved[""]} if WHOLE in saved.values() else None)
+        out = _noted(work, _lead(phrases, lead), {"result_path": saved[""]} if WHOLE in saved.values() else None)
         sent = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
         if len(sent) <= room:
             return out, sent, True
@@ -355,7 +359,7 @@ def fit(value, room, spill, text=None, saved=None):
         budget -= len(sent) - room + 100
     # Still over: many small items. The whole reply is saved, and lists keep the most first items that fit.
     path = whole_path()
-    note = _lead(phrases, room, cut_lists=True, path=path)
+    note = _lead(phrases, lead, cut_lists=True, path=path)
 
     def listed(items):
         cut = _noted(_cut_lists(work, items, path), note, {"result_path": path})
@@ -370,7 +374,7 @@ def fit(value, room, spill, text=None, saved=None):
     cut, sent = listed(low)
     if low and len(sent) <= room:
         return cut, sent, True
-    return _preview(text, room, path)
+    return _preview(text, room, path, lead)
 
 
 def _longest(node):
@@ -382,9 +386,9 @@ def _longest(node):
     return 0
 
 
-def _preview(text, room, path):
+def _preview(text, room, path, lead):
     """The last resort: the start of the reply's JSON, and the path the whole reply is saved at."""
-    out = {"note": LEAD.format(room=room) + f"this is the start of its JSON; {_whole(path)}.",
+    out = {"note": lead + f"this is the start of its JSON; {_whole(path)}.",
            "result_path": path, "preview": ""}
     out["preview"] = text[:head(text, room - size(out) - 2)]
     return out, json.dumps(out, ensure_ascii=False, separators=(",", ":")), True
