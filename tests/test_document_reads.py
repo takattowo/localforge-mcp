@@ -134,7 +134,8 @@ def test_plain_zip_is_not_parsed_and_stays_binary(tmp_path, monkeypatch):
 
 
 def test_cut_preview_of_a_document_read_has_no_next_page(tmp_path):
-    server = make(tmp_path, max_result_bytes=20000)
+    # The max_result_bytes preview: what a reply gets with the reply cap off.
+    server = make(tmp_path, max_result_bytes=20000, max_reply_chars=0)
     docx = make_docx(tmp_path, wp("\U0001F600" * 50000) + "".join(wp(f"p{i}", before=True) for i in range(2, 26)))
     value = server.cap.filesystem("read", docx)
     assert value["next_page"] == 21

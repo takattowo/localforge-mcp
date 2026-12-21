@@ -3870,7 +3870,9 @@ def test_spill_folder_is_pruned(tmp_path, monkeypatch):
 
 
 def test_oversized_result_is_saved_with_preview(tmp_path):
-    server = make(tmp_path, max_result_bytes=5000, spill_dir=str(tmp_path / "spill"))
+    # max_reply_chars=0 here and in the preview tests below: they check the max_result_bytes preview, which is what a
+    # reply gets with the reply cap off (test_reply_cap.py covers the cap).
+    server = make(tmp_path, max_result_bytes=5000, spill_dir=str(tmp_path / "spill"), max_reply_chars=0)
     (tmp_path / "big.txt").write_text("x" * 20000)
 
     def call(arguments):
@@ -3896,7 +3898,7 @@ def test_oversized_result_is_saved_with_preview(tmp_path):
 
 
 def test_oversized_result_keeps_its_shape(tmp_path):
-    server = make(tmp_path, max_result_bytes=8000, spill_dir=str(tmp_path / "spill"))
+    server = make(tmp_path, max_result_bytes=8000, spill_dir=str(tmp_path / "spill"), max_reply_chars=0)
     body = "".join(f"line {n}\n" for n in range(1, 3001))
     (tmp_path / "big.txt").write_bytes(body.encode("utf-8"))
 
@@ -3928,7 +3930,7 @@ def test_oversized_result_keeps_its_shape(tmp_path):
 
 
 def test_oversized_preview_trims_long_lists_and_falls_back(tmp_path):
-    server = make(tmp_path, max_result_bytes=40000, spill_dir=str(tmp_path / "spill"))
+    server = make(tmp_path, max_result_bytes=40000, spill_dir=str(tmp_path / "spill"), max_reply_chars=0)
     value = {"results": [{"path": f"f{n}.py", "line": n} for n in range(3000)], "name": "bad\udc80name"}
     fitted, text = server._fit_result("search", value, json.dumps(value, ensure_ascii=False))
     assert len(text.encode("utf-8")) <= 10000 and json.loads(text) == fitted
@@ -3947,7 +3949,7 @@ def test_oversized_preview_trims_long_lists_and_falls_back(tmp_path):
 
 
 def test_a_cut_document_preview_suggests_what_documents_take(tmp_path):
-    server = make(tmp_path, max_result_bytes=40000, spill_dir=str(tmp_path / "spill"))
+    server = make(tmp_path, max_result_bytes=40000, spill_dir=str(tmp_path / "spill"), max_reply_chars=0)
     value = {"path": "a.pdf", "format": "pdf", "content": "word " * 20000, "pages": "1-9", "pages_total": 9,
              "truncated": True, "next_page": 10}
     fitted, _ = server._fit_result("filesystem", value, json.dumps(value))
@@ -4728,7 +4730,7 @@ def test_git_shows_non_ascii_paths(tmp_path):
 
 
 def test_cut_preview_drops_stale_cursors_and_keeps_own_hint(tmp_path):
-    server = make(tmp_path, max_result_bytes=20000)
+    server = make(tmp_path, max_result_bytes=20000, max_reply_chars=0)
     big = "\n".join(f"{n}\tline {n} " + "x" * 50 for n in range(1, 2001))
     value = {"path": str(tmp_path / "f.txt"), "content": big, "line_start": 1, "line_end": 2000,
              "truncated": False, "next_line": 2001, "total_lines": 2000}
@@ -4756,7 +4758,7 @@ def test_cut_text_snaps_to_a_line_only_near_the_limit():
 
 
 def test_preview_never_cuts_paths_or_ids(tmp_path):
-    server = make(tmp_path, max_result_bytes=8000)
+    server = make(tmp_path, max_result_bytes=8000, max_reply_chars=0)
     long_path = "C:\\" + "d" * 400 + "\\f.txt"
     value = {"path": long_path, "cwd": long_path, "process_id": "exec-" + "1" * 300, "content": "c" * 50000}
     fitted, _ = server._fit_result("filesystem", value, json.dumps(value))
@@ -4766,7 +4768,7 @@ def test_preview_never_cuts_paths_or_ids(tmp_path):
 
 def test_cut_inside_nested_values_drops_parent_cursors(tmp_path):
     # A process read with format chunks: only the chunk texts are cut.
-    server = make(tmp_path, max_result_bytes=120000)
+    server = make(tmp_path, max_result_bytes=120000, max_reply_chars=0)
     read = {"process_id": "p", "state": "exited", "truncated": False, "next_after": 60,
             "chunks": [{"seq": n, "stream": "stdout", "text": "a" * 4096, "at": 0.0} for n in range(1, 61)]}
     fitted, _ = server._fit_result("process", read, json.dumps(read))
@@ -4774,7 +4776,7 @@ def test_cut_inside_nested_values_drops_parent_cursors(tmp_path):
     assert "next_after" not in fitted and fitted["truncated"] is True
     assert "next_after" in fitted["hint"] and "limit_bytes" in fitted["hint"]
     # A list of long strings next to a cursor.
-    small = make(tmp_path, max_result_bytes=40000)
+    small = make(tmp_path, max_result_bytes=40000, max_reply_chars=0)
     listed = {"lines": ["x" * 5000] * 10, "next_offset": 99, "truncated": False}
     fitted, _ = small._fit_result("filesystem", listed, json.dumps(listed))
     assert len(fitted["lines"]) == 10 and "[cut:" in fitted["lines"][0]
@@ -4786,7 +4788,7 @@ def test_cut_inside_nested_values_drops_parent_cursors(tmp_path):
 
 
 def test_cut_preview_hint_has_no_trailing_space(tmp_path):
-    server = make(tmp_path, max_result_bytes=8000)
+    server = make(tmp_path, max_result_bytes=8000, max_reply_chars=0)
     value = {"content": "c" * 50000, "hint": ""}
     fitted, _ = server._fit_result("filesystem", value, json.dumps(value))
     assert fitted["result_too_large"] and fitted["hint"] == fitted["hint"].strip()
@@ -4815,7 +4817,7 @@ def test_config_requires_room_for_the_oversized_reply(tmp_path):
 
 
 def test_result_with_lone_surrogate_still_fits(tmp_path):
-    server = make(tmp_path, max_result_bytes=1024)
+    server = make(tmp_path, max_result_bytes=1024, max_reply_chars=0)
     value = {"name": "bad\udc80name", "pad": "p" * 2000}
     fitted, text = server._fit_result("filesystem", value, json.dumps(value, ensure_ascii=False, separators=(",", ":")))
     assert fitted["result_too_large"] and len(text.encode("utf-8")) <= 1024
@@ -5211,7 +5213,7 @@ def test_spill_dir_paths_and_failures(tmp_path, monkeypatch):
     assert first.cap.spill_dir.parent == (tmp_path / "tmp" / "localforge-results").resolve()
     # An unusable folder turns saving off instead of failing startup.
     (tmp_path / "file").write_text("x")
-    broken = make(tmp_path, spill_dir=str(tmp_path / "file"), max_inline_output_bytes=1000)
+    broken = make(tmp_path, spill_dir=str(tmp_path / "file"), max_inline_output_bytes=1000, max_reply_chars=0)
     assert broken.cap.spill_dir is None
     big = broken.cap.execute([sys.executable, "-c", "print('a' * 3000)"])
     assert big["stdout_truncated"] and "stdout_path" not in big
@@ -6101,7 +6103,7 @@ def test_switch_off_messages(tmp_path):
     assert message.startswith("Unknown argument 'tail'.") and "tail_lines" in message and _words_in(message) == []
     _, message = _fault(server, "git", {"action": "diff", "untracked": True})
     assert "include_untracked" in message and _words_in(message) == []
-    big = make(tmp_path, advanced_features=False, max_result_bytes=1024)
+    big = make(tmp_path, advanced_features=False, max_result_bytes=1024, max_reply_chars=0)
     (tmp_path / "big.txt").write_text("x" * 5000)
     reply = big.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                         "params": {"name": "filesystem", "arguments": {"action": "read", "path": "big.txt"}}})

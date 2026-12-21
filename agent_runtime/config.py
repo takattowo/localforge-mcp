@@ -8,6 +8,8 @@ from .lsp import default_specs
 from .security import resolve_shell
 
 MODES = {"READ_ONLY", "WORKSPACE", "DEVELOPMENT", "FULL_ACCESS"}
+# Room for a cut reply's note, markers and continuation keys.
+MIN_REPLY_CHARS = 2000
 # The repo folder: localforge.json there is used when no variable names a config.
 SERVER_DIR = Path(__file__).resolve().parent.parent
 NETWORK_MODES = {"disabled", "unrestricted"}
@@ -71,6 +73,9 @@ class Config:
     kill_children_on_exit: bool = True
     max_inline_output_bytes: int = 30_000
     max_result_bytes: int = 200_000
+    # Most characters a direct tools/call reply takes, counted on its compact JSON (Quick shows a text block whole up
+    # to 20,000 characters, else a preview); longer replies are cut to fit. 0 turns the cap off.
+    max_reply_chars: int = 19_500
     spill_dir: str | None = None
     edit_diff_max_bytes: int = 4_000
     # Glob on the file name -> argv run after each edit of a
@@ -119,6 +124,9 @@ class Config:
         if int(self.max_result_bytes) < 1024:
             # Room for the oversized-result reply's own keys and path.
             raise ValueError("max_result_bytes must be at least 1024")
+        reply = self.max_reply_chars
+        if isinstance(reply, bool) or not isinstance(reply, int) or (reply != 0 and reply < MIN_REPLY_CHARS):
+            raise ValueError(f"max_reply_chars must be 0 (off) or at least {MIN_REPLY_CHARS}")
 
     @classmethod
     def load(cls, path: str | None = None) -> "Config":

@@ -1,0 +1,296 @@
+"""Fitting a direct tools/call reply into max_reply_chars.
+
+Quick shows a local tool's text block whole up to 20,000 characters, counted on the compact JSON as sent, and
+past that only a preview. fit() sends a reply that fits as it is. Over the room it cuts the biggest parts first
+(a water level: parts under it stay whole), each so its rest can be fetched: numbered read content at a line end
+with next_line, byte-mode content at a line end, search results to the matches that fit, stdout/stderr to head
+and tail, any other string to its head. Every cut string but numbered content is saved whole first, as raw text,
+and its marker names the file and the line the rest starts on. Paths, ids, notes, hints and continuation keys
+are never cut. A note leading the reply says what was cut.
+"""
+from __future__ import annotations
+import json
+import re
+
+# A part cut below this holds little more than its marker: past it, lists are cut instead.
+MIN_PART = 300
+# Room kept for the note that leads a cut reply; the parts it names are listed up to NOTE_PARTS_CHARS.
+NOTE_ROOM = 900
+NOTE_PARTS_CHARS = 600
+LEAD = "Cut to fit one reply ({room} characters at most): "
+NUMBERED = re.compile(r"(\d+)\t")
+# What execute's own clip puts between the head and tail it keeps.
+STREAM_CUT = re.compile(r"\n\.\.\.\[\d+ bytes cut\]\.\.\.\n")
+# Handles and guidance the caller passes back or follows.
+KEEP_KEYS = {"cwd", "note", "hint", "notes", "label", "tool", "error_type", "reason"}
+CURSORS = ("next_line", "next_offset", "next_page", "next_after")
+BIG = 10 ** 12  # stands in for a line or byte number when sizing a marker
+
+
+def size(value):
+    """Characters of value as compact JSON, as the client counts them."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
+
+
+def chars(text):
+    """JSON characters of a string, without its quotes."""
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+def head(text, limit):
+    """Length of the longest start of text that takes at most limit JSON characters."""
+    if chars(text) <= limit:
+        return len(text)
+    low, high = 0, min(len(text), max(0, limit))  # a character takes at least one
+    while low < high:
+        middle = (low + high + 1) // 2
+        if chars(text[:middle]) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def tail(text, limit):
+    """Start of the longest end of text that takes at most limit JSON characters."""
+    if chars(text) <= limit:
+        return 0
+    low, high = max(0, len(text) - max(0, limit)), len(text)
+    while low < high:
+        middle = (low + high) // 2
+        if chars(text[middle:]) <= limit:
+            high = middle
+        else:
+            low = middle + 1
+    return low
+
+
+def _kept(key):
+    return isinstance(key, str) and (key in KEEP_KEYS or key.endswith(("path", "_id")))
+
+
+def _parts(node, where, out):
+    """Every part of node that can be cut, as [kind, container, key, where, size]."""
+    if isinstance(node, dict):
+        owned = set()
+        content = node.get("content")
+        if isinstance(content, str) and isinstance(node.get("line_start"), int) and isinstance(node.get("line_end"), int) \
+                and (not content or NUMBERED.match(content)):
+            out.append(["lines", node, "content", where + "content", chars(content)])
+            owned.add("content")
+        elif isinstance(content, str) and isinstance(node.get("offset"), int) and "bytes_returned" in node:
+            out.append(["bytes", node, "content", where + "content", chars(content)])
+            owned.add("content")
+        results = node.get("results")
+        if "match_count" in node and isinstance(results, list) and all(
+                isinstance(entry, dict) and isinstance(entry.get("matches"), list) for entry in results):
+            out.append(["matches", node, "results", where + "results", size(results)])
+            owned.add("results")
+        for key in ("stdout", "stderr"):
+            if isinstance(node.get(key), str):
+                out.append(["stream", node, key, where + key, chars(node[key])])
+                owned.add(key)
+        for key, item in node.items():
+            if key in owned or _kept(key):
+                continue
+            if isinstance(item, str):
+                out.append(["text", node, key, f"{where}{key}", chars(item)])
+            else:
+                _parts(item, f"{where}{key}.", out)
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            if isinstance(item, str):
+                out.append(["text", node, index, f"{where[:-1]}[{index}]", chars(item)])
+            else:
+                _parts(item, f"{where[:-1]}[{index}].", out)
+    return out
+
+
+def _level(sizes, excess):
+    """The highest size h where cutting every part over h down to h saves at least excess characters."""
+    low, high = 0, max(sizes, default=0)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if sum(s - middle for s in sizes if s > middle) >= excess:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _save(spill, saved, where, text, suffix):
+    # Once per part, however many tries fit takes.
+    if where not in saved:
+        try:
+            saved[where] = spill(text, suffix)
+        except OSError:
+            saved[where] = None
+    return saved[where]
+
+
+def _rest_marker(path, line, byte, keep, total):
+    if path is None:
+        return f"...[cut: {keep} of {total} characters shown; saving the whole text failed]"
+    return f"...[cut: whole in {path}, rest from line {line} (byte {byte})]"
+
+
+def _line_end(text, keep):
+    # A line end, when cutting there keeps at least half.
+    newline = text.rfind("\n", 0, keep)
+    return newline + 1 if newline >= 0 and newline + 1 >= keep // 2 else keep
+
+
+def _cut(part, limit, spill, saved):
+    """Cut one part to about limit JSON characters, in place; returns what the note says of it, or None."""
+    kind, node, key, where, _ = part
+    text = node[key]
+    if kind == "lines":
+        lines, used, keep = text.split("\n"), 0, 0
+        for line in lines:
+            used += chars(line) + (2 if keep else 0)
+            if used > limit:
+                break
+            keep += 1
+        if keep == len(lines):
+            return None
+        found = NUMBERED.match(lines[keep])
+        first = int(found.group(1)) if found else node["line_start"] + keep
+        node.update(content="\n".join(lines[:keep]), line_end=first - 1, next_line=first, truncated=True)
+        return f"{where} (next_line continues)"
+    if kind == "matches":
+        total = sum(len(entry["matches"]) for entry in text)
+        shown, used, out = 0, 2, []
+        for entry in text:
+            taken = []
+            used += size(dict(entry, matches=[])) + (1 if out else 0)
+            for match in entry["matches"]:
+                cost = size(match) + (1 if taken else 0)
+                if used + cost > limit:
+                    break
+                taken.append(match)
+                used += cost
+            if not taken:
+                break
+            out.append({**entry, "matches": taken})
+            shown += len(taken)
+            if len(taken) < len(entry["matches"]):
+                out[-1]["more_in_file"] = True
+                break
+        node[key], node["match_count"], node["truncated"] = out, shown, True
+        node.setdefault("total_matches", total)
+        node.pop("next_offset", None)  # it would skip the matches cut here
+        return (f"{where} ({shown} of {total} matches; page with offset 0, then each next_offset, "
+                f"and max_results {max(shown, 1)})")
+    if kind == "stream":
+        named = f"{key}_path"
+        path = node.get(named) if isinstance(node.get(named), str) else _save(spill, saved, where, text, ".log")
+        if path:
+            node[named] = path
+        marker = "\n...[{} characters cut: whole in " + (named if path else "no file, saving it failed") + \
+                 ", rest from line {}]...\n"
+        budget = max(0, limit - chars(marker.format(BIG, BIG)))
+        own = STREAM_CUT.search(text)
+        first = head(text, budget // 4)
+        if own:
+            first = min(first, own.start())  # only the start of the saved output, so its line numbers hold
+        last = max(first, tail(text, budget - chars(text[:first])))
+        node[key] = text[:first] + marker.format(last - first, text.count("\n", 0, first) + 1) + text[last:]
+        if f"{key}_truncated" in node:
+            node[f"{key}_truncated"] = True
+        return f"{where} (head and tail; whole in {named})" if path else f"{where} (head and tail)"
+    path = _save(spill, saved, where, text, ".txt")
+    keep = _line_end(text, head(text, max(0, limit - chars(_rest_marker(path, BIG, BIG, BIG, BIG)))))
+    line = text.count("\n", 0, keep) + 1
+    node[key] = text[:keep] + _rest_marker(path, line, len(text[:keep].encode("utf-8", "replace")), keep, len(text))
+    if kind == "bytes":
+        node["truncated"] = True
+        for stale in ("bytes_returned", "next_offset"):
+            node.pop(stale, None)
+        if node.get("offset") == 0:
+            node[key] += f"\n...[the file's own rest: filesystem read line_start {line}]"
+    return f"{where} (whole in the file its marker names)"
+
+
+def _lead(phrases, room, cut_lists=False):
+    listed, shown = "", 0
+    for phrase in phrases:
+        if len(listed) + len(phrase) > NOTE_PARTS_CHARS:
+            break
+        listed, shown = f"{listed}; {phrase}" if listed else phrase, shown + 1
+    if shown < len(phrases):
+        listed += f"; {len(phrases) - shown} more"
+    if cut_lists:
+        listed += ("; " if listed else "") + "long lists to their first items (the whole reply is in result_path)"
+    return LEAD.format(room=room) + listed + "."
+
+
+def _noted(value, note, extra=None):
+    own = value.pop("note", None)
+    if own is not None:
+        note += " " + (own if isinstance(own, str) else json.dumps(own, ensure_ascii=False))
+    return {"note": note, **(extra or {}), **value}
+
+
+def _cut_lists(node, items):
+    """node with every list cut to its first items entries and a marker; lists under kept keys stay whole."""
+    if isinstance(node, dict):
+        return {key: item if _kept(key) else _cut_lists(item, items) for key, item in node.items()}
+    if isinstance(node, list):
+        kept = [_cut_lists(item, items) for item in node[:items]]
+        if len(node) > items:
+            kept.append(f"...[cut: showing {items} of {len(node)} items; the whole reply is in result_path]")
+        return kept
+    return node
+
+
+def fit(value, room, spill, text=None):
+    """(value, text, cut): value as it is when its compact JSON fits room characters, else cut to fit.
+
+    spill(text, suffix) saves text whole and returns its path, raising OSError when it can't.
+    """
+    text = text if text is not None else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= room:
+        return value, text, False
+    whole = json.loads(text)
+    if not isinstance(whole, dict):
+        return _preview(whole, text, room, spill)
+    sizes = [part[4] for part in _parts(json.loads(text), "", [])]
+    saved, budget, out, phrases = {}, room - NOTE_ROOM, whole, []
+    for _ in range(8):
+        level = max(MIN_PART, _level(sizes, len(text) - budget))
+        work = json.loads(text)
+        phrases = [phrase for part in _parts(work, "", []) if part[4] > level
+                   for phrase in [_cut(part, level, spill, saved)] if phrase]
+        out = _noted(work, _lead(phrases, room))
+        sent = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        if len(sent) <= room:
+            return out, sent, True
+        if level == MIN_PART:
+            break
+        budget -= len(sent) - room + 100
+    # Still over: many small items. The whole reply is saved, and lists keep their first items.
+    try:
+        path = spill(json.dumps(whole, ensure_ascii=False, indent=1), ".json")
+    except OSError:
+        path = None
+    work = {key: item for key, item in out.items() if key != "note"}
+    note = _lead(phrases, room, cut_lists=True)
+    for items in (256, 64, 16, 4, 1):
+        cut = _noted(_cut_lists(work, items), note, {"result_path": path})
+        sent = json.dumps(cut, ensure_ascii=False, separators=(",", ":"))
+        if len(sent) <= room:
+            return cut, sent, True
+    return _preview(whole, text, room, spill, path)
+
+
+def _preview(whole, text, room, spill, path=None):
+    """The last resort: the start of the reply's JSON, and the whole reply saved."""
+    if path is None:
+        try:
+            path = spill(json.dumps(whole, ensure_ascii=False, indent=1), ".json")
+        except OSError:
+            path = None
+    out = {"note": LEAD.format(room=room) + "this is the start of its JSON; the whole reply is in result_path.",
+           "result_path": path, "preview": ""}
+    out["preview"] = text[:head(text, room - size(out) - 2)]
+    return out, json.dumps(out, ensure_ascii=False, separators=(",", ":")), True

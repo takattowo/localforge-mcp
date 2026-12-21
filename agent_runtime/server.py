@@ -17,8 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import __version__
-from .config import Config
+from .config import Config, MIN_REPLY_CHARS
 from .errors import RuntimeFault
+from .fit import fit as fit_reply
 from .security import PathPolicy, Policy, READ_ACTIONS
 from .processes import ProcessManager
 from .capabilities import Capabilities, IMAGE_KEY, _clip
@@ -811,7 +812,7 @@ class Server:
                     raise self._unknown_argument(name, key)
                 return
 
-    def call(self, name, arguments, images=False, from_program=False, nested=False):
+    def call(self, name, arguments, images=False, from_program=False, nested=False, room=None, top=False):
         start = time.monotonic()
         # Only the request's own call logs progress, not the calls a batch or program makes on this thread.
         progress, self._request.progress = getattr(self._request, "progress", False), False
@@ -822,6 +823,9 @@ class Server:
         in_program = getattr(self.cap.calling, "program", False)
         # outlined is this call's own: a nested read on this thread (sequential batch) restores it, so it never shows here.
         was_outlined, self.cap.calling.outlined = getattr(self.cap.calling, "outlined", False), False
+        # The characters this call's reply may take, set by handle() for a direct call only: the calls it makes (a
+        # batch's, a program's) see none, so their results come back whole.
+        was_room, self.cap.calling.room = getattr(self.cap.calling, "room", None), room
         try:
             # Calls on this thread now (batch and program run theirs here) know their image would be dropped.
             self.cap.images.dropped = not images
@@ -845,6 +849,7 @@ class Server:
             raise
         finally:
             outlined, self.cap.calling.outlined = self.cap.calling.outlined, was_outlined
+            self.cap.calling.room = was_room
             self.cap.images.dropped = dropped
             self.cap.calling.program = in_program
             elapsed = int((time.monotonic() - start) * 1000)
@@ -854,10 +859,10 @@ class Server:
                 self._log_to_client("info", f"tool={name} ms={elapsed} {fault}")
             if self.cfg.call_log and not self._call_log_off:
                 self._log_call(name, elapsed, fault, value, arguments, failure, progress,
-                               nested=nested or from_program, outlined=outlined)
+                               nested=nested or from_program, outlined=outlined, top=top)
 
     def _log_call(self, name, ms, fault, value, arguments=None, failure=None, progress=False, nested=False,
-                  outlined=False):
+                  outlined=False, top=False):
         # Tool, action, outcome, time and size only: arguments can hold paths, commands and secrets. call_log_errors
         # adds the start of what went wrong, which can hold them too, so it is off by default.
         failed = fault == "ok" and isinstance(value, dict) and (
@@ -879,6 +884,22 @@ class Server:
                 entry["chars"] = len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
             if self.cfg.call_log_errors and entry["result"] != "ok":
                 entry["error"] = self._log_error(failure, value)
+        except (ValueError, TypeError) as e:
+            self._log_failed(e)
+            return
+        if top:
+            # handle() writes it once the reply is fitted, adding what was sent when the fit cut it.
+            self._request.log = entry
+        else:
+            self._write_log(entry)
+
+    def _flush_log(self, **sent):
+        entry, self._request.log = getattr(self._request, "log", None), None
+        if entry is not None:
+            self._write_log({**entry, **sent})
+
+    def _write_log(self, entry):
+        try:
             line = json.dumps(entry, ensure_ascii=False) + "\n"
             # shortcut: LocalForge servers of different clients can append to one file with no shared lock, and on Windows
             # two writes at the same instant can overwrite each other (a lost or broken line, never a failed call);
@@ -892,11 +913,14 @@ class Server:
                 with open(path, "a", encoding="utf-8") as handle:
                     handle.write(line)
         except (OSError, ValueError, TypeError) as e:
-            with self._call_log_lock:
-                if self._call_log_off:
-                    return
-                self._call_log_off = True
-            print(f"localforge: call_log unusable, calls are not logged until restart: {e}", file=sys.stderr)
+            self._log_failed(e)
+
+    def _log_failed(self, e):
+        with self._call_log_lock:
+            if self._call_log_off:
+                return
+            self._call_log_off = True
+        print(f"localforge: call_log unusable, calls are not logged until restart: {e}", file=sys.stderr)
 
     @staticmethod
     def _log_action(name, arguments):
@@ -1134,9 +1158,16 @@ class Server:
                 future.result()
         return finish({"results": results})
 
-    def _fit_result(self, name, value, text):
-        """Keep a tool result under max_result_bytes.
+    def _reply_room(self):
+        """Characters a direct tools/call reply may take (max_reply_chars, or max_result_bytes when smaller), or None
+        when the cap is off."""
+        cap = int(self.cfg.max_reply_chars)
+        return min(cap, int(self.cfg.max_result_bytes)) if cap else None
 
+    def _fit_result(self, name, value, text):
+        """Keep a tool result under max_reply_chars (see fit.py) and max_result_bytes.
+
+        With the cap off, only max_result_bytes:
         Hosts relay results through size-limited channels (Quick's
         device relay rejects roughly 300 KB). An oversized result is
         saved whole, indented so line-mode read can page through it.
@@ -1145,6 +1176,18 @@ class Server:
         limit; anything else is replaced by a short raw-JSON preview.
         Both carry the saved path. Returns (value, text).
         """
+        room = self._reply_room()
+        if room is not None:
+            limit, prefix = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut"
+            fitted, sent = value, text
+            for _ in range(4):
+                fitted, sent, _ = fit_reply(value, room, lambda data, suffix: self.cap.spill(prefix, data, suffix), text)
+                size = len(sent.encode("utf-8", "surrogatepass"))
+                if size <= limit:
+                    break
+                # Up to 4 bytes a character: a smaller room until the bytes fit too.
+                room = max(MIN_REPLY_CHARS // 2, room * limit // size - 64)
+            return fitted, sent
         limit = int(self.cfg.max_result_bytes)
         # surrogatepass: results can hold lone surrogates (Windows
         # file names), which plain UTF-8 encoding rejects.
@@ -1227,14 +1270,17 @@ class Server:
         elif method == "tools/call":
             params = request.get("params")
             cancel = self._cancel_event(request_id)
+            self._request.log = None
             try:
                 if not isinstance(params, dict) or not isinstance(params.get("name"), str):
                     raise RuntimeFault("invalid_arguments", "tools/call requires params.name")
                 self._request.cancel = cancel
                 self._request.progress = _progress_token(params) is not None
                 # One cancelled while it waited for a worker does not run at all.
-                value = None if cancel.is_set() else self.call(params["name"], params.get("arguments", {}), images=True)
+                value = None if cancel.is_set() else self.call(params["name"], params.get("arguments", {}), images=True,
+                                                               room=self._reply_room(), top=True)
             except Exception:
+                self._flush_log()
                 if not cancel.is_set():
                     raise
             finally:
@@ -1244,6 +1290,7 @@ class Server:
                     self._cancels.pop(json.dumps(request_id), None)
             if cancel.is_set():
                 # MCP: the receiver of a cancel sends no reply to that request.
+                self._flush_log()
                 return None
             # An image goes in its own content block, after the text.
             images = value.pop(IMAGE_KEY, None) if isinstance(value, dict) else None
@@ -1252,8 +1299,9 @@ class Server:
             # result; Quick showed both copies on failed calls, so it
             # is opt-in.
             text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-            value, text = self._fit_result(params["name"], value, text)
-            result = {"content": [{"type": "text", "text": text}]}
+            value, sent = self._fit_result(params["name"], value, text)
+            self._flush_log(**({"cut": True, "sent": len(sent)} if sent != text else {}))
+            result = {"content": [{"type": "text", "text": sent}]}
             # filesystem read gives one image, mcp call a list.
             for image in images if isinstance(images, list) else [images] if images else []:
                 result["content"].append({"type": "image", **image})

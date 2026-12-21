@@ -1,0 +1,115 @@
+"""The reply cap: every direct tools/call reply fits max_reply_chars, and cut output says how to get the rest."""
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+from test_runtime import make
+
+CAP = 19_500
+
+
+def call(server, name, arguments, request_id=1):
+    """A direct tools/call reply as (value, text), checked to fit the cap."""
+    response = server.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                              "params": {"name": name, "arguments": arguments}})
+    text = response["result"]["content"][0]["text"]
+    assert len(text) <= server.cfg.max_reply_chars or not server.cfg.max_reply_chars, len(text)
+    return json.loads(text), text
+
+
+def raw(path):
+    return Path(path).read_bytes().decode("utf-8")
+
+
+def rest_of(text):
+    """The head before a cut marker, and the spill file and line it names."""
+    head, marker = text.split("...[cut: ", 1)
+    found = re.search(r"whole in (.+?), rest from line (\d+)", marker)
+    return head, found.group(1), int(found.group(2))
+
+
+def test_the_reply_cap_defaults_to_19500_and_refuses_a_tiny_one(tmp_path):
+    assert make(tmp_path).cfg.max_reply_chars == 19_500
+    assert make(tmp_path, max_reply_chars=0).cfg.max_reply_chars == 0
+    assert make(tmp_path, max_reply_chars=2000).cfg.max_reply_chars == 2000
+    for bad in (1, 1999, -5):
+        with pytest.raises(ValueError, match="max_reply_chars"):
+            make(tmp_path, max_reply_chars=bad)
+
+
+def test_a_long_string_is_cut_to_the_cap_and_saved_whole_as_raw_text(tmp_path):
+    server = make(tmp_path)
+    # Quotes, backslashes and newlines take two JSON characters each.
+    title = "".join(f'step {n}: "quoted" C:\\path\\{n}\n' for n in range(3000)).strip()
+    server.call("todo", {"action": "add", "title": title})
+    value, text = call(server, "todo", {"action": "get"})
+    assert list(value)[0] == "note" and value["note"].startswith("Cut to fit one reply (19500 characters at most)")
+    head, path, line = rest_of(value["todos"][0]["title"])
+    assert raw(path) == title
+    assert head + "".join(raw(path).splitlines(keepends=True)[line - 1:]) == title
+    assert value["todos"][0]["id"] == 1 and value["todos"][0]["status"] == "pending"
+
+
+def test_a_reply_under_the_cap_is_sent_as_it_is(tmp_path):
+    server = make(tmp_path)
+    server.call("todo", {"action": "add", "title": "x" * 19_000})
+    value, text = call(server, "todo", {"action": "get"})
+    assert "note" not in value and value["todos"][0]["title"] == "x" * 19_000
+
+
+def test_the_cap_off_sends_what_the_relay_limit_lets_through(tmp_path):
+    server = make(tmp_path, max_reply_chars=0)
+    server.call("todo", {"action": "add", "title": "y" * 50_000})
+    value, text = call(server, "todo", {"action": "get"})
+    assert value["todos"][0]["title"] == "y" * 50_000
+
+
+def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp_path):
+    log = tmp_path / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    server.call("todo", {"action": "add", "title": "z" * 30_000})
+    _, cut_text = call(server, "todo", {"action": "get"})
+    server.call("todo", {"action": "clear"})
+    call(server, "todo", {"action": "get"})
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    cut, whole = [line for line in lines if line["tool"] == "todo" and line["action"] == "get"]
+    assert cut["cut"] is True and cut["sent"] == len(cut_text) and cut["chars"] > 30_000
+    assert "cut" not in whole and "sent" not in whole
+
+
+def test_a_batch_cuts_its_biggest_entries_and_keeps_small_ones_whole_without_running_any_again(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("hello")
+    server.call("todo", {"action": "add", "title": "w" * 40_000})
+    stat = server.call("filesystem", {"action": "stat", "path": "a.txt"})
+    script = "import sys; open('runs.txt', 'a').write('ran\\n'); sys.stdout.write('v' * 30000)"
+    value, _ = call(server, "batch", {"calls": [
+        {"tool": "todo", "arguments": {"action": "get"}},
+        {"tool": "filesystem", "arguments": {"action": "stat", "path": "a.txt"}},
+        {"tool": "execute", "arguments": {"command": [sys.executable, "-c", script]}}]})
+    assert value["note"].startswith("Cut to fit one reply (19500 characters at most): ")
+    assert "results[0].result.todos[0].title" in value["note"] and "results[2].result.stdout" in value["note"]
+    assert "results[1]" not in value["note"]
+    assert {key: item for key, item in value["results"][1]["result"].items() if key != "modified"} == {
+        key: item for key, item in stat.items() if key != "modified"}
+    head, path, line = rest_of(value["results"][0]["result"]["todos"][0]["title"])
+    assert raw(path) == "w" * 40_000 and head == "w" * len(head)
+    executed = value["results"][2]["result"]
+    assert Path(executed["stdout_path"]).read_text(encoding="utf-8") == "v" * 30_000
+    assert (tmp_path / "runs.txt").read_text() == "ran\n"
+
+
+def test_many_small_items_keep_the_first_ones_and_the_whole_reply_is_saved(tmp_path):
+    server = make(tmp_path)
+    for n in range(3000):
+        server.call("todo", {"action": "add", "title": f"t{n}"})
+    value, _ = call(server, "todo", {"action": "get"})
+    shown = value["todos"]
+    assert shown[-1].startswith("...[cut: showing ") and shown[-1].endswith(" of 3000 items; the whole reply is in result_path]")
+    assert [todo["title"] for todo in shown[:-1]] == [f"t{n}" for n in range(len(shown) - 1)]
+    saved = json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))
+    assert [todo["title"] for todo in saved["todos"]] == [f"t{n}" for n in range(3000)]
+    assert "long lists to their first items" in value["note"]
