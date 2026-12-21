@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
-from . import checkpoints, documents, repomap
+from . import checkpoints, documents, fit, repomap
 from .checkpoints import CheckpointError, CheckpointStore, clear_read_only
 from .errors import RuntimeFault
 from .lsp_bridge import LspBridge
@@ -655,6 +655,8 @@ def _glob_regex(pattern, folders=True):
 
 MAX_BATCH_SEARCHES = 16
 MAX_READ_LINES = 2000
+# What a direct line-mode read keeps for its other keys and a note, besides its path.
+READ_REPLY_KEYS = 700
 # An outline read (a plain read of a file over read_outline_bytes): head lines and characters, with and without
 # an outline, and the outline's own cap; all counted as JSON, so a reply stays under 12000 characters.
 OUTLINE_HEAD_LINES, OUTLINE_HEAD_CHARS, OUTLINE_SHORT_HEAD_CHARS, OUTLINE_CHARS = 200, 6000, 3000, 6000
@@ -1124,6 +1126,31 @@ def _numbered(number, body, length, budget):
         text = text[:max(0, budget - len(LINE_CUT))] + LINE_CUT
     return text
 
+
+def _byte_page(data, codec, unit, budget, bom):
+    """How many bytes at the start of data (a byte-mode page) decode to at most budget JSON characters: whole code
+    units and characters, cut after a line end when one is in the second half; at least one unit."""
+    def shown(count):
+        decoder = codecs.getincrementaldecoder(codec)("replace")
+        text = decoder.decode(data[:count])  # not final: a character cut in two stays out
+        return (_split_bom(text)[0] if bom else text), count - len(decoder.getstate()[0])
+    # A character takes at most 4 bytes and at least one JSON character.
+    low, high = 0, min(len(data), 4 * budget + 4) // unit
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _json_chars(shown(middle * unit)[0]) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    count = shown(low * unit)[1]
+    newline = "\n".encode(codec)[-unit:]  # without the mark a utf-16/32 codec puts first
+    end = data.rfind(newline, 0, count)
+    while end >= 0 and end % unit:
+        end = data.rfind(newline, 0, end + len(newline) - 1)
+    if end >= 0 and end + len(newline) >= count // 2:
+        count = end + len(newline)
+    return max(count, unit)
+
 # git log options that may take their value as the next argument, so that value is never read as a count.
 LOG_VALUE_OPTIONS = {"--grep", "--author", "--committer", "-S", "-G", "-O", "--since", "--until", "--after",
                      "--before", "--skip", "--min-parents", "--max-parents", "--encoding", "--format", "--pretty"}
@@ -1220,6 +1247,10 @@ class Capabilities:
     def cwd(self):
         with self._cwd_lock:
             return self._cwd
+
+    def _room(self):
+        """Characters the reply of the direct tools/call this thread runs may take (Server.call sets it), else None."""
+        return getattr(self.calling, "room", None)
 
     def _call_cwd(self, cwd):
         """The folder a call's relative paths resolve against: its own cwd
@@ -2021,9 +2052,20 @@ class Capabilities:
                 content, _ = _split_bom(content)
             self._remember(target, seen)
             self.lsp.prefetch(target)
-            return self._noted({"path": str(target), "content": content, "offset": offset,
-                                "bytes_returned": len(data), "size": target.stat().st_size,
-                                "truncated": truncated}, note)
+            result = {"path": str(target), "content": content, "offset": offset, "bytes_returned": len(data),
+                      "size": target.stat().st_size, "truncated": truncated}
+            room = self._room()
+            if room is not None and fit.size(result) > room - READ_REPLY_KEYS:
+                # A direct call: the bytes that fit, and where the next page starts.
+                budget = room - READ_REPLY_KEYS - fit.size({**result, "content": ""})
+                data = data[:_byte_page(data, codec, unit, max(1, budget), offset == 0)]
+                content = data.decode(codec, "replace")
+                if offset == 0:
+                    content, _ = _split_bom(content)
+                result.update(content=content, bytes_returned=len(data), truncated=True, next_offset=offset + len(data),
+                              note=f"One reply holds at most {room} characters, so this read stops early: pass "
+                                   f"offset {offset + len(data)} (next_offset) for the rest.")
+            return self._noted(result, note)
         if action == "list":
             if not target.is_dir():
                 raise RuntimeFault("not_directory", f"Not a directory: {target}")
@@ -2711,6 +2753,13 @@ class Capabilities:
         if last is not None and last < start:
             raise RuntimeFault("invalid_arguments", "line_end must be >= line_start")
         budget = int(budget or self.cfg.max_read_chars)
+        room = self._room()
+        if room is not None:
+            # A direct call: lines count as the JSON they become, so the reply fits the room with its other keys.
+            budget = max(1, min(budget, room - READ_REPLY_KEYS - fit.chars(str(target))))
+
+        def cost(text):
+            return len(text) + 1 if room is None else fit.chars(text) + 2
         max_lines = max_lines or MAX_READ_LINES
         try:
             with target.open("rb") as handle:
@@ -2751,11 +2800,11 @@ class Capabilities:
                         skipped.append((n, line.rstrip("\r\n")[:MAX_LINE_CHARS], length))
                         continue
                     text = _numbered(n, line.rstrip("\r\n"), length, budget)
-                    if out and (len(out) >= max_lines or used + len(text) + 1 > budget):
+                    if out and (len(out) >= max_lines or used + cost(text) > budget):
                         more = True
                         break
                     out.append(text)
-                    used += len(text) + 1
+                    used += cost(text)
                     end = n
                     if last is not None and n >= last:
                         more = bool(handle.read(1))
@@ -2766,10 +2815,10 @@ class Capabilities:
             # Show where the file ends, newest lines kept within budget.
             for number, line, length in reversed(skipped):
                 text = _numbered(number, line.rstrip("\r\n"), length, budget)
-                if out and used + len(text) + 1 > budget:
+                if out and used + cost(text) > budget:
                     break
                 out.insert(0, text)
-                used += len(text) + 1
+                used += cost(text)
             if tail:
                 wanted = min(tail, n)
                 result = {"path": str(target), "content": "\n".join(out), "line_start": n - len(out) + 1 if n else 0,

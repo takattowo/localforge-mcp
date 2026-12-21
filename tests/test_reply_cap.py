@@ -186,3 +186,33 @@ def test_searches_in_a_batch_keep_the_matches_that_fit_and_say_how_to_page_them_
         assert f"results[{index}].result.results ({kept} of 1000 matches; page with offset 0, then each next_offset, " \
                f"and max_results {kept})" in value["note"]
         assert sorted(search_all(server, {"query": "needle", "path": "."}, kept)) == every
+
+
+def test_a_direct_line_read_stops_at_the_line_that_would_pass_the_cap_counting_json(tmp_path):
+    server = make(tmp_path)
+    slash = "\\"
+    lines = [f'{n}: "{slash * 30}" C:{slash}dir{slash}{n}' for n in range(1, 2501)]
+    (tmp_path / "a.txt").write_bytes(("\n".join(lines) + "\n").encode())
+    value, text = call(server, "filesystem", {"action": "read", "path": "a.txt", "line_start": 1, "line_end": 2500})
+    assert "note" not in value and value["truncated"] and value["next_line"] == value["line_end"] + 1
+    assert len(text) > CAP - 1500  # a full page
+    assert read_lines(server, tmp_path / "a.txt", 1, 2500) == lines
+
+
+@pytest.mark.parametrize("encoding,newline", [("utf-8", "\n"), ("utf-8", "\r\n"), ("utf-16", "\n")])
+def test_a_direct_byte_read_returns_what_fits_and_next_offset_reads_on_to_the_exact_end(tmp_path, encoding, newline):
+    server = make(tmp_path)
+    body = newline.join(f'{n}: "日本語" \\ {"é" * (n % 30)} \U0001F600' for n in range(1, 2001)) + newline
+    (tmp_path / "a.txt").write_bytes(body.encode(encoding))
+    pages, offset = [], 0
+    while True:
+        value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "full": True, "offset": offset,
+                                               "encoding": encoding})
+        pages.append(value["content"])
+        if "next_offset" not in value:
+            break
+        assert value["truncated"] and "next_offset" in value["note"] and not value["note"].startswith("Cut to fit")
+        assert value["next_offset"] == offset + value["bytes_returned"]
+        offset = value["next_offset"]
+    assert "".join(pages) == body and len(pages) > 2
+    assert all(page.endswith(newline) for page in pages)
