@@ -1347,13 +1347,25 @@ class Server:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": str(e)}}
         except RuntimeFault as e:
             return {"jsonrpc": "2.0", "id": request_id, "result": {
-                "content": [{"type": "text", "text": json.dumps(e.as_dict())}], "isError": True}}
+                "content": [{"type": "text", "text": self._fault_text(e.as_dict())}], "isError": True}}
         except TypeError as e:
             return {"jsonrpc": "2.0", "id": request_id, "result": {
-                "content": [{"type": "text", "text": json.dumps({"code": "invalid_arguments", "message": str(e)})}], "isError": True}}
+                "content": [{"type": "text", "text": self._fault_text({"code": "invalid_arguments", "message": str(e)})}],
+                "isError": True}}
         except Exception:
             print(traceback.format_exc(), file=sys.stderr)
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
+
+    def _fault_text(self, fault):
+        """An error reply's text. Over the reply room its message is cut to a head and saved whole, as fit.py cuts any
+        string, and the reply keeps its {code, message} shape: fit's lead note is left out."""
+        text = json.dumps(fault, ensure_ascii=False)
+        room = self._reply_room()
+        if room is None or len(text) <= room:
+            return text
+        fitted, _, _ = fit_reply(fault, room, lambda data, suffix: self.cap.spill("error-cut", data, suffix), text)
+        fitted.pop("note", None)
+        return json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
 
     def run_stdio(self, out=None):
         """Serve newline-delimited JSON-RPC on stdio with concurrent tool calls.

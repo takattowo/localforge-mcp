@@ -25,6 +25,14 @@ def raw(path):
     return Path(path).read_bytes().decode("utf-8")
 
 
+def respond(server, name, arguments):
+    """A direct tools/call reply through respond, which also builds error replies: (value, text, isError)."""
+    reply = server.respond(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                       "params": {"name": name, "arguments": arguments}}))
+    text = reply["result"]["content"][0]["text"]
+    return json.loads(text), text, reply["result"].get("isError", False)
+
+
 def rest_of(text):
     """The head before a cut marker, and the spill file and line it names."""
     head, marker = text.split("...[cut: ", 1)
@@ -124,6 +132,20 @@ def test_the_cap_off_sends_what_the_relay_limit_lets_through(tmp_path):
     server.call("todo", {"action": "add", "title": "y" * 50_000})
     value, text = call(server, "todo", {"action": "get"})
     assert value["todos"][0]["title"] == "y" * 50_000
+
+
+def test_an_error_reply_over_the_cap_keeps_its_shape_with_its_message_cut_and_saved_whole(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "p.txt").write_text("hello\n")
+    patch = "--- a/p.txt\n+++ b/p.txt\n@@ -1,1 +1,1 @@\n-" + "q" * 30_000 + "\n+x\n"
+    for arguments in ({"action": "apply_patch", "patch": patch}, {"action": "é" * 30_000, "path": "p.txt"},
+                      {"action": "read", "path": "y" * 30_000}):
+        value, text, is_error = respond(server, "filesystem", arguments)
+        assert is_error and len(text) <= CAP and set(value) == {"code", "message"}
+        head, path, _ = rest_of(value["message"])
+        assert len(raw(path)) > 30_000 and raw(path).startswith(head)
+    value, text, is_error = respond(server, "filesystem", {"action": "read", "path": "missing-é.txt"})
+    assert is_error and text == json.dumps(value, ensure_ascii=False)  # a small one as it was, é unescaped
 
 
 def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp_path):
