@@ -461,6 +461,23 @@ def test_a_direct_byte_read_returns_what_fits_and_next_offset_reads_on_to_the_ex
     assert all(page.endswith(newline) for page in pages)
 
 
+@pytest.mark.parametrize("text,encoding,max_bytes", [
+    *[("日本語" * 10, "utf-8", n) for n in (1, 2, 3)],
+    *[("é" * 10 + "\U0001F600" * 5, "utf-8", n) for n in (1, 2, 3)],
+    ("a\U0001F600b" * 5, "utf-16", 2)])  # a surrogate pair: 4 bytes
+def test_a_byte_page_holds_at_least_one_whole_character_and_next_offset_reads_on_exactly(tmp_path, text, encoding,
+                                                                                         max_bytes):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(text.encode(encoding))
+    got, offset = "", 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "max_bytes": max_bytes,
+                                               "offset": offset, "encoding": encoding})
+        assert "\ufffd" not in value["content"] and value["bytes_returned"] <= max_bytes + 3, value
+        got, offset = got + value["content"], value.get("next_offset")
+    assert got == text
+
+
 def test_a_direct_document_read_lowers_max_chars_to_fit_and_next_page_reads_on(tmp_path):
     from test_documents import make_docx, wp
     server = make(tmp_path)

@@ -2079,15 +2079,22 @@ class Capabilities:
             with target.open("rb") as handle:
                 codec = _file_codec(encoding, handle.read(4))
                 handle.seek(offset)
-                data = handle.read(cap + 1)
-            truncated = len(data) > cap
-            data = data[:cap]
-            _refuse_binary(data, encoding, "read")
-            if truncated:
-                # The page ends after a whole character, so next_offset reads on from the next one.
+                data = handle.read(cap + 4)  # 3 bytes more end a character the page would hold only part of
+            end = min(len(data), cap)
+            _refuse_binary(data[:end], encoding, "read")
+            if len(data) > cap:
+                # The page ends after a whole character, so next_offset reads on from the next one; a page that would
+                # hold only part of one takes the rest of it.
                 decoder = codecs.getincrementaldecoder(codec)("replace")
-                decoder.decode(data)
-                data = data[:len(data) - len(decoder.getstate()[0])] or data
+                decoder.decode(data[:cap])
+                end = cap - len(decoder.getstate()[0])
+                if not end:
+                    end = cap
+                    while decoder.getstate()[0] and end < len(data):
+                        decoder.decode(data[end:end + 1])
+                        end += 1
+            truncated = len(data) > end
+            data = data[:end]
             content = data.decode(codec, "replace")
             if offset == 0:
                 content, _ = _split_bom(content)
