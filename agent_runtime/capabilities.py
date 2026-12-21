@@ -2902,7 +2902,9 @@ class Capabilities:
                 result = {"path": str(target), "content": "\n".join(out), "line_start": n - len(out) + 1 if n else 0,
                           "line_end": n, "truncated": len(out) < wanted, "total_lines": n}
                 if result["truncated"]:
-                    result["note"] = f"Only the last {len(out)} of the {wanted} lines asked for fit in max_read_chars."
+                    limit = ("one reply (max_reply_chars)" if room is not None and budget < int(self.cfg.max_read_chars)
+                             else "max_read_chars")
+                    result["note"] = f"Only the last {len(out)} of the {wanted} lines asked for fit in {limit}."
                 return result
             return {"path": str(target), "content": "\n".join(out),
                     "line_start": n - len(out) + 1 if n else 0, "line_end": n, "truncated": False, "total_lines": n,
@@ -3197,7 +3199,10 @@ class Capabilities:
                            f"{unit} in {order}.")
         elif not out.get("incomplete"):
             out["next_offset"] = start + low
-        return self._noted(out, f"One reply holds at most {self._room()} characters, so this page has {low} of the "
+        room = self._room()
+        why = (f"This entry's share of one reply ({room} characters at most) is {budget} characters"
+               if room is not None and budget < room - READ_REPLY_KEYS else f"One reply holds at most {room} characters")
+        return self._noted(out, f"{why}, so this page has {low} of the "
                                 f"{found} {'matches' if unit == 'match' else 'files'} found.")
 
     @staticmethod

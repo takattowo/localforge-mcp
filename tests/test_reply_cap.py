@@ -480,6 +480,32 @@ def make_haystack(tmp_path, files=30, per_file=50):
     return sorted((f"f{n:02}.txt", k + 1) for n in range(files) for k in range(per_file))
 
 
+def test_a_multi_search_entry_cut_to_its_share_of_the_cap_says_so(tmp_path):
+    server = make(tmp_path)
+    make_haystack(tmp_path)
+    search = {"query": "needle", "path": ".", "max_results": 1500}
+    value, _ = call(server, "multi_search", {"searches": [search, search]})
+    for entry in value["results"]:
+        assert entry["truncated"] and entry["note"].startswith("This entry's share of one reply (19500 characters")
+
+
+def test_a_direct_tail_read_under_the_cap_keeps_the_last_lines_that_fit_and_names_the_cap(tmp_path):
+    server = make(tmp_path)
+    lines = [f'{n}: "{"t" * 200}"' for n in range(1, 601)]
+    (tmp_path / "a.txt").write_bytes(("\n".join(lines) + "\n").encode())
+    value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "line_start": -600})
+    shown = numbered(value["content"])
+    assert value["truncated"] and 10 < len(shown) < 600 and shown == lines[-len(shown):]
+    assert value["line_end"] == 600 and "max_reply_chars" in value["note"]
+
+
+def test_a_direct_program_reply_that_cannot_be_saved_says_its_size_in_characters(tmp_path):
+    (tmp_path / "file").write_text("x")
+    server = make(tmp_path, spill_dir=str(tmp_path / "file"))
+    value, _ = call(server, "program", {"code": "return 'é' * 25000"})
+    assert value["ok"] is False and re.search(r"The reply is \d+ characters, over 19500,", value["error"]["message"])
+
+
 @pytest.mark.parametrize("paged", [False, True])
 def test_a_direct_search_holds_the_matches_that_fit_and_says_how_to_page_them_all(tmp_path, paged):
     server = make(tmp_path)

@@ -335,8 +335,8 @@ def _with_calls(head, rows, total=None, limit=REPLY_BYTES, measure=_size, **tail
 
 
 def _fit(body, server):
-    """body if it fits REPLY_BYTES (a direct call's room); else the whole reply is saved and comes back as its path
-    and a preview."""
+    """body if it fits: REPLY_BYTES bytes, or a direct call's room in characters. Else the whole reply is saved and
+    comes back as its path and a preview."""
     room = server.cap._room()
     limit, measure = (REPLY_BYTES, _size) if room is None else (room, fit.size)
     text = _json(body)
@@ -348,8 +348,9 @@ def _fit(body, server):
     try:
         path = server.cap.spill("program-result", text, ".json")
     except OSError as e:
+        unit = "bytes" if room is None else "characters"
         path, error = None, {"kind": "InternalError",
-                             "message": f"The reply is {size} bytes, over {limit}, and could not be saved: {e}"}
+                             "message": f"The reply is {measure(body)} {unit}, over {limit}, and could not be saved: {e}"}
         head["ok"] = False
     if error:
         # An error message gets at most an eighth of the cap.
