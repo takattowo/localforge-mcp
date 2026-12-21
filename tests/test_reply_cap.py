@@ -1,4 +1,5 @@
 """The reply cap: every direct tools/call reply fits max_reply_chars, and cut output says how to get the rest."""
+import codecs
 import json
 import re
 import sys
@@ -555,9 +556,44 @@ def test_a_byte_page_holds_at_least_one_whole_character_and_next_offset_reads_on
     while offset is not None:
         value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "max_bytes": max_bytes,
                                                "offset": offset, "encoding": encoding})
-        assert "\ufffd" not in value["content"] and value["bytes_returned"] <= max_bytes + 3, value
-        got, offset = got + value["content"], value.get("next_offset")
+        content = value["content"]
+        bom = len(codecs.BOM_UTF16) if encoding == "utf-16" and offset == 0 else 0
+        assert "\ufffd" not in content, value
+        assert value["bytes_returned"] == bom + len(content.encode("utf-16-le" if encoding == "utf-16" else encoding))
+        assert value["bytes_returned"] <= max_bytes or len(content) == 1, value  # past max_bytes: one character
+        got, offset = got + content, value.get("next_offset")
     assert got == text
+
+
+@pytest.mark.parametrize("data,encoding", [(b"\xe3" * 40, "utf-8"), (b"\xe3\x81" * 20, "utf-8"),
+                                           (codecs.BOM_UTF16_LE + b"\x00\xd8" * 20, "utf-16")],
+                         ids=["lead_bytes", "cut_sequences", "utf16_high_surrogates"])
+@pytest.mark.parametrize("max_bytes", [1, 2, 3, 4])
+def test_byte_pages_of_invalid_bytes_take_at_most_3_past_max_bytes_and_read_on_to_the_end(tmp_path, data, encoding,
+                                                                                           max_bytes):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_bytes(data)
+    total, offset = 0, 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "max_bytes": max_bytes,
+                                               "offset": offset, "encoding": encoding})
+        assert 1 <= value["bytes_returned"] <= max_bytes + 3, value
+        assert value["truncated"] == (offset + value["bytes_returned"] < len(data)), value
+        total, offset = total + value["bytes_returned"], value.get("next_offset")
+        assert offset is None or offset == value["offset"] + value["bytes_returned"], value
+    assert total == len(data)
+
+
+def test_a_negative_max_bytes_is_refused_and_0_and_1_read_as_before(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "a.txt").write_text("x" * 60)
+    for bad in (-1, -2, -5):
+        value, _, is_error = respond(server, "filesystem", {"action": "read", "path": "a.txt", "max_bytes": bad})
+        assert is_error and value["code"] == "invalid_arguments" and "max_bytes" in value["message"], value
+    value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "max_bytes": 0})
+    assert value["content"] == "x" * 60 and value["truncated"] is False and "next_offset" not in value
+    value, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "max_bytes": 1})
+    assert value["content"] == "x" and value["truncated"] is True and value["next_offset"] == 1
 
 
 def test_a_direct_document_read_lowers_max_chars_to_fit_and_next_page_reads_on(tmp_path):

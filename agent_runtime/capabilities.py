@@ -2065,6 +2065,8 @@ class Capabilities:
                 self._remember(target, seen)
                 self.lsp.prefetch(target)
                 return self._noted(result, note)
+            if max_bytes is not None and int(max_bytes) < 0:
+                raise RuntimeFault("invalid_arguments", "max_bytes must be 0 or more (0: max_file_read_bytes)")
             cap = min(int(max_bytes or self.cfg.max_file_read_bytes), self.cfg.max_file_read_bytes)
             offset = max(0, int(offset))
             unit = _wide_unit(encoding)
@@ -2079,29 +2081,31 @@ class Capabilities:
             with target.open("rb") as handle:
                 codec = _file_codec(encoding, handle.read(4))
                 handle.seek(offset)
-                data = handle.read(cap + 4)  # 3 bytes more end a character the page would hold only part of
+                data = handle.read(cap + 3)  # up to 3 bytes more end a character the page would hold only part of
             end = min(len(data), cap)
-            _refuse_binary(data[:end], encoding, "read")
             if len(data) > cap:
                 # The page ends after a whole character, so next_offset reads on from the next one; a page that would
-                # hold only part of one takes the rest of it.
+                # hold only part of one takes the rest of it, at most 3 bytes past max_bytes (whole code units), even
+                # when invalid bytes never end one.
                 decoder = codecs.getincrementaldecoder(codec)("replace")
                 decoder.decode(data[:cap])
                 end = cap - len(decoder.getstate()[0])
                 if not end:
-                    end = cap
-                    while decoder.getstate()[0] and end < len(data):
+                    end, most = cap, min(len(data), cap + 3 - 3 % unit)
+                    while decoder.getstate()[0] and end < most:
                         decoder.decode(data[end:end + 1])
                         end += 1
-            truncated = len(data) > end
             data = data[:end]
+            _refuse_binary(data, encoding, "read")
+            size = target.stat().st_size
+            truncated = offset + len(data) < size  # the file goes on past this page
             content = data.decode(codec, "replace")
             if offset == 0:
                 content, _ = _split_bom(content)
             self._remember(target, seen)
             self.lsp.prefetch(target)
             result = {"path": str(target), "content": content, "offset": offset, "bytes_returned": len(data),
-                      "size": target.stat().st_size, "truncated": truncated}
+                      "size": size, "truncated": truncated}
             if truncated:
                 result["next_offset"] = offset + len(data)
             room = self._room()
