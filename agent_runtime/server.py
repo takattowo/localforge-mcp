@@ -1369,7 +1369,7 @@ class Server:
             # is opt-in.
             text = sent = ""
             # From the reply as the tool gave it: a cut one (fit's last resort) may not hold ok any more.
-            failed = params["name"] == "program" and value.get("ok") is False
+            failed = params["name"] == "program" and isinstance(value, dict) and value.get("ok") is False
             try:
                 text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 value, sent = self._fit_result(params["name"], value, text)

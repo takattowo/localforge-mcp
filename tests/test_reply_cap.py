@@ -823,7 +823,7 @@ def test_a_paged_search_cut_by_the_final_fit_keeps_its_cursor_and_reads_every_ma
     assert cut and seen == every[5:]
 
 
-@pytest.mark.parametrize("kind", ["list", "files", "checkpoints"])
+@pytest.mark.parametrize("kind", ["list", "files", "counts", "checkpoints"])
 def test_a_paged_list_cut_to_its_first_items_by_the_final_fit_goes_on_after_them(tmp_path, kind):
     server = make(tmp_path, max_result_bytes=8000)  # pages sized in characters, cut again for the bytes
     folder = tmp_path / "d"
@@ -839,11 +839,13 @@ def test_a_paged_list_cut_to_its_first_items_by_the_final_fit_goes_on_after_them
     tool, key, arguments = {
         "list": ("filesystem", "entries", {"action": "list", "path": str(folder), "limit": 1000}),
         "files": ("search", "results", {"path": str(folder), "files_only": True, "max_results": 1000}),
+        "counts": ("search", "counts", {"query": "x", "path": str(folder), "count": True, "max_results": 1000}),
         "checkpoints": ("filesystem", "checkpoints", {"action": "checkpoints", "limit": 1000})}[kind]
     seen, offset, cut = [], 0, 0
     while offset is not None:
         value, text = call(server, tool, {**arguments, "offset": offset})
         assert len(text.encode()) <= 8000 and value.get("next_offset", sys.maxsize) > offset, value
+        assert value["offset"] == offset  # each page says where it starts
         cut += value.get("note", "").startswith("Cut to fit")
         items = [item for item in value[key] if isinstance(item, dict)]  # the last may be the cut marker
         seen += [item["id"] if kind == "checkpoints" else Path(item["path"]).name for item in items]
@@ -871,6 +873,32 @@ def test_a_byte_read_goes_on_when_the_file_says_it_is_smaller_than_it_is(tmp_pat
                                                "offset": offset})
         whole, offset = whole + value["content"].encode(), value.get("next_offset")
     assert whole == body
+
+
+def test_a_page_whose_nested_list_the_fit_cuts_to_its_first_items_goes_on_after_them(tmp_path):
+    # One file's matches, a list inside the page's list, cut to the first items: next_offset passes none left out.
+    from agent_runtime import fit
+    page = {"offset": 40, "next_offset": 240, "results": [{"path": "p", "matches": [{"line": n} for n in range(200)]}]}
+    out, text, cut = fit.fit(page, 2000, lambda data, suffix: str(tmp_path / "whole.json"))
+    kept = [match for match in out["results"][0]["matches"] if isinstance(match, dict)]
+    assert cut and len(text) <= 2000 and kept and out["next_offset"] == 40 + len(kept)
+
+
+def test_a_byte_read_past_what_the_file_holds_ends_even_when_its_size_says_more(tmp_path, monkeypatch):
+    # A size over what the file holds (it shrank, or a share's cached size): an empty page is the last one.
+    (tmp_path / "a.txt").write_bytes(b"x" * 10)
+    real = Path.stat
+
+    class Bigger:  # the file's own stat, but saying it holds more
+        def __init__(self, st):
+            self.st = st
+
+        def __getattr__(self, name):
+            return 1000 if name == "st_size" else getattr(self.st, name)
+    monkeypatch.setattr(Path, "stat", lambda self, *args, **kwargs: Bigger(real(self, *args, **kwargs))
+                        if self.name == "a.txt" else real(self, *args, **kwargs))
+    value, _ = call(make(tmp_path), "filesystem", {"action": "read", "path": str(tmp_path / "a.txt"), "offset": 10})
+    assert value["content"] == "" and not value["truncated"] and "next_offset" not in value
 
 
 def test_a_failing_program_keeps_is_error_whatever_shape_its_reply_is_cut_to(tmp_path, monkeypatch):
