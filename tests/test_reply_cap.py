@@ -392,6 +392,27 @@ def test_a_direct_document_read_lowers_max_chars_to_fit_and_next_page_reads_on(t
     assert len(texts) > 2
 
 
+@pytest.mark.parametrize("paragraph,breaks", [('abcd"' * 600, True), ('"' * 3000, False)])
+def test_a_quote_dense_document_read_fills_most_of_the_cap_and_reads_everything_once(tmp_path, paragraph, breaks):
+    from test_documents import make_docx, wp
+    server = make(tmp_path)
+    docx = make_docx(tmp_path, "".join(wp(f"para {n} " + paragraph, before=breaks and n > 0) for n in range(30)))
+    texts, sizes, pages, offset = [], [], "1-", None
+    while pages:
+        value, sent = call(server, "filesystem", {"action": "read", "path": docx, "pages": pages,
+                                                  **({"offset": offset} if offset else {})})
+        assert not value.get("note", "").startswith("Cut to fit")
+        texts.append(value["content"])
+        sizes.append(len(sent))
+        pages = None
+        if "next_page" in value:
+            offset = value.get("next_offset")
+            pages = str(value["next_page"]) if offset else f"{value['next_page']}-"
+    text = re.sub(r"--- page \d+[^\n]*---\n", "", "".join(texts))  # a page read on from a char has its marker again
+    assert re.findall(r"para (\d+) ", text) == [str(n) for n in range(30)]
+    assert text.count('"') == 30 * paragraph.count('"') and min(sizes[:-1]) > CAP * 3 // 4
+
+
 def test_a_direct_list_holds_the_entries_that_fit_and_next_offset_lists_on(tmp_path):
     server = make(tmp_path)
     (tmp_path / "d").mkdir()

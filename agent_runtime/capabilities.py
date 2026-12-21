@@ -2692,16 +2692,21 @@ class Capabilities:
                                                              "too big to read as a PDF")
             if kind == "pdf":
                 logging.getLogger("pypdf").setLevel(logging.ERROR)  # pypdf warns about harmless quirks in many PDFs
-            for attempt in range(4):
-                r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0), max_chars=wanted)
+
+            def page(r):
                 result = {"path": str(target), "content": r["text"], "format": r["format"], "pages": r["pages"],
                           "pages_total": r["pages_total"], "truncated": r["truncated"], "size": size}
                 result.update({key: r[key] for key in ("next_page", "next_offset") if key in r})
-                over = 0 if room is None else fit.size(result) - (room - READ_REPLY_KEYS)
-                if over <= 0 or wanted <= documents.MIN_CHARS or attempt == 3:
-                    break
-                # A direct call: fewer characters, until the reply fits (each one takes at least one in JSON).
-                wanted, lowered = max(documents.MIN_CHARS, min(wanted, len(r["text"])) - over - 50), True
+                return result
+            r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0), max_chars=wanted)
+            result = page(r)
+            if room is not None and fit.size(result) > room - READ_REPLY_KEYS and wanted > documents.MIN_CHARS:
+                # A direct call: the characters of this text whose JSON fits (JSON is never smaller than the text),
+                # in one more extraction.
+                fits = fit.head(r["text"], room - READ_REPLY_KEYS - fit.size({**result, "content": ""}))
+                wanted, lowered = max(documents.MIN_CHARS, min(wanted, fits)), True
+                r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0), max_chars=wanted)
+                result = page(r)
         except OSError as e:
             _fs_error("read", target, e)
         notes = r["notes"] + ([f"One reply holds at most {room} characters, so this read returns at most {wanted} "
