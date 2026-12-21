@@ -624,6 +624,68 @@ def test_a_direct_process_wait_matching_a_huge_line_still_returns_the_tail_lines
     assert value["tail"].split("\n")[-5:] == [f"after {n}" for n in range(5)]
 
 
+MIXED_SCRIPT = r'''import sys
+for n in range(3000):
+    stream = sys.stdout if n % 3 else sys.stderr
+    stream.buffer.write(('line %d "q" \u00e9 \\ %s\n' % (n, 'x' * 40)).encode('utf-8'))
+    stream.flush()
+'''
+MIXED_WHOLE = {name: "".join(f'line {n} "q" é \\ ' + "x" * 40 + "\n" for n in range(3000) if bool(n % 3) == out)
+               for name, out in (("stdout", True), ("stderr", False))}
+
+
+def test_direct_process_reads_in_every_mode_page_to_the_exact_streams(tmp_path):
+    server = make(tmp_path)
+    server.call("process", {"action": "start", "process_id": "m", "command": [sys.executable, "-c", MIXED_SCRIPT]})
+    server.call("process", {"action": "wait", "process_id": "m", "wait_ms": 20000})
+    for extra in ({}, {"format": "chunks"}, {"grep": "line"}, {"max_lines": 5000}):
+        got, after, pages = {"stdout": "", "stderr": ""}, 0, 0
+        while True:
+            value, _ = call(server, "process", {"action": "read", "process_id": "m", "after": after, **extra})
+            for line in value.get("lines", []):
+                got[line["stream"]] += line["text"] + "\n"
+            for chunk in value.get("chunks", []):
+                got[chunk["stream"]] += chunk["text"]
+            if "lines" not in value and "chunks" not in value:
+                got["stdout"], got["stderr"] = got["stdout"] + value["stdout"], got["stderr"] + value["stderr"]
+            pages += 1
+            if value["next_after"] == after:
+                break
+            after = value["next_after"]
+        assert got == MIXED_WHOLE and pages > 3, extra
+
+
+def test_a_failing_or_timed_out_direct_program_with_many_calls_fits_the_cap(tmp_path):
+    server = make(tmp_path)
+    failing = "for n in range(300):\n    lf.todo(action='get')\nraise ValueError('e' * 40000)"
+    value, _ = call(server, "program", {"code": failing})
+    assert value["ok"] is False and "ValueError" in value["error"]["message"] and value["calls_omitted"]
+    slow = "import time\nwhile True:\n    lf.todo(action='get')\n    time.sleep(0.05)"
+    value, _ = call(server, "program", {"code": slow, "timeout_seconds": 1})
+    assert value["ok"] is False and value["error"]["kind"] == "TimeoutExceeded"
+
+
+def test_process_reads_and_waits_inside_a_program_or_a_batch_come_back_whole(tmp_path):
+    log = tmp_path / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+    server.call("process", {"action": "start", "process_id": "p", "command": [sys.executable, "-c", OUT_SCRIPT]})
+    server.call("process", {"action": "start", "process_id": "q",
+                            "command": [sys.executable, "-c", "for n in range(2000): print('w' * 100)"]})
+    for name in ("p", "q"):
+        server.call("process", {"action": "wait", "process_id": name, "wait_ms": 20000})
+    code = ("read = lf.process(action='read', process_id='p')\n"
+            "wait = lf.process(action='wait', process_id='q', tail_lines=1000)\n"
+            "return [len(read['stdout']), len(wait['tail'])]")
+    value, _ = call(server, "program", {"code": code})
+    assert value["ok"] and min(value["value"]) > CAP
+    call(server, "batch", {"calls": [{"tool": "process", "arguments": {"action": "read", "process_id": "p"}},
+                                     {"tool": "process", "arguments": {"action": "wait", "process_id": "q",
+                                                                       "tail_lines": 1000}}]})
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    nested = [line for line in lines if line.get("nested") and line["tool"] == "process"]
+    assert len(nested) == 4 and all(line["chars"] > CAP and "cut" not in line for line in nested)
+
+
 def test_a_direct_workspace_map_lowers_its_budget_to_fit(tmp_path):
     server = make(tmp_path)
     for n in range(150):
