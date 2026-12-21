@@ -450,6 +450,12 @@ def _file_lines(path, windows, budget=None):
     return lines
 
 
+def _page_words(count, files_only, newest):
+    """What a search pages through and in which order, for its hints."""
+    return ("file" if files_only or count else "match",
+            "count order" if count else "newest-first order" if newest else "path order")
+
+
 def _spread_page(matches, maximum, total, exact=True):
     """A search page of at most maximum of matches (grouped by file, in
     order). With more, they are taken round-robin by file, so every file
@@ -3076,9 +3082,8 @@ class Capabilities:
             out["next_offset"] = start + maximum
         elif out.get("truncated"):
             # A hint, not a note: a note on a cut page means something else (over the cap, rg -l mode).
-            out["hint"] = (f"Pass offset 0, then each next_offset, to page through every "
-                           f"{'file' if files_only or count else 'match'} in "
-                           f"{'count order' if count else 'newest-first order' if newest else 'path order'}.")
+            unit, order = _page_words(count, files_only, newest)
+            out["hint"] = f"Pass offset 0, then each next_offset, to page through every {unit} in {order}."
         if not count and not names_only:
             self._group_by_file(out)
         more = set(out.pop("more_in_file", ()))
@@ -3103,7 +3108,54 @@ class Capabilities:
         # applied_excludes says what was left out: shown for the caller's own exclude, or when nothing was found.
         if not exclude and (out.get("results") or out.get("counts")):
             out.pop("applied_excludes", None)
+        room = self._room()
+        if room is not None:
+            out = self._search_page(out, room - READ_REPLY_KEYS, start, offset is not None,
+                                    *_page_words(count, files_only, newest))
         return self._noted(out, note)
+
+    def _search_page(self, out, budget, start, paged, unit, order):
+        """out, a search reply, cut to the matches (or files) that fit budget JSON characters, with next_offset or a
+        hint for paging them all: a direct call's room, or a multi_search entry's share of it."""
+        if fit.size(out) <= budget:
+            return out
+        key = "counts" if "counts" in out else "results"
+        grouped = key == "results" and any("matches" in entry for entry in out["results"])
+        items = ([{"path": entry["path"], **match} for entry in out["results"] for match in entry["matches"]]
+                 if grouped else out[key])
+        more = {entry["path"] for entry in out["results"] if entry.get("more_in_file")} if grouped else set()
+        found = out.get("total_matches", out.get("total_matches_at_least", out.get("files", len(items))))
+
+        def page(count):
+            if not grouped:
+                return items[:count]
+            # Spread again over the files, as the page was, unless it is a page in path order.
+            picked = items[:count] if paged else _spread_page(items, count, len(items))["results"]
+            entries = self._group_by_file({"results": [dict(match) for match in picked]})["results"]
+            for entry in entries:
+                if entry["path"] in more:
+                    entry["more_in_file"] = True
+            return entries
+
+        low, high = 1, max(1, len(items) - 1)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fit.size({**out, key: page(middle)}) <= budget:
+                low = middle
+            else:
+                high = middle - 1
+        out = {**out, key: page(low), "truncated": True}
+        if "match_count" in out:
+            out["match_count"] = low
+        if grouped and "total_matches" not in out and "total_matches_at_least" not in out:
+            out["total_matches"] = len(items)
+        if not paged:
+            out["hint"] = (f"Pass offset 0, then each next_offset, with max_results {low}, to page through every "
+                           f"{unit} in {order}.")
+        elif not out.get("incomplete"):
+            out["next_offset"] = start + low
+        return self._noted(out, f"One reply holds at most {self._room()} characters, so this page has {low} of the "
+                                f"{found} {'matches' if unit == 'match' else 'files'} found.")
 
     @staticmethod
     def _group_by_file(out):
@@ -3193,6 +3245,24 @@ class Capabilities:
                 future.result()
         if ranges:
             return self._ranges(results, bases, int(range_pad), int(range_gap), int(max_ranges), bool(range_text))
+        room = self._room()
+        if room is not None:
+            # The entries share the room: those under the level stay whole, the rest hold the matches that fit it.
+            whole, budget = list(results), room - READ_REPLY_KEYS
+            for _ in range(4):
+                sizes = [fit.size(entry) for entry in whole]
+                excess = sum(sizes) + len(whole) - budget
+                if excess <= 0:
+                    break
+                share = fit.level(sizes, excess)
+                results = [entry if size <= share or "error" in entry else self._search_page(
+                    entry, share, int(spec.get("offset") or 0), spec.get("offset") is not None,
+                    *_page_words(spec.get("count"), spec.get("files_only"), spec.get("sort") == "mtime"))
+                    for entry, size, spec in zip(whole, sizes, specs)]
+                over = fit.size({"results": results}) - (room - READ_REPLY_KEYS)
+                if over <= 0:
+                    break
+                budget -= over + 100
         return {"results": results}
 
     def _ranges(self, results, bases, pad, gap, most, with_text):
@@ -3235,11 +3305,15 @@ class Capabilities:
             out["incomplete"] = True
         if with_text:
             # One read per file, keeping only the lines its ranges cover.
+            room = self._room()
+            # A direct call: the text that fits the room with the ranges, counted as JSON.
+            budget = RANGE_TEXT_CHARS if room is None else max(
+                0, min(RANGE_TEXT_CHARS, room - READ_REPLY_KEYS - fit.size(out) - 12 * len(shown)))
             windows = {}
             for file, r in shown:
                 windows.setdefault(file, []).append((r["start"], r["end"]))
-            read = {file: _file_lines(file, sorted(wins), RANGE_TEXT_CHARS) for file, wins in windows.items()}
-            left, bare = RANGE_TEXT_CHARS, 0
+            read = {file: _file_lines(file, sorted(wins), budget) for file, wins in windows.items()}
+            left, bare = budget, 0
             for file, r in shown:
                 got = read[file]
                 if got is None or got.get(r["start"], "") is None:
@@ -3249,16 +3323,17 @@ class Capabilities:
                     continue
                 lines = [got[n] for n in range(r["start"], r["end"] + 1) if n in got]
                 text = "\n".join(f"{n}\t{line}" for n, line in enumerate(lines, r["start"]))
-                if len(text) > left:
+                cost = len(text) if room is None else fit.chars(text)
+                if cost > left:
                     # Too long for what is left: a smaller range after it may still fit.
                     bare += 1
                     continue
-                r["text"], left = text, left - len(text)
+                r["text"], left = text, left - cost
                 if lines:
                     r["end"] = r["start"] + len(lines) - 1  # the file may end before the padding does
             if bare:
                 out = self._noted(out, f"{bare} of the ranges came back without text (range_text holds about "
-                                       f"{RANGE_TEXT_CHARS} characters in all, or the file could not be read or is binary); "
+                                       f"{budget} characters in all, or the file could not be read or is binary); "
                                        "read those with filesystem read.")
         return out
 

@@ -264,3 +264,63 @@ def test_direct_checkpoints_hold_the_entries_that_fit_and_offset_lists_on(tmp_pa
         offset = value.get("next_offset")
         assert offset is None or "next_offset" in value["note"]
     assert seen == whole
+
+
+def make_haystack(tmp_path, files=30, per_file=50):
+    for n in range(files):
+        (tmp_path / f"f{n:02}.txt").write_text("".join(f'needle {n} {k} "{"p" * 40}"\n' for k in range(per_file)))
+    return sorted((f"f{n:02}.txt", k + 1) for n in range(files) for k in range(per_file))
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_a_direct_search_holds_the_matches_that_fit_and_says_how_to_page_them_all(tmp_path, paged):
+    server = make(tmp_path)
+    every = make_haystack(tmp_path)
+    value, _ = call(server, "search", {"query": "needle", "path": ".", "max_results": 1000,
+                                       **({"offset": 0} if paged else {})})
+    kept = value["match_count"]
+    assert "Cut to fit" not in value.get("note", "") and value["truncated"] and 0 < kept < 1000
+    assert re.search(rf"so this page has {kept} of the \d+ matches found", value["note"])
+    if paged:
+        assert value["next_offset"] == kept
+    else:
+        assert value["spread"] and f"with max_results {kept}" in value["hint"]
+    assert sorted(search_all(server, {"query": "needle", "path": "."}, kept)) == every
+
+
+def test_a_direct_search_of_files_or_counts_holds_the_files_that_fit(tmp_path):
+    server = make(tmp_path)
+    for n in range(600):
+        (tmp_path / f"{'long-name-' * 4}{n:03}.txt").write_text("needle\n")
+    for arguments in ({"files_only": True}, {"files_only": True, "query": "needle"}, {"count": True, "query": "needle"}):
+        value, _ = call(server, "search", {"path": ".", "max_results": 1000, **arguments})
+        listed = value.get("counts", value.get("results"))
+        assert "Cut to fit" not in value.get("note", "") and value["truncated"] and 0 < len(listed) < 600
+        assert f"with max_results {len(listed)}" in value["hint"]
+
+
+def test_multi_search_entries_share_the_cap_and_small_ones_stay_whole(tmp_path):
+    server = make(tmp_path)
+    every = make_haystack(tmp_path)
+    (tmp_path / "small.txt").write_text("haystack\n" * 5)
+    small = server.call("search", {"query": "haystack", "path": "."})
+    value, _ = call(server, "multi_search", {"searches": [
+        {"query": "haystack", "path": "."}, {"query": "needle", "path": ".", "max_results": 1000},
+        {"query": "needle", "path": ".", "max_results": 1000, "offset": 0}]})
+    assert "Cut to fit" not in value.get("note", "")
+    first, spread, paged = value["results"]
+    assert {key: item for key, item in first.items() if key not in ("index", "label")} == small
+    assert spread["truncated"] and f"with max_results {spread['match_count']}" in spread["hint"]
+    assert paged["next_offset"] == paged["match_count"]
+    assert sorted(search_all(server, {"query": "needle", "path": "."}, paged["match_count"])) == every
+
+
+def test_multi_search_range_text_shrinks_to_what_fits(tmp_path):
+    server = make(tmp_path)
+    make_haystack(tmp_path, files=40, per_file=30)
+    value, text = call(server, "multi_search", {"searches": [{"query": "needle", "path": ".", "max_results": 5000}],
+                                                "ranges": True, "range_text": True, "max_ranges": 40, "range_pad": 2})
+    assert "Cut to fit" not in value.get("note", "") and len(value["ranges"]) == 40
+    with_text = [r for r in value["ranges"] if "text" in r]
+    assert 0 < len(with_text) < 40 and f"{40 - len(with_text)} of the ranges came back without text" in value["note"]
+    assert len(text) > CAP - 4000

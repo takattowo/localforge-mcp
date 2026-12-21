@@ -106,7 +106,7 @@ def _parts(node, where, out):
     return out
 
 
-def _level(sizes, excess):
+def level(sizes, excess):
     """The highest size h where cutting every part over h down to h saves at least excess characters."""
     low, high = 0, max(sizes, default=0)
     while low < high:
@@ -257,15 +257,15 @@ def fit(value, room, spill, text=None):
     sizes = [part[4] for part in _parts(json.loads(text), "", [])]
     saved, budget, out, phrases = {}, room - NOTE_ROOM, whole, []
     for _ in range(8):
-        level = max(MIN_PART, _level(sizes, len(text) - budget))
+        level_at = max(MIN_PART, level(sizes, len(text) - budget))
         work = json.loads(text)
-        phrases = [phrase for part in _parts(work, "", []) if part[4] > level
-                   for phrase in [_cut(part, level, spill, saved)] if phrase]
+        phrases = [phrase for part in _parts(work, "", []) if part[4] > level_at
+                   for phrase in [_cut(part, level_at, spill, saved)] if phrase]
         out = _noted(work, _lead(phrases, room))
         sent = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
         if len(sent) <= room:
             return out, sent, True
-        if level == MIN_PART:
+        if level_at == MIN_PART:
             break
         budget -= len(sent) - room + 100
     # Still over: many small items. The whole reply is saved, and lists keep their first items.
