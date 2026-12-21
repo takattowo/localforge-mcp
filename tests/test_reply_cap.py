@@ -174,6 +174,21 @@ def test_an_error_reply_whose_compact_json_fits_is_sent_whole(tmp_path, monkeypa
     assert is_error and value == {"code": "x", "message": message} and len(text) == CAP
 
 
+def test_an_error_whose_data_cannot_be_cut_keeps_its_code_and_names_where_it_is_whole(tmp_path, monkeypatch):
+    from agent_runtime.errors import RuntimeFault
+    server = make(tmp_path)
+
+    def fails(arguments):
+        raise RuntimeFault("not_found", "no such todo", {"path": "p" * 30_000})  # a kept key: never cut
+    monkeypatch.setattr(server, "_todo", fails)
+    value, text, is_error = respond(server, "todo", {"action": "get"})
+    assert is_error and len(text) <= CAP and set(value) == {"code", "message"} and value["code"] == "not_found"
+    found = re.fullmatch(r"no such todo\.\.\.\[cut: the whole error is in (.+)\]", value["message"])
+    assert found, value["message"]
+    assert json.loads(Path(found.group(1)).read_text(encoding="utf-8")) == {
+        "code": "not_found", "message": "no such todo", "data": {"path": "p" * 30_000}}
+
+
 def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp_path):
     log = tmp_path / "calls.jsonl"
     server = make(tmp_path, call_log=str(log))

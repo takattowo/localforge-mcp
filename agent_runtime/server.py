@@ -25,7 +25,7 @@ from .processes import ProcessManager
 from .capabilities import Capabilities, IMAGE_KEY, _clip
 from .hub import ACTIONS as MCP_ACTIONS, Hub
 from .lsp_bridge import ACTIONS as LSP_ACTIONS, LANGUAGES as LSP_LANGUAGES
-from . import program
+from . import fit, program
 from .state import StateStore
 from .todos import TodoStore
 
@@ -1396,7 +1396,15 @@ class Server:
 
         def shape(fitted, room):
             fitted.pop("note", None)
-            return fitted
+            if "code" in fitted:
+                return fitted
+            # fit's last resort, the start of the reply's JSON (data under kept keys too long): the start of the
+            # message, and where the whole error is saved.
+            path = fitted.get("result_path")
+            marker = f"...[cut: the whole error is in {path}]" if path else "...[cut: saving the whole error failed]"
+            out, message = {"code": fault["code"], "message": ""}, str(fault.get("message", ""))
+            out["message"] = message[:fit.head(message, room - fit.size(out) - fit.chars(marker))] + marker
+            return out
         compact = json.dumps(fault, ensure_ascii=False, separators=(",", ":"))
         return self._fit_bytes("error-cut", fault, compact, room, {}, shape)[1]
 
