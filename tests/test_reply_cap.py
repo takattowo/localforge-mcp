@@ -228,6 +228,18 @@ def test_a_failing_command_fits_the_cap_as_quick_counts_an_error_and_saves_its_o
         assert value["stdout"] == output or raw(value["stdout_path"]) == output
 
 
+@pytest.mark.parametrize("name,limit", [("emoji_6000", None), ("japanese_12000", None), ("emoji_6000", 8000)])
+def test_a_failing_command_with_dense_output_keeps_a_near_full_page_in_its_own_shape(tmp_path, name, limit):
+    # The retries shrink the room by the whole reply's density, and the part they cut is denser than the rest.
+    server, output = make(tmp_path, **({"max_result_bytes": limit} if limit else {})), FAILED_OUTPUT[name]
+    room = min(CAP, limit or CAP)
+    (tmp_path / "out.txt").write_bytes(output.encode())
+    script = "import sys; sys.stdout.buffer.write(open('out.txt', 'rb').read()); sys.exit(1)"
+    value, text, _ = respond(server, "execute", {"command": [sys.executable, "-c", script], "cwd": str(tmp_path)})
+    assert "preview" not in value and value["success"] is False and raw(value["stdout_path"]) == output
+    assert room * (0.9 if limit is None else 0.6) <= shown_as_error(text) <= room, shown_as_error(text)
+
+
 def test_a_failing_git_command_fits_the_cap_as_quick_counts_an_error(tmp_path):
     from test_runtime import _git_repo
     _git_repo(tmp_path, ["one"])

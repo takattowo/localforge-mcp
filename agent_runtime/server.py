@@ -1191,19 +1191,23 @@ class Server:
 
         def spill(data, suffix):
             return self.cap.spill(prefix, data, suffix, prune=False)
+
+        def attempt(at):
+            # One saved map for every try, so a part cut again is saved once.
+            fitted, sent, cut = fit_reply(value, at, spill, text, saved, lead)
+            if cut and shape:
+                fitted = shape(fitted, at)
+                sent = json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
+            size = len(sent.encode("utf-8", "surrogatepass"))
+            shown = _error_chars(sent) if error else len(sent)
+            return fitted, sent, size, shown, size <= limit and (shown <= most or not error)
         try:
-            tries = 0
+            tries, over = 0, None  # over: the last room still over
             while True:
-                # One saved map for every try, so a part cut again is saved once.
-                fitted, sent, cut = fit_reply(value, room, spill, text, saved, lead)
-                if cut and shape:
-                    fitted = shape(fitted, room)
-                    sent = json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
-                size = len(sent.encode("utf-8", "surrogatepass"))
-                shown = _error_chars(sent) if error else len(sent)
-                fits = size <= limit and (shown <= most or not error)
+                fitted, sent, size, shown, fits = attempt(room)
                 if fits or tries == 3:
-                    return fitted, sent, fits
+                    break
+                over = room
                 # A room as much smaller as the worse of the two is over, the last try at the floor, which always
                 # fits both.
                 step = len(sent) * limit // size
@@ -1211,6 +1215,21 @@ class Server:
                     step = min(step, len(sent) * most // shown)
                 room = floor if tries == 2 else max(floor, step - 64)
                 tries += 1
+            if fits and over is not None:
+                # The steps take the cut part to be as dense as the whole reply, and it is often denser (an emoji
+                # counts 12 in an error), so the room that fits can be far under the most that does: a few halvings
+                # between it and the last room over (or the reply's own length) take the largest that fits.
+                low, high = room, min(over, len(text))
+                for _ in range(6):
+                    if high - low <= max(32, high // 64):
+                        break
+                    middle = (low + high) // 2
+                    found = attempt(middle)
+                    if found[4]:
+                        low, fitted, sent = middle, found[0], found[1]
+                    else:
+                        high = middle
+            return fitted, sent, fits
         finally:
             if saved:
                 self.cap.prune_spill()  # once a reply, however many parts it saved
