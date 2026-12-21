@@ -533,6 +533,41 @@ def test_a_direct_search_of_files_or_counts_holds_the_files_that_fit(tmp_path):
         assert f"with max_results {len(listed)}" in value["hint"]
 
 
+def long_line_haystack(tmp_path, lines=40, every=4, width=2500):
+    """A file whose matching lines are long: its folder and the numbers of the lines that match."""
+    (tmp_path / "s").mkdir()
+    rows = [("needle " if n % every == 0 else "") + "w" * width for n in range(lines)]
+    (tmp_path / "s" / "long.txt").write_text("\n".join(rows) + "\n")
+    return tmp_path / "s", [n + 1 for n in range(lines) if n % every == 0]
+
+
+@pytest.mark.parametrize("room, context", [(2000, 0), (CAP, 5)])
+def test_a_search_whose_first_match_does_not_fit_cuts_that_match_and_pages_on(tmp_path, room, context):
+    server = make(tmp_path, max_reply_chars=room)
+    folder, wanted = long_line_haystack(tmp_path)
+    seen, offset = [], 0
+    while offset is not None:
+        value, _ = call(server, "search", {"query": "needle", "path": str(folder), "context_lines": context,
+                                           "offset": offset, "max_results": 200})
+        matches = [match for entry in value["results"] for match in entry["matches"]]
+        assert matches and value.get("next_offset", sys.maxsize) > offset, value  # else paging never ends
+        assert all(same_or_cut(match["text"], "needle " + "w" * 2500) for match in matches)
+        seen += [match["line"] for match in matches]
+        offset = value.get("next_offset")
+    assert seen == wanted
+
+
+def test_a_search_in_a_batch_whose_first_match_passes_its_share_keeps_that_match_cut(tmp_path):
+    server = make(tmp_path)
+    folder, wanted = long_line_haystack(tmp_path)
+    search = {"query": "needle", "path": str(folder), "context_lines": 5}
+    value, _ = call(server, "batch", {"calls": [{"tool": "search", "arguments": search}] * 4})
+    for entry in value["results"]:
+        matches = [match for group in entry["result"]["results"] for match in group["matches"]]
+        assert matches and matches[0]["line"] == wanted[0]
+        assert all(same_or_cut(match["text"], "needle " + "w" * 2500) for match in matches)
+
+
 def test_multi_search_entries_share_the_cap_and_small_ones_stay_whole(tmp_path):
     server = make(tmp_path)
     every = make_haystack(tmp_path)

@@ -3190,6 +3190,11 @@ class Capabilities:
             else:
                 high = middle - 1
         out = {**out, key: page(low), "truncated": True}
+        if grouped and fit.size(out) > budget:
+            # Not even one match fits: its context lines, then its text, are cut so the page still moves on.
+            entry = out[key][0]
+            first = entry["matches"][0]
+            entry["matches"] = [fit.cut_match(first, budget - fit.size(out) + fit.size(first))]
         if "match_count" in out:
             out["match_count"] = low
         if grouped and "total_matches" not in out and "total_matches_at_least" not in out:
@@ -3197,7 +3202,7 @@ class Capabilities:
         if not paged:
             out["hint"] = (f"Pass offset 0, then each next_offset, with max_results {low}, to page through every "
                            f"{unit} in {order}.")
-        elif not out.get("incomplete"):
+        elif not out.get("incomplete") and (low < len(items) or "next_offset" in out):
             out["next_offset"] = start + low
         room = self._room()
         why = (f"This entry's share of one reply ({room} characters at most) is {budget} characters"

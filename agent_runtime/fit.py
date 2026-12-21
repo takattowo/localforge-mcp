@@ -146,6 +146,34 @@ def _line_end(text, keep):
     return newline + 1 if newline >= 0 and newline + 1 >= keep // 2 else keep
 
 
+def cut_match(match, limit):
+    """A copy of one search match cut to about limit JSON characters: its context lines first, the farthest from the
+    match first, then its text to its head, marked as a long line is."""
+    match = dict(match)
+    before, after = list(match.get("before") or []), list(match.get("after") or [])
+
+    def trimmed():
+        out = dict(match)
+        if "before" in out:
+            out["before"] = before
+        if "after" in out:
+            out["after"] = after
+        return out
+    while (before or after) and size(trimmed()) > limit:
+        if len(before) > len(after):
+            before.pop(0)
+        else:
+            after.pop()
+    match = trimmed()
+    text = match.get("text")
+    if isinstance(text, str) and size(match) > limit:
+        own = LINE_CUT_END.search(text)
+        marker = own.group(0) if own else f"...[line cut: {len(text)} chars]"
+        body = text[:own.start()] if own else text
+        match["text"] = body[:head(body, max(0, limit - size({**match, "text": ""}) - chars(marker)))] + marker
+    return match
+
+
 def _cut(part, limit, save):
     """Cut one part to about limit JSON characters, in place; returns what the note says of it, or None.
 
@@ -188,7 +216,11 @@ def _cut(part, limit, save):
             for match in entry["matches"]:
                 cost = size(match) + (1 if taken else 0)
                 if used + cost > limit:
-                    break
+                    if out or taken:
+                        break
+                    # Not even the first match fits: its context, then its text, is cut so it does and paging goes on.
+                    match = cut_match(match, limit - used)
+                    cost = size(match)
                 taken.append(match)
                 used += cost
             if not taken:
@@ -201,6 +233,8 @@ def _cut(part, limit, save):
         node[key], node["match_count"], node["truncated"] = out, shown, True
         if "total_matches" not in node and "total_matches_at_least" not in node:
             node["total_matches"] = total
+        if shown == total:
+            return f"{where} (a match's lines cut to fit)"
         node.pop("next_offset", None)  # it would skip the matches cut here
         return (f"{where} ({shown} of {total} matches; page with offset 0, then each next_offset, "
                 f"and max_results {max(shown, 1)})")
