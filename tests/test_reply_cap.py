@@ -421,6 +421,38 @@ def test_direct_checkpoints_hold_the_entries_that_fit_and_offset_lists_on(tmp_pa
     assert seen == whole
 
 
+def test_next_offset_is_there_whenever_more_remains_past_a_page(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "d").mkdir()
+    names = sorted(f"f{n:02}.txt" for n in range(30))
+    for name in names:
+        (tmp_path / "d" / name).write_text("x")
+    for action in ("list", "read"):  # a read of a folder lists it
+        seen, offset = [], 0
+        while offset is not None:
+            value, _ = call(server, "filesystem", {"action": action, "path": "d", "limit": 7, "offset": offset})
+            seen, offset = seen + [entry["name"] for entry in value["entries"]], value.get("next_offset")
+        assert seen == names
+    body = "".join(f'{n}: 日本語 "é"\n' for n in range(400))
+    (tmp_path / "a.txt").write_bytes(body.encode())
+    for read in (lambda arguments: call(server, "filesystem", arguments)[0],
+                 lambda arguments: server.call("filesystem", arguments)):  # a direct call, and a nested one
+        got, offset = "", 0
+        while offset is not None:
+            value = read({"action": "read", "path": "a.txt", "max_bytes": 1001, "offset": offset})
+            got, offset = got + value["content"], value.get("next_offset")
+        assert got == body
+    for n in range(12):
+        server.call("filesystem", {"action": "write", "path": "c.txt", "content": str(n)})
+    whole = server.call("filesystem", {"action": "checkpoints", "path": "c.txt", "limit": 1000})["checkpoints"]
+    seen, offset = [], 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "checkpoints", "path": "c.txt", "limit": 5, "offset": offset})
+        seen, offset = seen + value["checkpoints"], value.get("next_offset")
+        assert "count the whole store" in value["note"]
+    assert seen == whole and len(whole) > 5
+
+
 def make_haystack(tmp_path, files=30, per_file=50):
     for n in range(files):
         (tmp_path / f"f{n:02}.txt").write_text("".join(f'needle {n} {k} "{"p" * 40}"\n' for k in range(per_file)))

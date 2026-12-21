@@ -1852,12 +1852,15 @@ class Capabilities:
                     except RuntimeFault:
                         return False
 
-                off = max(0, int(offset or 0))
-                entries = store.list(path=file, folder=folder, group=group, limit=off + max(1, min(int(limit), 1000)),
-                                     where=readable)[off:]
+                off, lim = max(0, int(offset or 0)), max(1, min(int(limit), 1000))
+                # One past the page, to tell whether more remain.
+                entries = store.list(path=file, folder=folder, group=group, limit=off + lim + 1, where=readable)[off:]
                 stats = store.stats()
-                return self._paged({"checkpoints": entries, "root": stats["root"], "entries": stats["entries"],
-                                    "bytes": stats["bytes"]}, "checkpoints", off)
+                result = {"checkpoints": entries[:lim], "root": stats["root"], "entries": stats["entries"],
+                          "bytes": stats["bytes"]}
+                if path is not None or group is not None:
+                    result["note"] = "entries and bytes count the whole store, not only the checkpoints listed."
+                return self._paged(result, "checkpoints", off, len(entries) > lim)
             if action == "restore":
                 if (checkpoint is None) == (group is None):
                     raise RuntimeFault("invalid_arguments", "restore takes checkpoint or group, not both or neither")
@@ -2080,6 +2083,11 @@ class Capabilities:
             truncated = len(data) > cap
             data = data[:cap]
             _refuse_binary(data, encoding, "read")
+            if truncated:
+                # The page ends after a whole character, so next_offset reads on from the next one.
+                decoder = codecs.getincrementaldecoder(codec)("replace")
+                decoder.decode(data)
+                data = data[:len(data) - len(decoder.getstate()[0])] or data
             content = data.decode(codec, "replace")
             if offset == 0:
                 content, _ = _split_bom(content)
@@ -2087,6 +2095,8 @@ class Capabilities:
             self.lsp.prefetch(target)
             result = {"path": str(target), "content": content, "offset": offset, "bytes_returned": len(data),
                       "size": target.stat().st_size, "truncated": truncated}
+            if truncated:
+                result["next_offset"] = offset + len(data)
             room = self._room()
             if room is not None and fit.size(result) > room - READ_REPLY_KEYS:
                 # A direct call: the bytes that fit, and where the next page starts.
@@ -2565,10 +2575,13 @@ class Capabilities:
             return int(expected_occurrences)
         return None if replace_all else 1
 
-    def _paged(self, result, key, offset):
-        """result with its result[key] entries cut to those that fit a direct call's reply, and next_offset."""
+    def _paged(self, result, key, offset, more=None):
+        """result with its result[key] entries cut to those that fit a direct call's reply, and next_offset whenever
+        entries remain after them (more: past the page itself; by default, from result's total)."""
         room = self._room()
         if room is None or fit.size(result) <= room - READ_REPLY_KEYS:
+            if more if more is not None else offset + len(result[key]) < result.get("total", 0):
+                result["next_offset"] = offset + len(result[key])
             return result
         budget, keep = room - READ_REPLY_KEYS - fit.size({**result, key: []}), 0
         for entry in result[key]:
