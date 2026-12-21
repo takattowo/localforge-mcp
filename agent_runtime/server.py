@@ -1170,6 +1170,33 @@ class Server:
         cap = int(self.cfg.max_reply_chars)
         return min(cap, int(self.cfg.max_result_bytes)) if cap else None
 
+    def _fit_bytes(self, prefix, value, text, room, saved, shape=None):
+        """(value, text, fits): a reply fitted by fit.py to room characters and, trying smaller rooms, to
+        max_result_bytes; fits is False when its bytes are still over. Cut parts are saved with prefix, and saved maps
+        each to its path ("" is the whole reply). shape(value, room) remakes a cut reply before it is measured."""
+        limit = int(self.cfg.max_result_bytes)
+
+        def spill(data, suffix):
+            return self.cap.spill(prefix, data, suffix, prune=False)
+        try:
+            tries = 0
+            while True:
+                # One saved map for every try, so a part cut again is saved once.
+                fitted, sent, cut = fit_reply(value, room, spill, text, saved)
+                if cut and shape:
+                    fitted = shape(fitted, room)
+                    sent = json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
+                size = len(sent.encode("utf-8", "surrogatepass"))
+                if size <= limit or tries == 3:
+                    return fitted, sent, size <= limit
+                # Up to 4 bytes a character: a room as much smaller as the bytes are over, the last try at
+                # limit // 4 characters, which always fit them.
+                room = limit // 4 if tries == 2 else max(limit // 4, len(sent) * limit // size - 64)
+                tries += 1
+        finally:
+            if saved:
+                self.cap.prune_spill()  # once a reply, however many parts it saved
+
     def _fit_result(self, name, value, text):
         """Keep a tool result under max_reply_chars (see fit.py) and max_result_bytes.
 
@@ -1184,23 +1211,9 @@ class Server:
         """
         room, saved = self._reply_room(), {}
         if room is not None:
-            limit, prefix = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut"
-
-            def spill(data, suffix):
-                return self.cap.spill(prefix, data, suffix, prune=False)
-            try:
-                for tries in range(4):
-                    # One saved map for every try, so a part cut again is saved once.
-                    fitted, sent, _ = fit_reply(value, room, spill, text, saved)
-                    size = len(sent.encode("utf-8", "surrogatepass"))
-                    if size <= limit:
-                        return fitted, sent
-                    # Up to 4 bytes a character: a room as much smaller as the bytes are over, the last try at
-                    # limit // 4 characters, which always fit them.
-                    room = limit // 4 if tries == 2 else max(limit // 4, len(sent) * limit // size - 64)
-            finally:
-                if saved:
-                    self.cap.prune_spill()  # once a reply, however many parts it saved
+            fitted, sent, fits = self._fit_bytes(f"{_bare_tool_name(name)}-cut", value, text, room, saved)
+            if fits:
+                return fitted, sent
             # Still over the bytes: the max_result_bytes preview below, which always holds them.
         limit = int(self.cfg.max_result_bytes)
         # surrogatepass: results can hold lone surrogates (Windows
@@ -1373,15 +1386,19 @@ class Server:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
 
     def _fault_text(self, fault):
-        """An error reply's text. Over the reply room its message is cut to a head and saved whole, as fit.py cuts any
-        string, and the reply keeps its {code, message} shape: fit's lead note is left out."""
-        text = json.dumps(fault, ensure_ascii=False)
-        room = self._reply_room()
-        if room is None or len(text) <= room:
+        """An error reply's text: as it is when it fits the reply room and max_result_bytes (max_result_bytes alone
+        with the cap off), else with its message cut to a head and saved whole, as fit.py cuts any string, and the
+        reply keeps its {code, message} shape: fit's lead note is left out."""
+        text, limit = json.dumps(fault, ensure_ascii=False), int(self.cfg.max_result_bytes)
+        room = self._reply_room() or limit
+        if len(text) <= room and len(text.encode("utf-8", "surrogatepass")) <= limit:
             return text
-        fitted, _, _ = fit_reply(fault, room, lambda data, suffix: self.cap.spill("error-cut", data, suffix), text)
-        fitted.pop("note", None)
-        return json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
+
+        def shape(fitted, room):
+            fitted.pop("note", None)
+            return fitted
+        compact = json.dumps(fault, ensure_ascii=False, separators=(",", ":"))
+        return self._fit_bytes("error-cut", fault, compact, room, {}, shape)[1]
 
     def run_stdio(self, out=None):
         """Serve newline-delimited JSON-RPC on stdio with concurrent tool calls.

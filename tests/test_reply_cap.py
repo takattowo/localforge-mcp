@@ -149,6 +149,31 @@ def test_an_error_reply_over_the_cap_keeps_its_shape_with_its_message_cut_and_sa
     assert is_error and text == json.dumps(value, ensure_ascii=False)  # a small one as it was, é unescaped
 
 
+def test_an_error_reply_is_held_to_the_relay_limit_in_bytes_too_with_the_cap_on_or_off(tmp_path):
+    server = make(tmp_path, max_result_bytes=30_000)
+    value, text, is_error = respond(server, "filesystem", {"action": "read", "path": "\U0001F600" * 30_000})
+    assert is_error and len(text) <= CAP and len(text.encode()) <= 30_000 and set(value) == {"code", "message"}
+    head, path, _ = rest_of(value["message"])
+    assert raw(path).startswith(head) and "\U0001F600" * 30_000 in raw(path)
+    server = make(tmp_path, max_reply_chars=0)
+    value, text, is_error = respond(server, "filesystem", {"action": "read", "path": "y" * 400_000})
+    assert is_error and len(text.encode()) <= 200_000 and set(value) == {"code", "message"}
+    head, path, _ = rest_of(value["message"])
+    assert raw(path).startswith(head) and "y" * 400_000 in raw(path)
+
+
+def test_an_error_reply_whose_compact_json_fits_is_sent_whole(tmp_path, monkeypatch):
+    from agent_runtime.errors import RuntimeFault
+    server = make(tmp_path)
+    message = "m" * (CAP - len('{"code":"x","message":""}'))  # 3 characters over with spaces after : and ,
+
+    def fails(arguments):
+        raise RuntimeFault("x", message)
+    monkeypatch.setattr(server, "_todo", fails)
+    value, text, is_error = respond(server, "todo", {"action": "get"})
+    assert is_error and value == {"code": "x", "message": message} and len(text) == CAP
+
+
 def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp_path):
     log = tmp_path / "calls.jsonl"
     server = make(tmp_path, call_log=str(log))
