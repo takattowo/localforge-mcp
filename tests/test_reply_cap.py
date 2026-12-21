@@ -207,6 +207,24 @@ def test_byte_reads_in_a_batch_are_cut_at_a_line_end_and_say_where_the_rest_star
         assert head + "".join(text + "\r\n" for text in rest) == body
 
 
+def test_byte_reads_at_an_offset_in_a_batch_say_where_the_file_goes_on_after_the_page(tmp_path):
+    server = make(tmp_path, max_file_read_bytes=100_000)
+    body = "".join(f"{n}: {'z' * 60}\n" for n in range(1, 5300))
+    (tmp_path / "a.txt").write_bytes(body.encode())
+    value, _ = call(server, "batch", {"calls": [
+        {"tool": "filesystem", "arguments": {"action": "read", "path": "a.txt", "full": True, "offset": 50}}] * 2})
+    for entry in value["results"]:
+        got = entry["result"]
+        head, path, _ = rest_of(got["content"])
+        assert raw(path) == body[50:100_050] and body[50:].startswith(head)
+        assert got["next_offset"] == 100_050 and "filesystem read offset 100050 (next_offset)" in got["content"]
+        whole, offset = raw(path), got["next_offset"]
+        while offset is not None:
+            page, _ = call(server, "filesystem", {"action": "read", "path": "a.txt", "full": True, "offset": offset})
+            whole, offset = whole + page["content"], page.get("next_offset")
+        assert whole == body[50:]
+
+
 def test_searches_in_a_batch_keep_the_matches_that_fit_and_say_how_to_page_them_all(tmp_path):
     server = make(tmp_path)
     for n in range(30):

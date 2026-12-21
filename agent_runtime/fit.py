@@ -222,8 +222,11 @@ def _cut(part, limit, spill, saved):
     node[key] = text[:keep] + _rest_marker(path, line, len(text[:keep].encode("utf-8", "replace")), keep, len(text))
     if kind == "bytes":
         node["truncated"] = True
-        for stale in ("bytes_returned", "next_offset"):
-            node.pop(stale, None)
+        # The page this part was ends where the file goes on; bytes_returned no longer says what is shown.
+        end = node["offset"] + node.pop("bytes_returned")
+        if isinstance(node.get("size"), int) and end < node["size"]:
+            node["next_offset"] = end
+            node[key] += f"\n...[the file goes on after this page: filesystem read offset {end} (next_offset)]"
         if node.get("offset") == 0:
             node[key] += f"\n...[the file's own rest: filesystem read line_start {line}]"
     return f"{where} (whole in the file its marker names)"
