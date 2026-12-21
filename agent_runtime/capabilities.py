@@ -1795,7 +1795,7 @@ class Capabilities:
             self._noted(out, self._partial_note(unsaved, out["checkpoint_files"], out.get("checkpoint_group")))
         return ids
 
-    def _checkpoint_call(self, action, path, checkpoint, group, limit, cwd):
+    def _checkpoint_call(self, action, path, checkpoint, group, limit, cwd, offset=0):
         """filesystem checkpoints (list), restore (checkpoint or group) and undo (path)."""
         work_dir = self._call_cwd(cwd)
         self.policy.authorize_path(action)
@@ -1821,10 +1821,12 @@ class Capabilities:
                     except RuntimeFault:
                         return False
 
-                entries = store.list(path=file, folder=folder, group=group, limit=max(1, min(int(limit), 1000)),
-                                     where=readable)
+                off = max(0, int(offset or 0))
+                entries = store.list(path=file, folder=folder, group=group, limit=off + max(1, min(int(limit), 1000)),
+                                     where=readable)[off:]
                 stats = store.stats()
-                return {"checkpoints": entries, "root": stats["root"], "entries": stats["entries"], "bytes": stats["bytes"]}
+                return self._paged({"checkpoints": entries, "root": stats["root"], "entries": stats["entries"],
+                                    "bytes": stats["bytes"]}, "checkpoints", off)
             if action == "restore":
                 if (checkpoint is None) == (group is None):
                     raise RuntimeFault("invalid_arguments", "restore takes checkpoint or group, not both or neither")
@@ -1935,7 +1937,7 @@ class Capabilities:
                    limit=200, glob=None, include_hidden=False, patch=None, overwrite=False, replace_all=False, cwd=None,
                    pages=None, max_chars=None, checkpoint=None, group=None, full=False):
         if action in ("checkpoints", "restore", "undo"):
-            return self._checkpoint_call(action, path, checkpoint, group, limit, cwd)
+            return self._checkpoint_call(action, path, checkpoint, group, limit, cwd, offset)
         path = "." if path is None else path
         work_dir = self._call_cwd(cwd)
         if action == "copy":
@@ -1995,9 +1997,9 @@ class Capabilities:
         if action == "read":
             if target.is_dir():
                 # Like CLI agents: reading a folder lists it, as list does.
-                return self._noted({**self._list_dir(target, limit, offset, glob, include_hidden),
-                                    "note": f"{target} is a directory, so its entries are listed, as by action list."},
-                                   note)
+                return self._noted(self._paged({**self._list_dir(target, limit, offset, glob, include_hidden),
+                                                "note": f"{target} is a directory, so its entries are listed, as by action list."},
+                                               "entries", max(0, int(offset))), note)
             if not target.is_file():
                 raise RuntimeFault("not_file", f"Not a file: {target}")
             try:
@@ -2069,7 +2071,8 @@ class Capabilities:
         if action == "list":
             if not target.is_dir():
                 raise RuntimeFault("not_directory", f"Not a directory: {target}")
-            return self._noted(self._list_dir(target, limit, offset, glob, include_hidden), note)
+            return self._noted(self._paged(self._list_dir(target, limit, offset, glob, include_hidden), "entries",
+                                           max(0, int(offset))), note)
         if action == "stat":
             try:
                 stat = target.stat()
@@ -2531,6 +2534,23 @@ class Capabilities:
             return int(expected_occurrences)
         return None if replace_all else 1
 
+    def _paged(self, result, key, offset):
+        """result with its result[key] entries cut to those that fit a direct call's reply, and next_offset."""
+        room = self._room()
+        if room is None or fit.size(result) <= room - READ_REPLY_KEYS:
+            return result
+        budget, keep = room - READ_REPLY_KEYS - fit.size({**result, key: []}), 0
+        for entry in result[key]:
+            budget -= fit.size(entry) + 1
+            if budget < 0:
+                break
+            keep += 1
+        keep = max(keep, 1)
+        result[key] = result[key][:keep]
+        result.update(truncated=True, next_offset=offset + keep)
+        return self._noted(result, f"One reply holds at most {room} characters, so this page has {keep} entries: "
+                                   f"pass offset {offset + keep} (next_offset) for the rest.")
+
     @staticmethod
     def _list_dir(target, limit, offset, glob, include_hidden):
         lim = max(1, min(int(limit), 1000))
@@ -2617,6 +2637,10 @@ class Capabilities:
             raise RuntimeFault("invalid_arguments", "line_start and line_end are for text files; use pages for documents")
         if max_chars is not None and int(max_chars) < documents.MIN_CHARS:  # 0 too, not the default
             raise RuntimeFault("invalid_arguments", f"max_chars must be at least {documents.MIN_CHARS}")
+        # max_read_chars may be as low as 64; a document needs room for a page marker.
+        cap = max(documents.MIN_CHARS, int(self.cfg.max_read_chars))
+        wanted = min(int(max_chars), cap) if max_chars is not None else cap
+        room, lowered, result, r = self._room(), False, {}, {}
         try:
             size = target.stat().st_size
             if kind == "pdf" and size > MAX_PDF_BYTES:
@@ -2624,17 +2648,22 @@ class Capabilities:
                                                              "too big to read as a PDF")
             if kind == "pdf":
                 logging.getLogger("pypdf").setLevel(logging.ERROR)  # pypdf warns about harmless quirks in many PDFs
-            # max_read_chars may be as low as 64; a document needs room for a page marker.
-            cap = max(documents.MIN_CHARS, int(self.cfg.max_read_chars))
-            r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0),
-                                  max_chars=min(int(max_chars), cap) if max_chars is not None else cap)
+            for attempt in range(4):
+                r = documents.extract(str(target), kind, pages=pages, offset=int(offset or 0), max_chars=wanted)
+                result = {"path": str(target), "content": r["text"], "format": r["format"], "pages": r["pages"],
+                          "pages_total": r["pages_total"], "truncated": r["truncated"], "size": size}
+                result.update({key: r[key] for key in ("next_page", "next_offset") if key in r})
+                over = 0 if room is None else fit.size(result) - (room - READ_REPLY_KEYS)
+                if over <= 0 or wanted <= documents.MIN_CHARS or attempt == 3:
+                    break
+                # A direct call: fewer characters, until the reply fits (each one takes at least one in JSON).
+                wanted, lowered = max(documents.MIN_CHARS, min(wanted, len(r["text"])) - over - 50), True
         except OSError as e:
             _fs_error("read", target, e)
-        result = {"path": str(target), "content": r["text"], "format": r["format"], "pages": r["pages"],
-                  "pages_total": r["pages_total"], "truncated": r["truncated"], "size": size}
-        result.update({key: r[key] for key in ("next_page", "next_offset") if key in r})
-        if r["notes"]:
-            result["note"] = " ".join(r["notes"])
+        notes = r["notes"] + ([f"One reply holds at most {room} characters, so this read returns at most {wanted} "
+                               "(max_chars); next_page continues."] if lowered and r["truncated"] else [])
+        if notes:
+            result["note"] = " ".join(notes)
         return result
 
     def _read_image(self, target):

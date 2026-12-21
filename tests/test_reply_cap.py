@@ -216,3 +216,51 @@ def test_a_direct_byte_read_returns_what_fits_and_next_offset_reads_on_to_the_ex
         offset = value["next_offset"]
     assert "".join(pages) == body and len(pages) > 2
     assert all(page.endswith(newline) for page in pages)
+
+
+def test_a_direct_document_read_lowers_max_chars_to_fit_and_next_page_reads_on(tmp_path):
+    from test_documents import make_docx, wp
+    server = make(tmp_path)
+    docx = make_docx(tmp_path, "".join(wp(f'para {n} "q" \\ ' + "w" * 1500, before=n > 0) for n in range(40)))
+    texts, pages, offset = [], "1-", None
+    while pages:
+        value, _ = call(server, "filesystem", {"action": "read", "path": docx, "pages": pages,
+                                               **({"offset": offset} if offset else {})})
+        assert not value.get("note", "").startswith("Cut to fit")
+        texts.append(value["content"])
+        pages = None
+        if "next_page" in value:
+            offset = value.get("next_offset")
+            pages = str(value["next_page"]) if offset else f"{value['next_page']}-"
+    text = "".join(texts)
+    assert re.findall(r'para (\d+) "q"', text) == [str(n) for n in range(40)] and text.count("w") == 40 * 1500
+    assert len(texts) > 2
+
+
+def test_a_direct_list_holds_the_entries_that_fit_and_next_offset_lists_on(tmp_path):
+    server = make(tmp_path)
+    (tmp_path / "d").mkdir()
+    names = sorted(f"file-{n:03}-{'n' * 60}.txt" for n in range(400))
+    for name in names:
+        (tmp_path / "d" / name).write_text("x")
+    seen, offset = [], 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "list", "path": "d", "limit": 1000, "offset": offset})
+        seen += [entry["name"] for entry in value["entries"]]
+        offset = value.get("next_offset")
+    assert seen == names
+
+
+def test_direct_checkpoints_hold_the_entries_that_fit_and_offset_lists_on(tmp_path):
+    server = make(tmp_path)
+    for n in range(150):
+        server.call("filesystem", {"action": "write", "path": f"c{n:03}-{'k' * 40}.txt", "content": "x"})
+    whole = server.call("filesystem", {"action": "checkpoints", "limit": 1000})["checkpoints"]
+    assert len(whole) == 150
+    seen, offset = [], 0
+    while offset is not None:
+        value, _ = call(server, "filesystem", {"action": "checkpoints", "limit": 1000, "offset": offset})
+        seen += value["checkpoints"]
+        offset = value.get("next_offset")
+        assert offset is None or "next_offset" in value["note"]
+    assert seen == whole
