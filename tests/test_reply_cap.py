@@ -583,8 +583,27 @@ def test_cuts_still_fit_when_nothing_can_be_saved(tmp_path):
     server.call("todo", {"action": "add", "title": "s" * 40_000})
     value, _ = call(server, "todo", {"action": "get"})
     assert value["todos"][0]["title"].endswith("characters shown; saving the whole text failed]")
+    assert "whole in the file" not in value["note"] and "(saving it whole failed)" in value["note"]
     value, _ = call(server, "execute", {"command": [sys.executable, "-c", OUT_SCRIPT]})
     assert value["stdout_truncated"] and "stdout_path" not in value
+    server.call("todo", {"action": "clear"})
+    for n in range(3000):
+        server.call("todo", {"action": "add", "title": f"t{n}"})
+    value, text = call(server, "todo", {"action": "get"})
+    assert value["result_path"] is None and "is in result_path" not in text
+    assert "saving the whole reply failed" in value["note"] and value["todos"][-1].endswith("saving the whole reply failed]")
+    from agent_runtime import fit
+
+    def broken(text, suffix):
+        raise OSError("no room")
+    out, _, _ = fit.fit(["x" * 30_000], CAP, broken)
+    assert out["result_path"] is None and out["note"].endswith("saving the whole reply failed.")
+
+
+def test_a_part_name_too_long_to_list_leaves_no_empty_list_in_the_note():
+    from agent_runtime import fit
+    out, _, _ = fit.fit({"k" * 700: "x" * 30_000, "b": "y" * 30_000}, CAP, lambda text, suffix: "saved.txt")
+    assert out["note"] == "Cut to fit one reply (19500 characters at most): 2 more."
 
 
 def test_fitting_a_megabyte_read_or_a_big_multi_search_takes_well_under_a_second(tmp_path):

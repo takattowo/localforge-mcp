@@ -229,19 +229,24 @@ def _cut(part, limit, spill, saved):
             node[key] += f"\n...[the file goes on after this page: filesystem read offset {end} (next_offset)]"
         if node.get("offset") == 0:
             node[key] += f"\n...[the file's own rest: filesystem read line_start {line}]"
-    return f"{where} (whole in the file its marker names)"
+    return f"{where} (whole in the file its marker names)" if path else f"{where} (saving it whole failed)"
 
 
-def _lead(phrases, room, cut_lists=False):
+def _whole(path):
+    # Where the whole reply is, for notes and markers.
+    return "the whole reply is in result_path" if path else "saving the whole reply failed"
+
+
+def _lead(phrases, room, cut_lists=False, path=None):
     listed, shown = "", 0
     for phrase in phrases:
         if len(listed) + len(phrase) > NOTE_PARTS_CHARS:
             break
         listed, shown = f"{listed}; {phrase}" if listed else phrase, shown + 1
     if shown < len(phrases):
-        listed += f"; {len(phrases) - shown} more"
+        listed += ("; " if listed else "") + f"{len(phrases) - shown} more"
     if cut_lists:
-        listed += ("; " if listed else "") + "long lists to their first items (the whole reply is in result_path)"
+        listed += ("; " if listed else "") + f"long lists to their first items ({_whole(path)})"
     return LEAD.format(room=room) + listed + "."
 
 
@@ -252,14 +257,14 @@ def _noted(value, note, extra=None):
     return {"note": note, **(extra or {}), **{key: item for key, item in value.items() if key != "note"}}
 
 
-def _cut_lists(node, items):
+def _cut_lists(node, items, path):
     """node with every list cut to its first items entries and a marker; lists under kept keys stay whole."""
     if isinstance(node, dict):
-        return {key: item if _kept(key) else _cut_lists(item, items) for key, item in node.items()}
+        return {key: item if _kept(key) else _cut_lists(item, items, path) for key, item in node.items()}
     if isinstance(node, list):
-        kept = [_cut_lists(item, items) for item in node[:items]]
+        kept = [_cut_lists(item, items, path) for item in node[:items]]
         if len(node) > items:
-            kept.append(f"...[cut: showing {items} of {len(node)} items; the whole reply is in result_path]")
+            kept.append(f"...[cut: showing {items} of {len(node)} items; {_whole(path)}]")
         return kept
     return node
 
@@ -293,10 +298,10 @@ def fit(value, room, spill, text=None, saved=None):
         budget -= len(sent) - room + 100
     # Still over: many small items. The whole reply is saved, and lists keep the most first items that fit.
     path = _save(spill, saved, "", json.dumps(whole, ensure_ascii=False, indent=1), ".json")
-    note = _lead(phrases, room, cut_lists=True)
+    note = _lead(phrases, room, cut_lists=True, path=path)
 
     def listed(items):
-        cut = _noted(_cut_lists(work, items), note, {"result_path": path})
+        cut = _noted(_cut_lists(work, items, path), note, {"result_path": path})
         return cut, json.dumps(cut, ensure_ascii=False, separators=(",", ":"))
     low, high = 0, _longest(work)
     while low < high:
@@ -322,7 +327,7 @@ def _longest(node):
 
 def _preview(text, room, path):
     """The last resort: the start of the reply's JSON, and the path the whole reply is saved at."""
-    out = {"note": LEAD.format(room=room) + "this is the start of its JSON; the whole reply is in result_path.",
+    out = {"note": LEAD.format(room=room) + f"this is the start of its JSON; {_whole(path)}.",
            "result_path": path, "preview": ""}
     out["preview"] = text[:head(text, room - size(out) - 2)]
     return out, json.dumps(out, ensure_ascii=False, separators=(",", ":")), True
