@@ -900,7 +900,9 @@ class Server:
     def _flush_log(self, **sent):
         entry, self._request.log = getattr(self._request, "log", None), None
         if entry is not None:
-            self._write_log({**entry, **sent})
+            # cut and sent go before error, in the order README lists the keys.
+            error = {"error": entry.pop("error")} if "error" in entry else {}
+            self._write_log({**entry, **sent, **error})
 
     def _write_log(self, entry):
         try:
@@ -1303,9 +1305,13 @@ class Server:
             # byte costs tokens. structuredContent repeats the whole
             # result; Quick showed both copies on failed calls, so it
             # is opt-in.
-            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-            value, sent = self._fit_result(params["name"], value, text)
-            self._flush_log(**({"cut": True, "sent": len(sent)} if sent != text else {}))
+            text = sent = ""
+            try:
+                text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                value, sent = self._fit_result(params["name"], value, text)
+            finally:
+                # Also when the dump or the fit fails, so the call still has its line.
+                self._flush_log(**({"cut": True, "sent": len(sent)} if sent and sent != text else {}))
             result = {"content": [{"type": "text", "text": sent}]}
             # filesystem read gives one image, mcp call a list.
             for image in images if isinstance(images, list) else [images] if images else []:

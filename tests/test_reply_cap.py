@@ -161,6 +161,28 @@ def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp
     assert "cut" not in whole and "sent" not in whole
 
 
+def test_the_call_log_line_puts_cut_and_sent_before_the_error_and_marks_the_relay_preview_too(tmp_path):
+    log = tmp_path / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log), call_log_errors=True, max_reply_chars=0, max_result_bytes=5000)
+    script = "import sys; sys.stdout.write('v' * 30000); sys.exit(3)"
+    _, text = call(server, "execute", {"command": [sys.executable, "-c", script]})
+    line = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert list(line)[-4:] == ["chars", "cut", "sent", "error"] and line["sent"] == len(text)
+
+
+def test_the_call_log_line_is_written_when_fitting_the_reply_fails(tmp_path, monkeypatch):
+    log = tmp_path / "calls.jsonl"
+    server = make(tmp_path, call_log=str(log))
+
+    def broken(*args):
+        raise RuntimeError("fit broke")
+    monkeypatch.setattr(server, "_fit_result", broken)
+    reply = server.respond(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                       "params": {"name": "todo", "arguments": {"action": "get"}}}))
+    assert reply is not None and reply["error"]["code"] == -32603
+    assert [json.loads(line)["tool"] for line in log.read_text(encoding="utf-8").splitlines()] == ["todo"]
+
+
 def test_a_part_cut_again_for_the_byte_limit_is_saved_once(tmp_path):
     server = make(tmp_path, max_result_bytes=30_000)
     server.call("todo", {"action": "add", "title": "日本語" * 7000})
