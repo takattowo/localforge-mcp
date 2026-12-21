@@ -32,6 +32,8 @@ KEEP_KEYS = {"cwd", "note", "hint", "notes", "label", "tool", "error_type", "rea
 CURSORS = ("next_line", "next_offset", "next_page", "next_after")
 # The lists a paged reply holds its page in: list and checkpoints entries, search results and counts.
 PAGE_LISTS = ("entries", "checkpoints", "results", "counts")
+# Where a reply holds data a program or an mcp server returned, which is no LocalForge page.
+FOREIGN = ("value", "structuredContent")
 BIG = 10 ** 12  # stands in for a line or byte number when sizing a marker
 # Most files one reply saves (cut parts and the whole reply); past that a cut part says it is in the whole reply.
 MAX_SAVES = 32
@@ -309,19 +311,21 @@ def _noted(value, note, extra=None):
     return {"note": note, **(extra or {}), **{key: item for key, item in value.items() if key != "note"}}
 
 
-def _cut_lists(node, items, path):
+def _cut_lists(node, items, path, own=True):
     """node with every list cut to its first items entries and a marker; lists under kept keys stay whole. A page
     (a reply with its offset) whose list is cut, or a list inside it (one file's matches), goes on after the items
-    kept: next_offset is set to them, also on a last page, and never past an item the cut left out."""
+    kept: next_offset is set to them, also on a last page, and never past an item the cut left out. Data under
+    FOREIGN keys keeps the keys it had."""
     if isinstance(node, dict):
-        out = {key: item if _kept(key) else _cut_lists(item, items, path) for key, item in node.items()}
+        out = {key: item if _kept(key) else _cut_lists(item, items, path, own and key not in FOREIGN)
+               for key, item in node.items()}
         start, cursor = node.get("offset"), node.get("next_offset")
-        if isinstance(start, int) and any(isinstance(node.get(key), list) and _longest(node[key]) > items
-                                          for key in PAGE_LISTS):
+        if own and isinstance(start, int) and any(isinstance(node.get(key), list) and _longest(node[key]) > items
+                                                  for key in PAGE_LISTS):
             out["next_offset"] = min(cursor, start + items) if isinstance(cursor, int) else start + items
         return out
     if isinstance(node, list):
-        kept = [_cut_lists(item, items, path) for item in node[:items]]
+        kept = [_cut_lists(item, items, path, own) for item in node[:items]]
         if len(node) > items:
             kept.append(f"...[cut: showing {items} of {len(node)} items; {_whole(path)}]")
         return kept

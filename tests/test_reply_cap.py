@@ -853,9 +853,10 @@ def test_a_paged_list_cut_to_its_first_items_by_the_final_fit_goes_on_after_them
     assert cut and seen == names
 
 
-def test_a_byte_read_goes_on_when_the_file_says_it_is_smaller_than_it_is(tmp_path, monkeypatch):
+@pytest.mark.parametrize("body,max_bytes", [("".join(f"line {n}\n" for n in range(300)).encode(), 100),
+                                            ("\U0001F600日".encode(), 1)])  # a page that takes every byte it needs
+def test_a_byte_read_goes_on_when_the_file_says_it_is_smaller_than_it_is(tmp_path, monkeypatch, body, max_bytes):
     # Some files hold more than their size says (procfs, FUSE, a share's cached size): what the read found counts too.
-    body = "".join(f"line {n}\n" for n in range(300)).encode()
     (tmp_path / "a.txt").write_bytes(body)
     real = Path.stat
 
@@ -869,8 +870,8 @@ def test_a_byte_read_goes_on_when_the_file_says_it_is_smaller_than_it_is(tmp_pat
                         if self.name == "a.txt" else real(self, *args, **kwargs))
     server, whole, offset = make(tmp_path), b"", 0
     while offset is not None:
-        value, _ = call(server, "filesystem", {"action": "read", "path": str(tmp_path / "a.txt"), "max_bytes": 100,
-                                               "offset": offset})
+        value, _ = call(server, "filesystem", {"action": "read", "path": str(tmp_path / "a.txt"),
+                                               "max_bytes": max_bytes, "offset": offset})
         whole, offset = whole + value["content"].encode(), value.get("next_offset")
     assert whole == body
 
@@ -882,6 +883,18 @@ def test_a_page_whose_nested_list_the_fit_cuts_to_its_first_items_goes_on_after_
     out, text, cut = fit.fit(page, 2000, lambda data, suffix: str(tmp_path / "whole.json"))
     kept = [match for match in out["results"][0]["matches"] if isinstance(match, dict)]
     assert cut and len(text) <= 2000 and kept and out["next_offset"] == 40 + len(kept)
+
+
+def test_a_list_cut_in_data_a_program_or_mcp_server_returned_gets_no_cursor(tmp_path):
+    # Only LocalForge's own pages get a cursor: what a program or an mcp server returned keeps the keys it had.
+    from agent_runtime import fit
+    rows = [{"n": n} for n in range(3000)]
+    for reply in ({"ok": True, "value": {"offset": 5, "results": rows}},
+                  {"success": True, "value": {"offset": 5, "results": rows, "next_offset": "tok"}},
+                  {"success": True, "structuredContent": {"offset": 5, "entries": rows}}):
+        out, text, cut = fit.fit(reply, 2000, lambda data, suffix: str(tmp_path / "whole.json"))
+        key = "value" if "value" in reply else "structuredContent"
+        assert cut and len(text) <= 2000 and out[key].get("next_offset") == reply[key].get("next_offset")
 
 
 def test_a_byte_read_past_what_the_file_holds_ends_even_when_its_size_says_more(tmp_path, monkeypatch):

@@ -2081,7 +2081,8 @@ class Capabilities:
             with target.open("rb") as handle:
                 codec = _file_codec(encoding, handle.read(4))
                 handle.seek(offset)
-                data = handle.read(cap + 3)  # up to 3 bytes more end a character the page would hold only part of
+                # Up to 3 bytes more end a character the page would hold only part of; one more says the file goes on.
+                data = handle.read(cap + 4)
             end = min(len(data), cap)
             if len(data) > cap:
                 # The page ends after a whole character, so next_offset reads on from the next one; a page that would
