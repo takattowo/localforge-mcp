@@ -1185,15 +1185,21 @@ class Server:
         room = self._reply_room()
         if room is not None:
             limit, prefix, saved = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut", {}
-            for _ in range(4):
-                # One saved map for every try, so a part cut again is saved once.
-                fitted, sent, _ = fit_reply(value, room, lambda data, suffix: self.cap.spill(prefix, data, suffix), text,
-                                            saved)
-                size = len(sent.encode("utf-8", "surrogatepass"))
-                if size <= limit:
-                    return fitted, sent
-                # Up to 4 bytes a character: a smaller room until the bytes fit too.
-                room = max(MIN_REPLY_CHARS // 2, room * limit // size - 64)
+
+            def spill(data, suffix):
+                return self.cap.spill(prefix, data, suffix, prune=False)
+            try:
+                for _ in range(4):
+                    # One saved map for every try, so a part cut again is saved once.
+                    fitted, sent, _ = fit_reply(value, room, spill, text, saved)
+                    size = len(sent.encode("utf-8", "surrogatepass"))
+                    if size <= limit:
+                        return fitted, sent
+                    # Up to 4 bytes a character: a smaller room until the bytes fit too.
+                    room = max(MIN_REPLY_CHARS // 2, room * limit // size - 64)
+            finally:
+                if saved:
+                    self.cap.prune_spill()  # once a reply, however many parts it saved
             # Still over the bytes: the max_result_bytes preview below, which always holds them.
         limit = int(self.cfg.max_result_bytes)
         # surrogatepass: results can hold lone surrogates (Windows

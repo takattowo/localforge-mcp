@@ -3964,12 +3964,13 @@ class Capabilities:
             with contextlib.suppress(OSError):
                 proc.stdin.close()
 
-    def spill(self, prefix, text, suffix=".log"):
+    def spill(self, prefix, text, suffix=".log", prune=True):
         """Save text to the spill folder and return the file path.
 
         Only the newest SPILL_KEEP spill files are kept, so the folder
-        stays bounded over long sessions. Raises OSError when there is
-        no usable spill folder.
+        stays bounded over long sessions; prune=False leaves that to one
+        prune_spill call, as a reply that saves several cut parts makes.
+        Raises OSError when there is no usable spill folder.
         """
         if self.spill_dir is None:
             raise OSError("no usable spill_dir")
@@ -3978,6 +3979,14 @@ class Capabilities:
             # "replace": a lone surrogate (possible in Windows file
             # names) has no UTF-8 encoding.
             handle.write(text.encode("utf-8", "replace"))
+        if prune:
+            self.prune_spill()
+        return name
+
+    def prune_spill(self):
+        """Delete all but the newest SPILL_KEEP spill files."""
+        if self.spill_dir is None:
+            return
         # Prune only our own files, and skip any that fail (locked by
         # a reader, or already pruned by a concurrent call).
         saved = []
@@ -3993,7 +4002,6 @@ class Capabilities:
                 os.unlink(old)
             except OSError:
                 continue
-        return name
 
     def _inline_output(self, stream, text, chars=None):
         """Clip command output for the reply, saving it whole when cut.

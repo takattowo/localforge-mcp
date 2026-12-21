@@ -236,6 +236,18 @@ def test_many_small_items_keep_the_first_ones_and_the_whole_reply_is_saved(tmp_p
     assert "long lists to their first items" in value["note"]
 
 
+def test_many_cut_parts_save_a_bounded_number_of_files_and_fit_quickly(tmp_path):
+    server = make(tmp_path)
+    for n in range(500):
+        server.call("todo", {"action": "add", "title": f"{n} " + "t" * 1000})
+    started = time.perf_counter()
+    value, text = call(server, "todo", {"action": "get"})
+    assert time.perf_counter() - started < 1
+    assert len(list(Path(server.cap.spill_dir).glob("lf-*"))) <= 33
+    whole = json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))
+    assert [todo["title"] for todo in whole["todos"]] == [f"{n} " + "t" * 1000 for n in range(500)]
+
+
 def test_line_reads_in_a_batch_are_cut_at_a_line_end_and_next_line_reads_the_rest(tmp_path):
     server = make(tmp_path)
     lines = [f'{n}: "q" \\ {"y" * (n % 40)}' for n in range(1, 3001)]

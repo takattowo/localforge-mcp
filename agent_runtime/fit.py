@@ -29,6 +29,9 @@ STREAM_CUT = re.compile(r"\n\.\.\.\[\d+ bytes cut\]\.\.\.\n")
 KEEP_KEYS = {"cwd", "note", "hint", "notes", "label", "tool", "error_type", "reason"}
 CURSORS = ("next_line", "next_offset", "next_page", "next_after")
 BIG = 10 ** 12  # stands in for a line or byte number when sizing a marker
+# Most files one reply saves (cut parts and the whole reply); past that a cut part says it is in the whole reply.
+MAX_SAVES = 32
+WHOLE = "result_path"
 
 
 def size(value):
@@ -122,19 +125,18 @@ def level(sizes, excess):
     return low
 
 
-def _save(spill, saved, where, text, suffix):
-    # Once per part, however many tries fit takes.
-    if where not in saved:
-        try:
-            saved[where] = spill(text, suffix)
-        except OSError:
-            saved[where] = None
-    return saved[where]
+def _spilled(spill, text, suffix):
+    try:
+        return spill(text, suffix)
+    except OSError:
+        return None
 
 
 def _rest_marker(path, line, byte, keep, total):
     if path is None:
         return f"...[cut: {keep} of {total} characters shown; saving the whole text failed]"
+    if path == WHOLE:
+        return f"...[cut: {keep} of {total} characters shown; the whole reply is in result_path]"
     return f"...[cut: whole in {path}, rest from line {line} (byte {byte})]"
 
 
@@ -144,8 +146,11 @@ def _line_end(text, keep):
     return newline + 1 if newline >= 0 and newline + 1 >= keep // 2 else keep
 
 
-def _cut(part, limit, spill, saved):
-    """Cut one part to about limit JSON characters, in place; returns what the note says of it, or None."""
+def _cut(part, limit, save):
+    """Cut one part to about limit JSON characters, in place; returns what the note says of it, or None.
+
+    save(where, text, suffix) saves a cut part's whole text: its path, WHOLE, or None when saving failed.
+    """
     kind, node, key, where, _ = part
     text = node[key]
     if kind == "lines":
@@ -201,11 +206,14 @@ def _cut(part, limit, spill, saved):
                 f"and max_results {max(shown, 1)})")
     if kind == "stream":
         named = f"{key}_path"
-        path = node.get(named) if isinstance(node.get(named), str) else _save(spill, saved, where, text, ".log")
-        if path:
+        path = node.get(named) if isinstance(node.get(named), str) else save(where, text, ".log")
+        if path and path != WHOLE:
             node[named] = path
-        marker = "\n...[{} characters cut: whole in " + (named if path else "no file, saving it failed") + \
-                 ", rest from line {}]...\n"
+        if path == WHOLE:
+            marker = "\n...[{} characters cut: the whole reply is in result_path]...\n"
+        else:
+            marker = "\n...[{} characters cut: whole in " + (named if path else "no file, saving it failed") + \
+                     ", rest from line {}]...\n"
         budget = max(0, limit - chars(marker.format(BIG, BIG)))
         own = STREAM_CUT.search(text)
         first = head(text, budget // 4)
@@ -215,8 +223,9 @@ def _cut(part, limit, spill, saved):
         node[key] = text[:first] + marker.format(last - first, text.count("\n", 0, first) + 1) + text[last:]
         if f"{key}_truncated" in node:
             node[f"{key}_truncated"] = True
-        return f"{where} (head and tail; whole in {named})" if path else f"{where} (head and tail)"
-    path = _save(spill, saved, where, text, ".txt")
+        return f"{where} (head and tail; whole in {WHOLE if path == WHOLE else named})" if path else \
+            f"{where} (head and tail)"
+    path = save(where, text, ".txt")
     keep = _line_end(text, head(text, max(0, limit - chars(_rest_marker(path, BIG, BIG, BIG, BIG)))))
     line = text.count("\n", 0, keep) + 1
     node[key] = text[:keep] + _rest_marker(path, line, len(text[:keep].encode("utf-8", "replace")), keep, len(text))
@@ -229,7 +238,8 @@ def _cut(part, limit, spill, saved):
             node[key] += f"\n...[the file goes on after this page: filesystem read offset {end} (next_offset)]"
         if node.get("offset") == 0:
             node[key] += f"\n...[the file's own rest: filesystem read line_start {line}]"
-    return f"{where} (whole in the file its marker names)" if path else f"{where} (saving it whole failed)"
+    told = {None: "saving it whole failed", WHOLE: "whole in result_path"}.get(path, "whole in the file its marker names")
+    return f"{where} ({told})"
 
 
 def _whole(path):
@@ -280,16 +290,29 @@ def fit(value, room, spill, text=None, saved=None):
         return value, text, False
     saved = {} if saved is None else saved
     whole = json.loads(text)
+
+    def whole_path():
+        # The whole reply, saved once: result_path.
+        if "" not in saved:
+            saved[""] = _spilled(spill, json.dumps(whole, ensure_ascii=False, indent=1), ".json")
+        return saved[""]
+
+    def save(where, part, suffix):
+        # Each cut part once, however many tries; past MAX_SAVES files, WHOLE: the part is in the whole reply.
+        if where not in saved:
+            saved[where] = ((WHOLE if whole_path() else None) if len(saved) >= MAX_SAVES
+                            else _spilled(spill, part, suffix))
+        return saved[where]
     if not isinstance(whole, dict):
-        return _preview(text, room, _save(spill, saved, "", json.dumps(whole, ensure_ascii=False, indent=1), ".json"))
+        return _preview(text, room, whole_path())
     sizes = [part[4] for part in _parts(json.loads(text), "", [])]
     budget, work, phrases = room - NOTE_ROOM, whole, []
     for _ in range(8):
         level_at = max(MIN_PART, level(sizes, len(text) - budget))
         work = json.loads(text)
         phrases = [phrase for part in _parts(work, "", []) if part[4] > level_at
-                   for phrase in [_cut(part, level_at, spill, saved)] if phrase]
-        out = _noted(work, _lead(phrases, room))
+                   for phrase in [_cut(part, level_at, save)] if phrase]
+        out = _noted(work, _lead(phrases, room), {"result_path": saved[""]} if WHOLE in saved.values() else None)
         sent = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
         if len(sent) <= room:
             return out, sent, True
@@ -297,7 +320,7 @@ def fit(value, room, spill, text=None, saved=None):
             break
         budget -= len(sent) - room + 100
     # Still over: many small items. The whole reply is saved, and lists keep the most first items that fit.
-    path = _save(spill, saved, "", json.dumps(whole, ensure_ascii=False, indent=1), ".json")
+    path = whole_path()
     note = _lead(phrases, room, cut_lists=True, path=path)
 
     def listed(items):
