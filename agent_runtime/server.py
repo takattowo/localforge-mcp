@@ -557,7 +557,7 @@ DESCRIPTIONS = {
         "`code` is plain synchronous Python, no code fence; a top-level `return x` sends x back (none: null). Tools are lf.<tool>(**arguments) with the direct tools' arguments, e.g. lf.search(query=\"x\", path=r\"C:\\repo\"): plain dicts back; a refused call raises LocalForgeError (.type, .message), a failed command returns success False. Use absolute paths or an absolute cwd. Every tool works (lf.batch, lf.multi_search run calls in parallel); processes, todos and the cwd are the ones direct calls see, so set_cwd moves it for every chat.\n"
         "Edit files only through lf.filesystem: open(), os, shutil and subprocess skip LocalForge's checks. print() goes to logs; os.system and uncaptured subprocess output can break the reply channel.\n"
         "keep(name=value): pickled copies, ready variables in the session's later programs (sets stay sets; functions and classes a program defines can't be kept); forget(name, ...?) drops. Background tasks: pass a unique session.\n"
-        "Limits: {program_timeout} s (timeout_seconds, up to {program_max_timeout}), {program_max_calls} calls; a blocking call outside lf (time.sleep) can't be stopped until it returns. Reply: ok, value|error, logs, warnings, kept, calls [{tool, status, input}] (interrupted may still finish); if ok, completed calls only as completed {tool: n}. Over 30000 bytes: spilled {path, bytes}, a 4000-byte preview, the first and last 5 calls (all in the file); or return less."),
+        "Limits: {program_timeout} s (timeout_seconds, up to {program_max_timeout}), {program_max_calls} calls; a blocking call outside lf (time.sleep) can't be stopped until it returns. Reply: ok, value|error, logs, warnings, kept, calls [{tool, status, input}] (interrupted may still finish); if ok, completed calls only as completed {tool: n}. Over {program_reply}: spilled {path, bytes}, a 4000-byte preview, the first and last 5 calls (all in the file); or return less."),
     "mcp": (
         "Use the tools of other MCP servers (LocalForge's hub servers file) through this one tool. "
         "First search (query words, e.g. \"navigate screenshot\"; optional server), then call with server, tool and "
@@ -700,6 +700,9 @@ class Server:
                  "{program_timeout}": f"{min(cfg.program_timeout_seconds, cfg.program_max_timeout_seconds):g}",
                  "{program_max_timeout}": f"{cfg.program_max_timeout_seconds:g}",
                  "{program_max_calls}": str(cfg.program_max_calls),
+                 # A direct program's reply is held to the reply cap; with it off, to REPLY_BYTES.
+                 "{program_reply}": (f"{self._reply_room()} characters" if self._reply_room()
+                                     else f"{program.REPLY_BYTES} bytes"),
                  "{mcp_servers}": self.hub.summary if self.hub else ""}
 
         def fill(text):

@@ -65,6 +65,13 @@ def test_the_reply_cap_defaults_to_19500_and_refuses_a_tiny_one(tmp_path):
             make(tmp_path, max_reply_chars=bad)
 
 
+def test_the_program_description_names_the_limit_its_reply_is_held_to(tmp_path):
+    def described(server):
+        return next(tool["description"] for tool in server.tools() if tool["name"] == "program")
+    assert "Over 19500 characters: spilled" in described(make(tmp_path))
+    assert "Over 30000 bytes: spilled" in described(make(tmp_path, max_reply_chars=0))
+
+
 def test_a_long_string_is_cut_to_the_cap_and_saved_whole_as_raw_text(tmp_path):
     server = make(tmp_path)
     # Quotes, backslashes and newlines take two JSON characters each.
