@@ -499,6 +499,13 @@ def _clip_ends(data: str, cap: int):
     cut = len(raw) - head_len - len(tail.encode("utf-8"))
     return f"{head}\n...[{cut} bytes cut]...\n{tail}", True
 
+
+def _clip_ends_json(data: str, cap: int):
+    """data cut to about cap JSON characters as _clip_ends cuts it: a quarter head, the rest tail."""
+    first = fit.head(data, cap // 4)
+    last = max(first, fit.tail(data, cap - fit.chars(data[:first]) - 40))  # 40: the marker
+    return f"{data[:first]}\n...[{len(data[first:last].encode('utf-8', 'replace'))} bytes cut]...\n{data[last:]}"
+
 # **/ makes each one apply at any depth: ripgrep reads a glob with a
 # slash as anchored to the search root, like a .gitignore line. The
 # trailing slash means a folder, so ripgrep skips the whole folder
@@ -662,7 +669,7 @@ def _glob_regex(pattern, folders=True):
 MAX_BATCH_SEARCHES = 16
 MAX_READ_LINES = 2000
 # What a direct line-mode read keeps for its other keys and a note, besides its path.
-READ_REPLY_KEYS = 700
+READ_REPLY_KEYS = fit.PAGE_KEYS
 # An outline read (a plain read of a file over read_outline_bytes): head lines and characters, with and without
 # an outline, and the outline's own cap; all counted as JSON, so a reply stays under 12000 characters.
 OUTLINE_HEAD_LINES, OUTLINE_HEAD_CHARS, OUTLINE_SHORT_HEAD_CHARS, OUTLINE_CHARS = 200, 6000, 3000, 6000
@@ -3908,20 +3915,20 @@ class Capabilities:
             for leftover in (index, names, index + ".lock"):
                 with contextlib.suppress(OSError):
                     os.unlink(leftover)
-        out, out_cut, out_path = self._inline_output(
-            "stdout", _cap_new_files(redact(out.decode("utf-8", "replace"))))
-        err, err_cut, err_path = self._inline_output("stderr", redact(err.decode("utf-8", "replace")))
         # The command is echoed on a failure only: after a success the caller knows what it ran.
         reply = {"success": result.returncode == 0, **({} if result.returncode == 0 else {"command": command}),
                  "cwd": str(work),
-                 "exit_code": result.returncode, "stdout": out, "stderr": err,
-                 "stdout_truncated": out_cut, "stderr_truncated": err_cut,
+                 "exit_code": result.returncode, "stdout": "", "stderr": "",
+                 "stdout_truncated": False, "stderr_truncated": False,
                  "duration_ms": int((time.monotonic() - started) * 1000),
                  "error_type": None if result.returncode == 0 else "process_exit", "untracked_files": included}
         if skipped:
             reply["untracked_skipped"] = skipped[:UNTRACKED_SKIPPED_SHOWN]
         if note:
             reply["note"] = note
+        (out, out_cut, out_path), (err, err_cut, err_path) = self._inline_streams(
+            _cap_new_files(redact(out.decode("utf-8", "replace"))), redact(err.decode("utf-8", "replace")), reply)
+        reply.update(stdout=out, stderr=err, stdout_truncated=out_cut, stderr_truncated=err_cut)
         if out_path:
             reply["stdout_path"] = out_path
         if err_path:
@@ -3970,16 +3977,17 @@ class Capabilities:
                 continue
         return name
 
-    def _inline_output(self, stream, text):
+    def _inline_output(self, stream, text, chars=None):
         """Clip command output for the reply, saving it whole when cut.
 
-        The reply keeps head and tail (max_inline_output_bytes); the
-        saved log keeps up to max_capture_bytes. Returns (text,
-        truncated, saved_path_or_None).
+        The reply keeps head and tail (max_inline_output_bytes, and at most chars JSON characters when given); the
+        saved log keeps up to max_capture_bytes. Returns (text, truncated, saved_path_or_None).
         """
         full, full_cut = _clip_ends(text, int(self.cfg.max_capture_bytes))
         shown, shown_cut = _clip_ends(full, min(int(self.cfg.max_inline_output_bytes),
                                                 int(self.cfg.max_capture_bytes)))
+        if chars is not None and fit.chars(shown) > chars:
+            shown, shown_cut = _clip_ends_json(full, chars), True
         path = None
         if shown_cut:
             try:
@@ -3987,6 +3995,18 @@ class Capabilities:
             except OSError:
                 pass
         return shown, full_cut or shown_cut, path
+
+    def _inline_streams(self, out, err, reply):
+        """_inline_output of stdout and stderr; in a direct call they share what the room leaves beside reply (the
+        rest of the reply), each keeping a fair share."""
+        room = self._room()
+        if room is None:
+            return self._inline_output("stdout", out), self._inline_output("stderr", err)
+        # The saved paths and the clip markers take room too.
+        budget = max(0, room - READ_REPLY_KEYS - fit.size(reply) - 2 * (fit.chars(str(self.spill_dir)) + 80))
+        sizes = [fit.chars(out), fit.chars(err)]
+        share = fit.level(sizes, sum(sizes) - budget) if sum(sizes) > budget else max(sizes)
+        return self._inline_output("stdout", out, share), self._inline_output("stderr", err, share)
 
     def execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
                 kill_on_timeout=False, cancel=None, idle_timeout=None):
@@ -4125,16 +4145,15 @@ class Capabilities:
         if not out and not err and error_type not in (None, "backgrounded"):
             err = ("[no output captured on stdout/stderr; the child may have written directly "
                    "to the console or died during startup (e.g. missing environment)]")
-        out, out_cut, out_path = self._inline_output("stdout", out)
-        err, err_cut, err_path = self._inline_output("stderr", err)
-        out_cut = out_cut or "stdout" in dropped
-        err_cut = err_cut or "stderr" in dropped
         succeeded = (proc.returncode == 0 or note is not None) and error_type is None
         # The command is echoed on a failure only: after a success the caller knows what it ran.
         result = {"success": succeeded, **({} if succeeded else {"command": command}), "cwd": str(work),
-                "exit_code": proc.returncode, "stdout": out, "stderr": err,
-                "stdout_truncated": out_cut, "stderr_truncated": err_cut,
+                "exit_code": proc.returncode, "stdout": "", "stderr": "",
+                "stdout_truncated": False, "stderr_truncated": False,
                 "duration_ms": int((time.monotonic() - started) * 1000), "error_type": error_type}
+        (out, out_cut, out_path), (err, err_cut, err_path) = self._inline_streams(out, err, result)
+        result.update(stdout=out, stderr=err, stdout_truncated=out_cut or "stdout" in dropped,
+                      stderr_truncated=err_cut or "stderr" in dropped)
         if out_path:
             result["stdout_path"] = out_path
         if err_path:

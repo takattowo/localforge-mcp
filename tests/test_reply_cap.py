@@ -324,3 +324,56 @@ def test_multi_search_range_text_shrinks_to_what_fits(tmp_path):
     with_text = [r for r in value["ranges"] if "text" in r]
     assert 0 < len(with_text) < 40 and f"{40 - len(with_text)} of the ranges came back without text" in value["note"]
     assert len(text) > CAP - 4000
+
+
+OUT_SCRIPT = ("import sys\n"
+              "sys.stdout.buffer.write(b''.join(b'out %d \"q\" \\\\\\n' % n for n in range(8000)))\n"
+              "sys.stderr.buffer.write(b'err line\\n' * 3000)\n")
+WHOLE_OUT = "".join(f'out {n} "q" \\\n' for n in range(8000))
+
+
+def test_a_direct_execute_shares_the_cap_between_its_streams_and_saves_each_cut_one_whole(tmp_path):
+    server = make(tmp_path)
+    value, _ = call(server, "execute", {"command": [sys.executable, "-c", OUT_SCRIPT]})
+    assert "note" not in value and value["stdout_truncated"] and value["stderr_truncated"]
+    assert raw(value["stdout_path"]) == WHOLE_OUT and raw(value["stderr_path"]) == "err line\n" * 3000
+    out, err = value["stdout"], value["stderr"]
+    assert out.startswith("out 0 ") and out.endswith('out 7999 "q" \\\n') and err.endswith("err line\n")
+    assert len(err) > 4000  # stderr keeps a fair share
+
+
+def test_a_direct_git_command_fits_and_saves_its_output_whole(tmp_path):
+    from test_runtime import _git_repo
+    subjects = ["".join(f'subject {n} {k} "q" ' for k in range(600)).strip() for n in range(3)]
+    _git_repo(tmp_path, subjects)
+    server = make(tmp_path)
+    value, _ = call(server, "git", {"action": "log", "cwd": str(tmp_path)})
+    assert "note" not in value and value["stdout_truncated"]
+    saved = raw(value["stdout_path"])
+    assert all(subject in saved for subject in subjects) and value["stdout"].startswith(saved[:200])
+
+
+def test_a_direct_process_read_pages_to_fit_and_next_after_reads_the_rest(tmp_path):
+    server = make(tmp_path)
+    server.call("process", {"action": "start", "process_id": "p", "command": [sys.executable, "-c", OUT_SCRIPT]})
+    server.call("process", {"action": "wait", "process_id": "p", "wait_ms": 20000})
+    seen, after, pages = "", 0, 0
+    while True:
+        value, _ = call(server, "process", {"action": "read", "process_id": "p", "after": after})
+        seen += value["stdout"]
+        pages += 1
+        if value["next_after"] == after:
+            break
+        after = value["next_after"]
+    assert seen == WHOLE_OUT and pages > 3
+
+
+def test_a_direct_process_wait_keeps_the_last_tail_lines_that_fit(tmp_path):
+    server = make(tmp_path)
+    script = "import sys\nfor n in range(2000): print('line', n, '\"q\"', 'x' * 50, flush=False)"
+    server.call("process", {"action": "start", "process_id": "w", "command": [sys.executable, "-c", script]})
+    value, _ = call(server, "process", {"action": "wait", "process_id": "w", "wait_ms": 20000, "tail_lines": 1000})
+    assert value["reason"] == "exited" and value["tail_truncated"] and "note" not in value
+    lines = value["tail"].split("\n")
+    assert 100 < len(lines) < 1000
+    assert lines == [f'line {n} "q" ' + "x" * 50 for n in range(2000 - len(lines), 2000)]

@@ -19,6 +19,8 @@ NOTE_ROOM = 900
 NOTE_PARTS_CHARS = 600
 LEAD = "Cut to fit one reply ({room} characters at most): "
 NUMBERED = re.compile(r"(\d+)\t")
+# What a tool's own page keeps for its other keys and notes when it fits a direct call's room.
+PAGE_KEYS = 700
 # What execute's own clip puts between the head and tail it keeps.
 STREAM_CUT = re.compile(r"\n\.\.\.\[\d+ bytes cut\]\.\.\.\n")
 # Handles and guidance the caller passes back or follows.

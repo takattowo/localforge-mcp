@@ -653,6 +653,7 @@ class Server:
         self.processes = ProcessManager(cfg, self.paths, self.policy)
         self.state = StateStore(cfg.state_file) if cfg.state_file else None
         self.cap = Capabilities(cfg, self.paths, self.policy, self.processes, self.state)
+        self.processes.room = self.cap._room
         if not self.cap.lsp.on:
             self.schemas = {name: schema for name, schema in self.schemas.items() if name != "lsp"}
             self.descriptions = {name: text for name, text in self.descriptions.items() if name != "lsp"}

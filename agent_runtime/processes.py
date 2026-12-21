@@ -12,6 +12,7 @@ import time
 import types
 import uuid
 from .errors import RuntimeFault
+from . import fit
 from .job import adopt as job_adopt
 from .job import track as job_track
 from .security import coerce_command, command_for_spawn, redact, spawn_environment
@@ -24,6 +25,8 @@ MAX_WAIT_TAIL_LINES = 1000
 MAX_WAIT_MS = 270_000
 # wait match marks kept per process (see Managed.marks).
 MAX_WAIT_MARKS = 32
+# JSON a chunk of read format chunks takes besides its text.
+CHUNK_KEYS = 64
 # How long wait gives output still held after the process exits.
 EXIT_GRACE_SECONDS = 1.0
 # How long interrupt waits to see the process exit.
@@ -156,6 +159,8 @@ class ProcessManager:
         # Ids _gc dropped, id -> (when, why), the newest GONE_KEEP: a later miss can say it was dropped.
         self.gone = {}
         self.lock = threading.RLock()
+        # The characters a direct call's reply may take, or None: the server points it at its own.
+        self.room = lambda: None
 
     @staticmethod
     def _creation():
@@ -340,6 +345,9 @@ class ProcessManager:
         if max_lines is not None and (isinstance(max_lines, bool) or int(max_lines) < 1):
             raise RuntimeFault("invalid_arguments", "max_lines must be a positive number of lines")
         item = self._get(process_id)
+        room = self.room()
+        # A direct call: output while its JSON fits the room beside the status keys.
+        budget = None if room is None else room - fit.PAGE_KEYS - fit.size(self.status(process_id))
         if limit_bytes is None:
             # Small pages by default: the agent keeps reading from
             # next_after, and each page stays cheap to relay.
@@ -364,16 +372,19 @@ class ProcessManager:
             oldest = item.chunks[0].seq if item.chunks else item.next_seq
             lost = bool(after and after < oldest - 1)
             if lines_mode:
-                lines, more, cursor = self._read_lines(item, int(after), regex, max_lines, limit_bytes)
+                lines, more, cursor = self._read_lines(item, int(after), regex, max_lines, limit_bytes, budget)
                 return {**self.status(process_id), "oldest_sequence": oldest, "cursor_lost": lost,
                         "lines": lines, "more": more, "next_after": cursor}
+            spent = 0
             for chunk, text in self._unread(item, after):
                 size = len(text.encode("utf-8", "replace"))
-                if output and used + size > limit_bytes:
+                cost = 0 if budget is None else fit.chars(text) + (CHUNK_KEYS if fmt == "chunks" else 0)
+                if output and (used + size > limit_bytes or (budget is not None and spent + cost > budget)):
                     truncated = True
                     break
                 output.append({"seq": chunk.seq, "stream": chunk.stream, "text": text, "at": chunk.at})
                 used += size
+                spent += cost
                 # The agent has seen the whole chunk: a wait from this
                 # cursor goes on after it, not inside it past an old match.
                 item.marks.pop(chunk.seq, None)
@@ -403,10 +414,10 @@ class ProcessManager:
             elif chunk.seq == after and mark is not None and after not in mark[1] and chunk.text[mark[0]:]:
                 yield chunk, chunk.text[mark[0]:]
 
-    def _read_lines(self, item, after, regex, max_lines, limit_bytes):
+    def _read_lines(self, item, after, regex, max_lines, limit_bytes, budget=None):
         """read with grep or max_lines (caller holds item.lock): the finished lines
         after the cursor, either stream, in arrival order, those regex matches, at most
-        max_lines (and about limit_bytes). A stream's unfinished last line counts once
+        max_lines (and about limit_bytes, and budget JSON characters when given). A stream's unfinished last line counts once
         the stream has closed, where it arrived (at its last chunk), or at the cursor when
         that point was already passed. Returns (lines, more, cursor);
         the cursor is a wait mark (see wait), so a read or wait from it goes on after
@@ -417,15 +428,18 @@ class ProcessManager:
         # at or before a plain cursor, which a text read showed.
         done = set(mark[1]) if mark is not None else set(
             {c.stream: c.seq for c in item.chunks if c.seq <= after}.values())
-        lines, used, more, cursor = [], 0, False, None
+        lines, used, more, cursor, spent = [], 0, False, None, 0
         for stream, text, past, final in self._lines_after(item, after, mark, done):
             if regex is None or regex.search(text):
                 size = len(text.encode("utf-8", "replace"))
-                if (max_lines is not None and len(lines) >= int(max_lines)) or (lines and used + size > limit_bytes):
+                cost = 0 if budget is None else fit.size({"stream": stream, "text": text}) + 1
+                if (max_lines is not None and len(lines) >= int(max_lines)) or (lines and used + size > limit_bytes) or (
+                        lines and budget is not None and spent + cost > budget):
                     more = True
                     break
                 lines.append({"stream": stream, "text": text})
                 used += size
+                spent += cost
             # Past this line, returned or filtered out.
             cursor = past
             if final is not None:
@@ -613,6 +627,18 @@ class ProcessManager:
             result["tail_truncated"] = True
         if item.proc.poll() is not None and held(item):
             result["output_held"] = True
+        room = self.room()
+        budget = None if room is None else room - fit.PAGE_KEYS - fit.size({**result, "tail": "", "tail_truncated": True})
+        if budget is not None and fit.chars(tail) > budget:
+            # A direct call: the last lines that fit, or the end of the last one.
+            kept, spent = [], 0
+            for line in reversed(tail.split("\n")):
+                spent += fit.chars(line) + (2 if kept else 0)
+                if spent > budget:
+                    break
+                kept.append(line)
+            tail = "\n".join(reversed(kept)) if kept else tail[fit.tail(tail, max(0, budget)):]
+            result["tail_truncated"] = True
         result["tail"] = tail
         return result
 
