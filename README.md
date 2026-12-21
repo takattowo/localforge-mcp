@@ -118,7 +118,7 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | `max_inline_output_bytes` | `30000` | Per-stream `execute` output in the reply; default `process read` page. |
 | `max_capture_bytes` | `1000000` | Output saved to the log file when cut. |
 | `process_buffer_bytes` | `4000000` | Kept output per process; the oldest part is dropped past it. |
-| `max_result_bytes` | `200000` | The relay limit in bytes: a reply is held to it as well as to `max_reply_chars`; with that off, any tool result above this is saved to a file (minimum 1024). |
+| `max_result_bytes` | `200000` | The relay limit in bytes: a reply is held to it as well as to `max_reply_chars`; with that off, any tool result above this is saved to a file (minimum 1024; while `max_reply_chars` is on, at least 2000: raise it, or set `max_reply_chars` `0`). |
 | `max_reply_chars` | `19500` | Most characters a direct `tools/call` reply takes, counted on its compact JSON as sent (Quick shows a text block whole up to 20,000 characters, else a 1,000-character preview). A longer reply comes back as the tool's own page or is cut to fit, see [Large results](#large-results); the calls a `batch` or `program` makes get whole results. `0` turns it off; else at least 2000. |
 | `spill_dir` | per-config folder under `%TEMP%\localforge-results` | Where saved output goes; added to the read roots. |
 | `max_concurrency` | `16` | Tool calls run in parallel; a running `program` holds one for its whole run. |

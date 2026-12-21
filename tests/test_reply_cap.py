@@ -79,9 +79,17 @@ def test_the_reply_cap_defaults_to_19500_and_refuses_a_tiny_one(tmp_path):
     assert make(tmp_path).cfg.max_reply_chars == 19_500
     assert make(tmp_path, max_reply_chars=0).cfg.max_reply_chars == 0
     assert make(tmp_path, max_reply_chars=2000).cfg.max_reply_chars == 2000
-    for bad in (1, 1999, -5):
+    assert make(tmp_path, max_reply_chars=19500.0).cfg.max_reply_chars == 19_500  # as a JSON config can give it
+    for bad in (1, 1999, -5, 2000.5, True):
         with pytest.raises(ValueError, match="max_reply_chars"):
             make(tmp_path, max_reply_chars=bad)
+
+
+def test_a_relay_limit_under_the_cap_minimum_is_refused_while_the_cap_is_on(tmp_path):
+    with pytest.raises(ValueError, match=r"max_result_bytes .*2000.*max_reply_chars 0"):
+        make(tmp_path, max_result_bytes=1999)
+    assert make(tmp_path, max_result_bytes=1024, max_reply_chars=0).cfg.max_result_bytes == 1024
+    assert make(tmp_path, max_result_bytes=2000)._reply_room() == 2000
 
 
 def test_the_program_description_names_the_limit_its_reply_is_held_to(tmp_path):
