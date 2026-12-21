@@ -264,19 +264,21 @@ def _cut_lists(node, items):
     return node
 
 
-def fit(value, room, spill, text=None):
+def fit(value, room, spill, text=None, saved=None):
     """(value, text, cut): value as it is when its compact JSON fits room characters, else cut to fit.
 
-    spill(text, suffix) saves text whole and returns its path, raising OSError when it can't.
+    spill(text, suffix) saves text whole and returns its path, raising OSError when it can't. saved maps what was
+    saved to its path; pass one map to several fits of one value, so each part is saved once.
     """
     text = text if text is not None else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= room:
         return value, text, False
+    saved = {} if saved is None else saved
     whole = json.loads(text)
     if not isinstance(whole, dict):
-        return _preview(whole, text, room, spill)
+        return _preview(text, room, _save(spill, saved, "", json.dumps(whole, ensure_ascii=False, indent=1), ".json"))
     sizes = [part[4] for part in _parts(json.loads(text), "", [])]
-    saved, budget, work, phrases = {}, room - NOTE_ROOM, whole, []
+    budget, work, phrases = room - NOTE_ROOM, whole, []
     for _ in range(8):
         level_at = max(MIN_PART, level(sizes, len(text) - budget))
         work = json.loads(text)
@@ -290,10 +292,7 @@ def fit(value, room, spill, text=None):
             break
         budget -= len(sent) - room + 100
     # Still over: many small items. The whole reply is saved, and lists keep the most first items that fit.
-    try:
-        path = spill(json.dumps(whole, ensure_ascii=False, indent=1), ".json")
-    except OSError:
-        path = None
+    path = _save(spill, saved, "", json.dumps(whole, ensure_ascii=False, indent=1), ".json")
     note = _lead(phrases, room, cut_lists=True)
 
     def listed(items):
@@ -309,7 +308,7 @@ def fit(value, room, spill, text=None):
     cut, sent = listed(low)
     if low and len(sent) <= room:
         return cut, sent, True
-    return _preview(whole, text, room, spill, path)
+    return _preview(text, room, path)
 
 
 def _longest(node):
@@ -321,13 +320,8 @@ def _longest(node):
     return 0
 
 
-def _preview(whole, text, room, spill, path=None):
-    """The last resort: the start of the reply's JSON, and the whole reply saved."""
-    if path is None:
-        try:
-            path = spill(json.dumps(whole, ensure_ascii=False, indent=1), ".json")
-        except OSError:
-            path = None
+def _preview(text, room, path):
+    """The last resort: the start of the reply's JSON, and the path the whole reply is saved at."""
     out = {"note": LEAD.format(room=room) + "this is the start of its JSON; the whole reply is in result_path.",
            "result_path": path, "preview": ""}
     out["preview"] = text[:head(text, room - size(out) - 2)]

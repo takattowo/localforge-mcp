@@ -1171,7 +1171,7 @@ class Server:
     def _fit_result(self, name, value, text):
         """Keep a tool result under max_reply_chars (see fit.py) and max_result_bytes.
 
-        With the cap off, only max_result_bytes:
+        With the cap off, or with the bytes still over after a few tries, only max_result_bytes:
         Hosts relay results through size-limited channels (Quick's
         device relay rejects roughly 300 KB). An oversized result is
         saved whole, indented so line-mode read can page through it.
@@ -1182,16 +1182,17 @@ class Server:
         """
         room = self._reply_room()
         if room is not None:
-            limit, prefix = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut"
-            fitted, sent = value, text
+            limit, prefix, saved = int(self.cfg.max_result_bytes), f"{_bare_tool_name(name)}-cut", {}
             for _ in range(4):
-                fitted, sent, _ = fit_reply(value, room, lambda data, suffix: self.cap.spill(prefix, data, suffix), text)
+                # One saved map for every try, so a part cut again is saved once.
+                fitted, sent, _ = fit_reply(value, room, lambda data, suffix: self.cap.spill(prefix, data, suffix), text,
+                                            saved)
                 size = len(sent.encode("utf-8", "surrogatepass"))
                 if size <= limit:
-                    break
+                    return fitted, sent
                 # Up to 4 bytes a character: a smaller room until the bytes fit too.
                 room = max(MIN_REPLY_CHARS // 2, room * limit // size - 64)
-            return fitted, sent
+            # Still over the bytes: the max_result_bytes preview below, which always holds them.
         limit = int(self.cfg.max_result_bytes)
         # surrogatepass: results can hold lone surrogates (Windows
         # file names), which plain UTF-8 encoding rejects.

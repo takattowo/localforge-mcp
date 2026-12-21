@@ -161,6 +161,24 @@ def test_the_call_log_line_says_when_the_reply_was_cut_and_how_much_was_sent(tmp
     assert "cut" not in whole and "sent" not in whole
 
 
+def test_a_part_cut_again_for_the_byte_limit_is_saved_once(tmp_path):
+    server = make(tmp_path, max_result_bytes=30_000)
+    server.call("todo", {"action": "add", "title": "日本語" * 7000})
+    value, text = call(server, "todo", {"action": "get"})
+    assert len(text.encode()) <= 30_000
+    _, path, _ = rest_of(value["todos"][0]["title"])
+    assert raw(path) == "日本語" * 7000 and len(list(Path(path).parent.glob("lf-*"))) == 1
+
+
+def test_the_byte_limit_holds_when_characters_take_several_bytes(tmp_path):
+    server = make(tmp_path, max_result_bytes=2000)
+    for _ in range(3000):
+        server.call("todo", {"action": "add", "title": "\U0001F600" * 99})  # 4 bytes each
+    value, text = call(server, "todo", {"action": "get"})
+    assert len(text.encode()) <= 2000
+    assert len(json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))["todos"]) == 3000
+
+
 def test_a_batch_cuts_its_biggest_entries_and_keeps_small_ones_whole_without_running_any_again(tmp_path):
     server = make(tmp_path)
     (tmp_path / "a.txt").write_text("hello")
