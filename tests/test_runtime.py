@@ -5424,6 +5424,115 @@ def test_execute_kills_on_timeout_when_process_limit_is_reached(tmp_path):
         server.processes.stop(hog, True)
 
 
+def test_execute_waits_at_most_one_call_then_goes_on_in_the_background(tmp_path, monkeypatch):
+    # Quick ends a tool call at 300 s: whatever its timeout, one execute waits at most MAX_WAIT_MS, as process wait.
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    server = make(tmp_path)
+    started = time.monotonic()
+    out = server.cap.execute([sys.executable, "-c", "import time; time.sleep(30)"], timeout=20)
+    pid = out.get("process_id")
+    try:
+        assert out["error_type"] == "backgrounded" and pid and time.monotonic() - started < 10, out
+        assert "Quick ends a tool call at 300 s" in out["hint"] and "20 s timeout" in out["hint"], out
+        assert server.processes.status(pid)["state"] == "running"
+    finally:
+        if pid:
+            server.processes.stop(pid, True)
+
+
+def test_kill_on_timeout_past_one_call_is_stopped_at_its_timeout_in_the_background(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    server = make(tmp_path)
+    started = time.monotonic()
+    out = server.cap.execute([sys.executable, "-c", "import time; time.sleep(30)"], timeout=8, kill_on_timeout=True)
+    pid = out.get("process_id")
+    try:
+        assert out["error_type"] == "backgrounded" and pid and time.monotonic() - started < 8, out
+        assert "stopped at its 8 s timeout" in out["hint"], out
+        done = server.processes.wait(pid, wait_ms=30000)
+        assert done["state"] == "exited" and done["ended"] == "timeout", done
+        assert 8 <= time.monotonic() - started < 30
+        assert server.processes.status(pid)["ended"] == "timeout"
+    finally:
+        if pid:
+            server.processes.stop(pid, True)
+    # One that ends before its timeout is left alone.
+    out = server.cap.execute([sys.executable, "-c", "import time; time.sleep(2)"], timeout=60, kill_on_timeout=True)
+    assert out["error_type"] == "backgrounded", out
+    done = server.processes.wait(out["process_id"], wait_ms=30000)
+    assert done["state"] == "exited" and done["exit_code"] == 0 and "ended" not in done, done
+
+
+def test_kill_on_timeout_past_one_call_and_an_idle_timeout_whichever_comes_first(tmp_path, monkeypatch):
+    server = make(tmp_path)
+    idle = _python_child_timeout(server)
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    # Its idle watcher already runs; the timeout stops a command that keeps printing.
+    chatty = "import time\nwhile True:\n    print('tick', flush=True)\n    time.sleep(0.2)"
+    out = server.cap.execute([sys.executable, "-c", chatty], timeout=4, kill_on_timeout=True, idle_timeout=60)
+    assert out["error_type"] == "backgrounded", out
+    done = server.processes.wait(out["process_id"], wait_ms=30000)
+    assert done["state"] == "exited" and done["ended"] == "timeout", done
+    # A shorter idle timeout stops a silent one first.
+    out = server.cap.execute([sys.executable, "-c", SILENT], timeout=60, kill_on_timeout=True, idle_timeout=idle)
+    assert out["error_type"] == "backgrounded", out
+    done = server.processes.wait(out["process_id"], wait_ms=30000)
+    assert done["state"] == "exited" and done["ended"] == "idle_timeout", done
+
+
+def test_kill_on_timeout_past_one_call_stops_what_holds_its_output_at_its_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    server = make(tmp_path)
+    started = time.monotonic()
+    out = server.cap.execute(_GRANDCHILD, timeout=4, kill_on_timeout=True)
+    pid = out.get("process_id")
+    try:
+        assert out["error_type"] == "backgrounded" and pid, out
+        # What it started prints for 30 s unless the timeout stops it.
+        assert _pipes_close(server.processes._get(pid), 20) and time.monotonic() - started < 20
+        assert server.processes.status(pid)["ended"] == "timeout"
+    finally:
+        if pid:
+            server.processes.stop(pid, True)
+
+
+def test_past_one_call_a_command_is_stopped_when_max_processes_is_reached(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    server = make(tmp_path, max_processes=1, process_ttl_seconds=1000)
+    hog = server.processes.start([sys.executable, "-c", "import time; time.sleep(30)"])["process_id"]
+    try:
+        for kill in (False, True):
+            started = time.monotonic()
+            out = server.cap.execute([sys.executable, "-c", "import time; time.sleep(30)"], timeout=20,
+                                     kill_on_timeout=kill)
+            assert out["error_type"] == "timeout" and time.monotonic() - started < 10, out
+            assert "max_processes" in out["hint"] and "Quick ends a tool call at 300 s" in out["hint"], out
+            assert _exec_entries(server) == []
+    finally:
+        server.processes.stop(hog, True)
+
+
+def test_git_waits_at_most_one_call_too(tmp_path, monkeypatch):
+    if shutil.which("git") is None:
+        pytest.skip("git unavailable")
+    server = make(tmp_path)
+    for argv in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
+                 ["config", "commit.gpgsign", "false"]):
+        assert server.cap.git("run", argv)["success"]
+    # A hook that takes 3 s makes the commit slow.
+    (tmp_path / ".git" / "hooks" / "pre-commit").write_bytes(b"#!/bin/sh\nsleep 3\n")
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    out = server.cap.git("run", ["commit", "-q", "--allow-empty", "-m", "slow"])
+    pid = out.get("process_id")
+    try:
+        assert out["error_type"] == "backgrounded" and pid, out
+        done = server.processes.wait(pid, wait_ms=30000)
+        assert done["state"] == "exited" and done["exit_code"] == 0 and "ended" not in done, done
+    finally:
+        if pid:
+            server.processes.stop(pid, True)
+
+
 def test_edit_checks_stay_bounded(tmp_path):
     slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]
     server = make(tmp_path, edit_checks={"*.chk": slow}, edit_check_timeout_seconds=1)

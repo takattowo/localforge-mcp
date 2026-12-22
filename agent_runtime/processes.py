@@ -69,6 +69,8 @@ class Managed:
     idle_timeout: float = 0
     last_output: float = field(default_factory=time.monotonic)
     ended: str | None = None
+    # When to stop it, a time.monotonic() value (see stop_at), or None.
+    deadline: float | None = None
     # Any non-blank stderr came, even if the buffer dropped it since.
     stderr_seen: bool = False
     # Why stopping it at its idle timeout failed, if it did, and whether a stop has worked since.
@@ -299,18 +301,30 @@ class ProcessManager:
         return item
 
     def _watch_idle(self, item):
-        """Stop item's tree once it has printed nothing for item.idle_timeout seconds
-        while it still runs: once it exits, what it started is left alone."""
+        """Stop item's tree once it has printed nothing for item.idle_timeout seconds while it still runs (once it
+        exits, what it started is left alone), or once item.deadline passes while it runs or holds its output.
+        An entry can have two watchers (see stop_at): the first to set ended stops it."""
         with item.lock:
-            while item.proc.poll() is None:
-                left = item.last_output + item.idle_timeout - time.monotonic()
-                if left <= 0:
-                    item.ended = "idle_timeout"
-                    break
+            while True:
+                if item.ended:
+                    return
+                running = item.proc.poll() is None
+                if not running and (item.deadline is None or not held(item)):
+                    return
+                now, left = time.monotonic(), 0.25
+                if item.deadline is not None:
+                    if now >= item.deadline:
+                        item.ended = "timeout"
+                        break
+                    left = min(left, item.deadline - now)
+                if running and item.idle_timeout:
+                    idle = item.last_output + item.idle_timeout - now
+                    if idle <= 0:
+                        item.ended = "idle_timeout"
+                        break
+                    left = min(left, idle)
                 # Pumps notify on output; the slice catches the exit, which nothing notifies.
-                item.chunk_cond.wait(min(left, 0.25))
-        if not item.ended:
-            return
+                item.chunk_cond.wait(left)
         error = None
         for _ in range(2):
             try:
@@ -339,6 +353,13 @@ class ProcessManager:
         """Running processes plus exited ones whose output is still held,
         after pruning old exited ones."""
         return self._gc()
+
+    def stop_at(self, item, deadline):
+        """Stop item's tree at deadline (a time.monotonic() value) if it still runs or holds its output then, with
+        ended timeout: an execute with kill_on_timeout that went on in the background past one call's wait."""
+        with item.lock:
+            item.deadline = deadline
+        threading.Thread(target=self._watch_idle, args=(item,), daemon=True).start()
 
     def discard(self, item):
         """Forget an entry, unless its id now names another process."""

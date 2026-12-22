@@ -31,7 +31,7 @@ from .lsp_bridge import LspBridge
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography
-from .processes import harmless_exit, held
+from .processes import MAX_WAIT_MS, harmless_exit, held
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
 # pypdf reads pages on demand, but a PDF this big is still too slow to page through.
@@ -4103,7 +4103,11 @@ class Capabilities:
         # gateway timeouts; one that must stay bounded keeps the old default.
         fallback = self.cfg.default_timeout_seconds if kill_on_timeout else self.cfg.execute_background_after_seconds
         effective_timeout = float(timeout or fallback)
-        deadline = started + effective_timeout
+        # Quick ends a tool call at 300 s, so one call waits at most MAX_WAIT_MS, as process wait does: a command still
+        # running then goes on in the background, with kill_on_timeout too (stopped there at its timeout).
+        waited = min(effective_timeout, MAX_WAIT_MS / 1000)
+        capped = waited < effective_timeout
+        deadline = started + waited
         try:
             # A process entry, so a command still running at its timeout
             # can keep running and be followed with the process tool.
@@ -4169,8 +4173,11 @@ class Capabilities:
             # Still running, or exited while a process it started holds
             # its output open: either way it can move to the background.
             # active() counts this command either way, so <= leaves it room.
-            if not kill_on_timeout and self.processes.active() <= int(self.cfg.max_processes):
+            go_on = capped or not kill_on_timeout
+            if go_on and self.processes.active() <= int(self.cfg.max_processes):
                 error_type = "backgrounded"
+                if kill_on_timeout:
+                    self.processes.stop_at(item, started + effective_timeout)
             else:
                 try:
                     self.processes.stop(item.id, True)
@@ -4181,13 +4188,16 @@ class Capabilities:
                 error_type = "timeout"
                 drain()
                 limit = f"max_processes ({self.cfg.max_processes}) is reached"
+                cut = (f" after {waited:g} s, before its {effective_timeout:g} s timeout (one call waits at most "
+                       f"{waited:g} s: Quick ends a tool call at 300 s)")
                 if running:
-                    if not kill_on_timeout:
-                        hint = f"The command was stopped at its timeout instead of moving to the background, as {limit}."
+                    if go_on:
+                        hint = (f"The command was stopped{cut if capped else ' at its timeout'} instead of moving "
+                                f"to the background, as {limit}.")
                 else:
                     hint = (f"The command exited with code {proc.returncode}, but a process it started "
-                            "still held its output open at the timeout")
-                    if not kill_on_timeout:
+                            f"still held its output open{cut if capped else ' at the timeout'}")
+                    if go_on:
                         hint += f"; as {limit}, it was not moved to the background"
                     hint += ("; stopping what it left running was tried, but something still holds its output."
                              if held(item) else ", so what it left running was stopped.")
@@ -4238,13 +4248,19 @@ class Capabilities:
             result["process_id"] = item.id
             result["next_after"] = last
             if running:
-                hint = (f"Still running after {effective_timeout:g} s, so it keeps running in the background "
+                hint = (f"Still running after {waited:g} s, so it keeps running in the background "
                         f"as process {item.id}: process read with that process_id (after={last}, wait_ms) "
                         "shows new output, process stop ends it. Do not start another copy while it runs.")
             else:
                 hint = (f"The command exited, but a process it started still held its output open after "
-                        f"{effective_timeout:g} s, so it is kept as process {item.id}: process read with that "
+                        f"{waited:g} s, so it is kept as process {item.id}: process read with that "
                         f"process_id (after={last}, wait_ms) shows new output, process stop ends it.")
+            if capped and kill_on_timeout:
+                hint += (f" One call waits at most {waited:g} s: Quick ends a tool call at 300 s. It is stopped at its "
+                         f"{effective_timeout:g} s timeout (kill_on_timeout); process status then shows ended: timeout.")
+            elif capped:
+                hint += (f" One call waits at most {waited:g} s, not the {effective_timeout:g} s timeout: Quick ends a "
+                         "tool call at 300 s.")
         if and_or_failed:
             hint = ("Windows PowerShell 5.1 has no && or ||. Chain with ; "
                     "(or 'if ($?) { ... }'), or make separate calls.")
