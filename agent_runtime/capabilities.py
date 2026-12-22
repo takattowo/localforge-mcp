@@ -4198,8 +4198,8 @@ class Capabilities:
         elif running or held(item):
             # Still running, or exited while a process it started holds
             # its output open: either way it can move to the background.
-            # active() counts this command either way, so <= leaves it room.
-            may_background = capped or not kill_on_timeout
+            # active() counts this command either way, so <= leaves it room. An edit check (foreground) never stays.
+            may_background = (capped or not kill_on_timeout) and not foreground
             if may_background and self.processes.active() <= int(self.cfg.max_processes):
                 error_type = "backgrounded"
                 if kill_on_timeout:

@@ -394,7 +394,10 @@ class ProcessManager:
             # next_after, and each page stays cheap to relay.
             limit_bytes = self.cfg.max_inline_output_bytes
         limit_bytes = max(1, min(int(limit_bytes), self.cfg.max_capture_bytes))
-        deadline = time.monotonic() + min(max(int(wait_ms), 0), 60_000) / 1000
+        seconds = min(max(int(wait_ms), 0), 60_000) / 1000
+        # The calls of one batch share its call's time: a read in one waits at most what is left.
+        left = self.left()
+        deadline = time.monotonic() + (seconds if left is None else min(seconds, left))
         # Wait on a condition notified by the pump threads
         # instead of polling: readers wake the moment new
         # chunks land, and idle waits cost no CPU.
