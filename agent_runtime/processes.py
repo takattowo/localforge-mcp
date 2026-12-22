@@ -358,7 +358,7 @@ class ProcessManager:
     def stop_at(self, item, seconds, since=None):
         """Stop item's tree seconds after since (a time.monotonic() value, default now) if it still runs or holds its
         output then, with ended timeout: an execute with kill_on_timeout that went on in the background past one
-        call's wait. restart keeps it."""
+        call's wait. restart gives the new run the same timeout, counted from the restart."""
         with item.lock:
             item.limit = seconds
             item.deadline = (time.monotonic() if since is None else since) + seconds
