@@ -69,8 +69,9 @@ class Managed:
     idle_timeout: float = 0
     last_output: float = field(default_factory=time.monotonic)
     ended: str | None = None
-    # When to stop it, a time.monotonic() value (see stop_at), or None.
+    # When to stop it, a time.monotonic() value, and the timeout that set it (see stop_at), or None.
     deadline: float | None = None
+    limit: float | None = None
     # Any non-blank stderr came, even if the buffer dropped it since.
     stderr_seen: bool = False
     # Why stopping it at its idle timeout failed, if it did, and whether a stop has worked since.
@@ -354,11 +355,13 @@ class ProcessManager:
         after pruning old exited ones."""
         return self._gc()
 
-    def stop_at(self, item, deadline):
-        """Stop item's tree at deadline (a time.monotonic() value) if it still runs or holds its output then, with
-        ended timeout: an execute with kill_on_timeout that went on in the background past one call's wait."""
+    def stop_at(self, item, seconds, since=None):
+        """Stop item's tree seconds after since (a time.monotonic() value, default now) if it still runs or holds its
+        output then, with ended timeout: an execute with kill_on_timeout that went on in the background past one
+        call's wait. restart keeps it."""
         with item.lock:
-            item.deadline = deadline
+            item.limit = seconds
+            item.deadline = (time.monotonic() if since is None else since) + seconds
         threading.Thread(target=self._watch_idle, args=(item,), daemon=True).start()
 
     def discard(self, item):
@@ -827,7 +830,10 @@ class ProcessManager:
         self.stop(process_id, True)
         with self.lock:
             self.items.pop(process_id, None)
-        return self.start(command, cwd, shell, env, process_id, idle_timeout=old.idle_timeout)
+        item = self.spawn(command, cwd, shell, env, process_id, idle_timeout=old.idle_timeout)
+        if old.limit is not None:
+            self.stop_at(item, old.limit)
+        return self.status(item.id)
 
     def status(self, process_id):
         item = self._get(process_id)

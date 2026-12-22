@@ -2673,10 +2673,12 @@ class Capabilities:
             return
         command = [part.replace("{path}", str(target)) for part in argv]
         try:
-            # kill_on_timeout: a check must never outlive its timeout.
+            # kill_on_timeout: a check must never outlive its timeout, which is at most one call's wait, so it
+            # stays in the foreground.
             # The file's own folder, not the shared runtime cwd: a linter there finds that repo's config.
             # The user's own command: its exit code counts as is, and no idle_timeout default.
-            run = self._execute(command, cwd=str(target.parent), timeout=self.cfg.edit_check_timeout_seconds,
+            run = self._execute(command, cwd=str(target.parent),
+                                timeout=min(self.cfg.edit_check_timeout_seconds, MAX_WAIT_MS / 1000),
                                 kill_on_timeout=True, idle_timeout=0, raw_exit=True)
         except RuntimeFault as e:
             result["check"] = {"ok": False, "command": command, "error": e.message}
@@ -3848,7 +3850,8 @@ class Capabilities:
                         f"Refusing to stage a likely secret: {spec}. Private keys must never enter git history.")
         # core.quotepath=false: show non-ASCII paths as themselves, not
         # octal escapes like "f\303\251.txt".
-        # kill_on_timeout: a git command must not linger in the background.
+        # kill_on_timeout: a git command never outlives default_timeout_seconds; past one call's wait it goes on in
+        # the background until then.
         # No idle_timeout default either: that is for commands the agent runs.
         # The presets only read: no optional locks for them.
         return self._noted(self.execute([_git_program(), "-c", "core.quotepath=false", "-C", str(work)] + subcommand + ([] if action == "run" else list(args or [])), cwd=str(work),
@@ -4173,11 +4176,11 @@ class Capabilities:
             # Still running, or exited while a process it started holds
             # its output open: either way it can move to the background.
             # active() counts this command either way, so <= leaves it room.
-            go_on = capped or not kill_on_timeout
-            if go_on and self.processes.active() <= int(self.cfg.max_processes):
+            may_background = capped or not kill_on_timeout
+            if may_background and self.processes.active() <= int(self.cfg.max_processes):
                 error_type = "backgrounded"
                 if kill_on_timeout:
-                    self.processes.stop_at(item, started + effective_timeout)
+                    self.processes.stop_at(item, effective_timeout, since=started)
             else:
                 try:
                     self.processes.stop(item.id, True)
@@ -4188,16 +4191,16 @@ class Capabilities:
                 error_type = "timeout"
                 drain()
                 limit = f"max_processes ({self.cfg.max_processes}) is reached"
-                cut = (f" after {waited:g} s, before its {effective_timeout:g} s timeout (one call waits at most "
-                       f"{waited:g} s: Quick ends a tool call at 300 s)")
+                early = (f" after {waited:g} s, before its {effective_timeout:g} s timeout (one call waits at most "
+                         f"{waited:g} s: Quick ends a tool call at 300 s)")
                 if running:
-                    if go_on:
-                        hint = (f"The command was stopped{cut if capped else ' at its timeout'} instead of moving "
+                    if may_background:
+                        hint = (f"The command was stopped{early if capped else ' at its timeout'} instead of moving "
                                 f"to the background, as {limit}.")
                 else:
                     hint = (f"The command exited with code {proc.returncode}, but a process it started "
-                            f"still held its output open{cut if capped else ' at the timeout'}")
-                    if go_on:
+                            f"still held its output open{early if capped else ' at the timeout'}")
+                    if may_background:
                         hint += f"; as {limit}, it was not moved to the background"
                     hint += ("; stopping what it left running was tried, but something still holds its output."
                              if held(item) else ", so what it left running was stopped.")

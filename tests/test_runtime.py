@@ -5533,6 +5533,49 @@ def test_git_waits_at_most_one_call_too(tmp_path, monkeypatch):
             server.processes.stop(pid, True)
 
 
+def test_kill_on_timeout_keeps_its_timeout_across_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    server = make(tmp_path)
+    out = server.cap.execute([sys.executable, "-c", "import time; time.sleep(30)"], timeout=4, kill_on_timeout=True)
+    pid = out.get("process_id")
+    try:
+        assert out["error_type"] == "backgrounded" and pid, out
+        restarted = time.monotonic()
+        server.processes.restart(pid)
+        done = server.processes.wait(pid, wait_ms=30000)
+        assert done["state"] == "exited" and done["ended"] == "timeout", done
+        assert 4 <= time.monotonic() - restarted < 25
+    finally:
+        if pid:
+            server.processes.stop(pid, True)
+
+
+def test_past_one_call_an_exited_command_whose_output_is_held_is_stopped_at_max_processes(tmp_path, monkeypatch):
+    # The command exits after about 1 s and what it started holds its output; one call waits 5 s here.
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 5000)
+    server = make(tmp_path, max_processes=1, process_ttl_seconds=1000)
+    hog = server.processes.start([sys.executable, "-c", "import time; time.sleep(60)"])["process_id"]
+    try:
+        for kill in (False, True):
+            out = server.cap.execute(_GRANDCHILD, timeout=20, kill_on_timeout=kill)
+            assert out["error_type"] == "timeout" and out["exit_code"] == 0, out
+            assert "exited" in out["hint"] and "max_processes" in out["hint"], out
+            assert "Quick ends a tool call at 300 s" in out["hint"] and _exec_entries(server) == [], out
+    finally:
+        server.processes.stop(hog, True)
+
+
+def test_edit_checks_stay_in_the_foreground_past_one_call(tmp_path, monkeypatch):
+    # A check never outlives its timeout or the call: past one call's wait it is stopped, not moved to the background.
+    monkeypatch.setattr("agent_runtime.capabilities.MAX_WAIT_MS", 500)
+    slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]
+    server = make(tmp_path, edit_checks={"*.chk": slow}, edit_check_timeout_seconds=20)
+    started = time.monotonic()
+    check = server.cap.filesystem("write", "a.chk", "x")["check"]
+    assert check["ok"] is False and check["error_type"] == "timeout" and time.monotonic() - started < 10, check
+    assert _exec_entries(server) == []
+
+
 def test_edit_checks_stay_bounded(tmp_path):
     slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]
     server = make(tmp_path, edit_checks={"*.chk": slow}, edit_check_timeout_seconds=1)
