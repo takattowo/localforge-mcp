@@ -218,13 +218,15 @@ def test_a_cancelled_wait_gets_no_reply_and_info_shows_the_cancel():
 
 
 def test_info_shows_the_client_quick_connected_with_and_the_baseline():
+    from agent_runtime.server import PROTOCOL as LOCALFORGE_PROTOCOL
     quick = Quick()
-    answer = quick.answer(quick.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}},
+    answer = quick.answer(quick.send("initialize", {"protocolVersion": "2099-01-01", "capabilities": {"roots": {}},
                                                     "clientInfo": {"name": "aws-quick-desktop", "version": "9.9"}}))
-    assert answer["result"]["protocolVersion"] == "2025-06-18" and "tools" in answer["result"]["capabilities"]
+    # LocalForge's version, whatever Quick asks: Quick then treats the probe as it treats LocalForge.
+    assert answer["result"]["protocolVersion"] == LOCALFORGE_PROTOCOL and "tools" in answer["result"]["capabilities"]
     quick.send("notifications/initialized", notify=True)
     seen = quick.info()
-    assert seen["client"] == {"name": "aws-quick-desktop", "version": "9.9", "protocol": "2025-06-18",
+    assert seen["client"] == {"name": "aws-quick-desktop", "version": "9.9", "protocol": "2099-01-01",
                               "capabilities": {"roots": {}}}
     assert seen["initialized"] and seen["baseline"]["reply_cut"]["value"] == 20_000
 

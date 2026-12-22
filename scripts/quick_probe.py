@@ -19,7 +19,7 @@ import zlib
 from datetime import datetime, timezone
 
 VERSION = "1"
-PROTOCOL = "2025-06-18"
+PROTOCOL = "2025-06-18"  # the version LocalForge answers (agent_runtime/server.py); a test keeps them equal
 # A wait whose request carried a progressToken sends notifications/progress this often, in seconds.
 PROGRESS_SECONDS = 10
 # info lists the newest calls, at most this many, and fewer when they would take it past INFO_CHARS.
@@ -278,7 +278,8 @@ class Probe:
             asked = params.get("protocolVersion")
             self.client = {"name": client.get("name"), "version": client.get("version"), "protocol": asked,
                            "capabilities": params.get("capabilities")}
-            self._answer(request_id, {"protocolVersion": asked if isinstance(asked, str) else PROTOCOL,
+            # LocalForge's answer, whatever Quick asks, so Quick treats the probe as it treats LocalForge.
+            self._answer(request_id, {"protocolVersion": PROTOCOL,
                                       "capabilities": {"tools": {}},
                                       "serverInfo": {"name": "quick-probe", "version": VERSION}})
         elif method == "ping":
