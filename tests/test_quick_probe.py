@@ -233,8 +233,9 @@ def test_info_stays_under_quicks_cut_however_many_calls_it_saw(monkeypatch):
     text = quick.call("info")["content"][0]["text"]
     calls = json.loads(text)["calls"]
     assert len(text) <= 6000 and 0 < len(calls) < probe.KEEP_CALLS
-    # The newest calls stay: the last listed is the info call itself.
-    assert calls[-1]["tool"] == "info"
+    # The ones kept are the newest, up to the info call itself.
+    ids = [c["id"] for c in calls]
+    assert ids == list(range(quick.ids - len(ids) + 1, quick.ids + 1))
 
 
 def test_other_requests_get_their_mcp_answers():
@@ -272,15 +273,41 @@ def test_the_server_speaks_newline_delimited_json_over_stdio():
             proc.kill()
 
 
-def test_calls_sent_before_stdin_ends_still_get_their_replies():
-    proc = subprocess.Popen([sys.executable, "-u", str(PATH)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    requests = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "reply", "arguments": {"chars": 3000}}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "image", "arguments": {"bytes": 3_000_000}}}]
+def run_probe(requests, grace=None):
+    """Send requests to a real probe process, close its stdin, and return (replies by id, exit code, seconds)."""
+    command = [sys.executable, "-u", str(PATH)]
+    if grace is not None:  # the same server with another EOF_GRACE_SECONDS
+        command = [sys.executable, "-u", "-c", "import importlib.util, sys; spec = importlib.util.spec_from_file_location("
+                   "'qp', sys.argv[1]); qp = importlib.util.module_from_spec(spec); spec.loader.exec_module(qp); "
+                   "qp.EOF_GRACE_SECONDS = float(sys.argv[2]); qp.main()", str(PATH), str(grace)]
+    started = time.monotonic()
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
-        out, _ = proc.communicate("".join(json.dumps(r) + "\n" for r in requests).encode("utf-8"), timeout=30)
+        out, _ = proc.communicate("".join(json.dumps(r) + "\n" for r in requests).encode("utf-8"), timeout=60)
     finally:
         if proc.poll() is None:
             proc.kill()
-    replies = {message["id"]: message for message in map(json.loads, out.splitlines())}
-    assert sorted(replies) == [1, 2] and proc.returncode == 0
+    return {m["id"]: m for m in map(json.loads, out.splitlines())}, proc.returncode, time.monotonic() - started
+
+
+def test_calls_sent_before_stdin_ends_still_get_their_replies():
+    replies, code, _ = run_probe([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "reply", "arguments": {"chars": 3000}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "image", "arguments": {"bytes": 3_000_000}}}])
+    assert sorted(replies) == [1, 2] and code == 0
     assert len(base64.b64decode(replies[2]["result"]["content"][1]["data"])) == 3_000_000
+
+
+def test_the_end_of_stdin_waits_for_calls_only_a_while():
+    replies, code, seconds = run_probe([{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                         "params": {"name": "wait", "arguments": {"seconds": 30}}}], grace=1)
+    assert replies == {} and code == 0 and seconds < 10
+
+
+def test_a_lone_surrogate_in_a_request_still_gets_its_reply():
+    # JSON can carry one (\ud800), and replies echo what a request named: they must still reach Quick, info too.
+    replies, code, _ = run_probe([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "\ud800", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "info", "arguments": {"note": "\ud800"}}}])
+    assert sorted(replies) == [1, 2] and code == 0
+    assert replies[1]["result"]["isError"] and json.loads(replies[2]["result"]["content"][0]["text"])["calls"]

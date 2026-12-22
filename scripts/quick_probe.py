@@ -14,6 +14,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import zlib
 from datetime import datetime, timezone
 
@@ -333,6 +334,8 @@ class Probe:
                 raise ValueError(f"no tool named {name!r}; the tools are {', '.join(TOOL_RUN)}")
             result = TOOL_RUN[name](self, arguments, token, record, cancel)
         except Exception as e:  # every call gets a reply: without one, Quick waits out its limit
+            if not isinstance(e, ValueError):
+                traceback.print_exc()  # a probe bug, not a refused request: say so on stderr
             problem = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}"
             self._note(record, refused=problem)
             result = {"content": [{"type": "text", "text": f"{name}: {problem}"}], "isError": True}
@@ -397,7 +400,8 @@ def main():
     lock, out = threading.Lock(), sys.stdout.buffer
 
     def send(message):
-        data = _json(message).encode("utf-8") + b"\n"
+        # A lone surrogate, which JSON can carry in a request and a reply can echo, has no UTF-8: "?" stands in for it.
+        data = _json(message).encode("utf-8", "replace") + b"\n"
         with lock:
             out.write(data)
             out.flush()
