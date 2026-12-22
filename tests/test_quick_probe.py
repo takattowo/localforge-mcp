@@ -136,7 +136,7 @@ def test_the_largest_reply_is_exact(kind, error):
     assert counted_by_quick(Quick().call("reply", {"chars": 2_000_000, "kind": kind, "error": error})) == 2_000_000
 
 
-def test_every_failure_still_gets_a_reply(monkeypatch):
+def test_every_failure_still_gets_a_reply(monkeypatch, capsys):
     # A call left without a reply would hold Quick until its time limit.
     def broken(*args):
         raise RuntimeError("boom")
@@ -144,6 +144,10 @@ def test_every_failure_still_gets_a_reply(monkeypatch):
     quick = Quick()
     failed = quick.call("reply", {"chars": 3000})
     assert failed["isError"] and "RuntimeError: boom" in failed["content"][0]["text"]
+    # A probe bug shows on stderr too; a refused request doesn't.
+    assert "RuntimeError: boom" in capsys.readouterr().err
+    quick.call("reply", {"chars": "many"})
+    assert capsys.readouterr().err == ""
     odd = quick.call(["reply"])
     assert odd["isError"] and "no tool named" in odd["content"][0]["text"]
 
@@ -299,9 +303,12 @@ def test_calls_sent_before_stdin_ends_still_get_their_replies():
 
 
 def test_the_end_of_stdin_waits_for_calls_only_a_while():
-    replies, code, seconds = run_probe([{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                         "params": {"name": "wait", "arguments": {"seconds": 30}}}], grace=1)
-    assert replies == {} and code == 0 and seconds < 10
+    # The short call still gets its reply after stdin ends; the long one is given up after the grace.
+    replies, code, seconds = run_probe([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "wait", "arguments": {"seconds": 30}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "wait", "arguments": {"seconds": 0.3}}}],
+        grace=1)
+    assert sorted(replies) == [2] and code == 0 and seconds < 10
 
 
 def test_a_lone_surrogate_in_a_request_still_gets_its_reply():
