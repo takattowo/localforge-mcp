@@ -5640,6 +5640,20 @@ def test_a_wait_in_a_sequential_batch_ends_when_its_call_has_no_time_left(tmp_pa
         server.processes.stop(holder, True)
 
 
+def test_a_cut_read_keeps_the_note_its_process_has(tmp_path, monkeypatch):
+    # status() notes a harmless exit (rg finding nothing, say): the batch's note goes after it, not over it.
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 2)
+    monkeypatch.setattr("agent_runtime.processes.harmless_exit", lambda *args: "exit 1 means no match.")
+    server = make(tmp_path)
+    done = server.processes.start([sys.executable, "-c", "raise SystemExit(1)"])["process_id"]
+    assert server.processes.wait(done, wait_ms=20000)["reason"] == "exited"
+    out = _direct(server, "batch", {"sequential": True, "calls": [
+        {"tool": "process", "arguments": {"action": "read", "process_id": done, "wait_ms": 20000}},
+        {"tool": "process", "arguments": {"action": "read", "process_id": done, "wait_ms": 20000, "max_lines": 5}}]})
+    notes = [entry["result"].get("note", "") for entry in out["results"]]
+    assert all(note.startswith("exit 1 means no match. waited ") for note in notes), notes
+
+
 def test_an_edit_check_is_stopped_when_its_call_has_no_time_left(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 5)
     slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]

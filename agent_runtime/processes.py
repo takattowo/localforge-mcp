@@ -160,6 +160,12 @@ def _cut_note(waited):
             "as Quick ends a tool call at 300 s")
 
 
+def _with_note(result, note):
+    """result with note after the one it may have (status() notes a harmless exit code)."""
+    result["note"] = f"{result['note']} {note}" if result.get("note") else note
+    return result
+
+
 def _ago(seconds):
     seconds = max(0, seconds)
     return f"{int(seconds)} s" if seconds < 120 else f"{int(seconds // 60)} min"
@@ -425,9 +431,9 @@ class ProcessManager:
             lost = bool(after and after < oldest - 1)
             if lines_mode:
                 lines, more, cursor = self._read_lines(item, int(after), regex, max_lines, limit_bytes, budget)
-                return {**self.status(process_id), "oldest_sequence": oldest, "cursor_lost": lost,
-                        "lines": lines, "more": more, "next_after": cursor,
-                        **({"note": _cut_note(wait)} if cut and not lines else {})}
+                reply = {**self.status(process_id), "oldest_sequence": oldest, "cursor_lost": lost,
+                         "lines": lines, "more": more, "next_after": cursor}
+                return _with_note(reply, _cut_note(wait)) if cut and not lines else reply
             spent = 0
             for chunk, text in self._unread(item, after):
                 size = len(text.encode("utf-8", "replace"))
@@ -454,7 +460,7 @@ class ProcessManager:
             for stream in ("stdout", "stderr"):
                 result[stream] = "".join(c["text"] for c in output if c["stream"] == stream)
         if cut and not output:
-            result["note"] = _cut_note(wait)
+            _with_note(result, _cut_note(wait))
         return result
 
     @staticmethod
@@ -683,7 +689,7 @@ class ProcessManager:
         result = {**self.status(process_id), "reason": reason, "matched": matched,
                   "next_after": hit[0] if hit is not None else last if reason != "matched" else scanned}
         if cut and reason == "timeout":
-            result["note"] = _cut_note(wait)
+            _with_note(result, _cut_note(wait))
         if len(raw) > cap:
             tail = raw[len(raw) - cap:].decode("utf-8", "ignore")
             result["tail_truncated"] = True
