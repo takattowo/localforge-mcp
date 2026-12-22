@@ -21,7 +21,7 @@ from .config import Config
 from .errors import RuntimeFault
 from .fit import fit as fit_reply
 from .security import PathPolicy, Policy, READ_ACTIONS
-from .processes import ProcessManager
+from .processes import CALL_SECONDS, ProcessManager
 from .capabilities import Capabilities, IMAGE_KEY, _clip
 from .hub import ACTIONS as MCP_ACTIONS, Hub
 from .lsp_bridge import ACTIONS as LSP_ACTIONS, LANGUAGES as LSP_LANGUAGES
@@ -559,7 +559,7 @@ DESCRIPTIONS = {
     "execute": "Run a command and wait for it, with structured output; argv arrays preferred. {shell_note}Long output is cut to head and tail and saved at stdout_path/stderr_path (up to max_capture_bytes; past process_buffer_bytes the oldest part is dropped and marked). A command still running at its timeout keeps running in the background instead of being killed (so does one that exited while a process it started still holds its output); the result has the output so far, error_type backgrounded, and a process_id for the process tool (read, stop). One call waits at most 270 s (Quick ends a tool call at 300 s): a longer timeout moves the command to the background then, and with kill_on_timeout it is stopped there at its timeout (process status shows ended: timeout). idle_timeout stops a command that prints nothing for that many seconds (error_type idle_timeout), such as one stuck on a prompt. A nonzero exit that means no match (rg, grep or findstr exit 1 with empty stderr; git grep 1) or success with info (robocopy 1 to 7; git diff --exit-code or --quiet 1) gives success true, the exit_code and a note. For long waits or polling, use the process tool instead of a long-timeout execute. Do not edit files with it; prefer the filesystem write, replace_text, or apply_patch actions.",
     "process": "Manage long-running processes with stable IDs, split streams, cursors, stdin, restart, and tree stop. wait blocks until a process exits or prints a line matching pattern (up to 270 s per call), so a build or test run needs no read polling. read with grep (regex) or max_lines returns only those finished lines, as lines [{stream, text}], with more and next_after. execute commands that outlive their timeout appear here with exec-* ids. For file edits, prefer the filesystem write, replace_text, or apply_patch actions.",
     "multi_search": "Run up to 16 independent searches in one call, e.g. {\"searches\": [{\"query\": \"UserService\", \"glob\": [\"*.py\"], \"label\": \"users\"}, {\"query\": \"TODO\", \"files_only\": true}]}. Each entry takes the same arguments as the search tool and returns the same grouped-by-file results. A failing entry is reported per-entry without failing the batch. For 'what should I read', pass ranges: true: every search's matches merged into line ranges ranked by how many searches hit them ([{path, start, end, hits, searches}], range_text adds the numbered lines), so one call names what to read.",
-    "batch": "Run up to 16 tool calls in one call, in parallel, e.g. {\"calls\": [{\"tool\": \"search\", \"arguments\": {\"query\": \"todo\"}}, {\"tool\": \"git\", \"arguments\": {\"action\": \"status\"}}]}. Each entry names a tool and its arguments; tool names may carry the host prefix (MyHost_localforge__search). Distinct paths run concurrently while edits to the same file serialize. Results come back with index and label; match on those. A failing call is reported per-call without failing the batch. For dependent steps (edit, then run tests, then git commit) pass sequential: true: calls run one at a time in order, and after the first failed call (an error, or a result with success false, such as a failing or backgrounded execute or git command) the rest come back as skipped, so the commit never runs when the tests fail. The reply adds completed (calls run without failure) and stopped_at (index of the failed call, or of the first call skipped because the run already took longer than execute_background_after_seconds, or null). Other results never stop the run: an edit whose check has ok false still counts as done, so check it yourself.",
+    "batch": "Run up to 16 tool calls in one call, in parallel, e.g. {\"calls\": [{\"tool\": \"search\", \"arguments\": {\"query\": \"todo\"}}, {\"tool\": \"git\", \"arguments\": {\"action\": \"status\"}}]}. Each entry names a tool and its arguments; tool names may carry the host prefix (MyHost_localforge__search). Distinct paths run concurrently while edits to the same file serialize. Results come back with index and label; match on those. A failing call is reported per-call without failing the batch. For dependent steps (edit, then run tests, then git commit) pass sequential: true: calls run one at a time in order, and after the first failed call (an error, or a result with success false, such as a failing or backgrounded execute or git command) the rest come back as skipped, so the commit never runs when the tests fail. The reply adds completed (calls run without failure) and stopped_at (index of the failed call, or of the first call skipped because the run already took longer than execute_background_after_seconds, or null). The calls of one batch share 280 s (Quick ends a tool call at 300 s): once that is used, an execute or git command still running moves to the background and a process wait or mcp call stops waiting. Other results never stop the run: an edit whose check has ok false still counts as done, so check it yourself.",
     "todo": "Persistent task list (TodoWrite-style) with get, add, update, delete, and clear. Keep it current across turns: add before starting work, mark in_progress while working, completed when done. State survives server restarts.",
     "program": (
         "Run Python on the user's PC that calls LocalForge tools in this server; only its return value comes back: chain calls, shrink big results.\n"
@@ -663,6 +663,7 @@ class Server:
         self.state = StateStore(cfg.state_file) if cfg.state_file else None
         self.cap = Capabilities(cfg, self.paths, self.policy, self.processes, self.state)
         self.processes.room = self.cap._room
+        self.processes.left = self.cap._left
         if not self.cap.lsp.on:
             self.schemas = {name: schema for name, schema in self.schemas.items() if name != "lsp"}
             self.descriptions = {name: text for name, text in self.descriptions.items() if name != "lsp"}
@@ -839,6 +840,11 @@ class Server:
         # The characters this call's reply may take, set by handle() for a direct call only: the calls it makes (a
         # batch's, a program's) see none, so their results come back whole.
         was_room, self.cap.calling.room = getattr(self.cap.calling, "room", None), room
+        # A direct call's time (Quick ends a tool call at 300 s), shared by the calls it makes on this thread: a
+        # sequential batch's, the edit checks of one patch (a batch hands it to its pool threads).
+        was_deadline = getattr(self.cap.calling, "deadline", None)
+        if top:
+            self.cap.calling.deadline = start + CALL_SECONDS
         try:
             # Calls on this thread now (batch and program run theirs here) know their image would be dropped.
             self.cap.images.dropped = not images
@@ -863,6 +869,7 @@ class Server:
         finally:
             outlined, self.cap.calling.outlined = self.cap.calling.outlined, was_outlined
             self.cap.calling.room = was_room
+            self.cap.calling.deadline = was_deadline
             self.cap.images.dropped = dropped
             self.cap.calling.program = in_program
             elapsed = int((time.monotonic() - start) * 1000)
@@ -1114,6 +1121,7 @@ class Server:
             specs.append((index, name, dict(arguments), call.get("label")))
         results: list[dict] = [None] * len(specs)
         in_program = getattr(self.cap.calling, "program", False)
+        deadline = getattr(self.cap.calling, "deadline", None)
 
         def finish(reply):
             for index, note in notes.items():
@@ -1121,8 +1129,9 @@ class Server:
             return reply
 
         def run(index, name, arguments, label):
-            # A batch's calls run on pool threads, which know nothing of the program that may have called it.
-            self.cap.calling.program = in_program
+            # A batch's calls run on pool threads, which know nothing of the program that may have called it, nor of
+            # the time its call has left.
+            self.cap.calling.program, self.cap.calling.deadline = in_program, deadline
             if name in ("batch", "program"):
                 results[index] = {"index": index, "tool": name, "label": label,
                                   "error": {"code": "invalid_arguments",

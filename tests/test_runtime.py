@@ -5576,6 +5576,100 @@ def test_edit_checks_stay_in_the_foreground_past_one_call(tmp_path, monkeypatch)
     assert _exec_entries(server) == []
 
 
+def _direct(server, name, arguments):
+    """A direct tools/call, as Quick sends one, with its reply parsed."""
+    reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": name, "arguments": arguments}})
+    return json.loads(reply["result"]["content"][0]["text"])
+
+
+@pytest.mark.parametrize("kill", [False, True])
+def test_the_calls_of_a_sequential_batch_share_one_calls_time(tmp_path, monkeypatch, kill):
+    # Quick ends a tool call at 300 s: a command a later call of the batch starts waits only for what is left of the
+    # batch's time, then goes on in the background (with kill_on_timeout until its own timeout).
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 3)
+    server = make(tmp_path)
+    holder = server.processes.start([sys.executable, "-c", "import time; time.sleep(60)"])["process_id"]
+    pid = None
+    try:
+        started = time.monotonic()
+        out = _direct(server, "batch", {"sequential": True, "calls": [
+            {"tool": "process", "arguments": {"action": "wait", "process_id": holder, "wait_ms": 1500}},
+            {"tool": "execute", "arguments": {"command": [sys.executable, "-c", "import time; time.sleep(60)"],
+                                              "timeout": 20, "kill_on_timeout": kill}},
+            {"tool": "todo", "arguments": {"action": "get"}}]})
+        elapsed = time.monotonic() - started
+        waited, ran = out["results"][0]["result"], out["results"][1]["result"]
+        pid = ran.get("process_id")
+        assert waited["reason"] == "timeout", waited
+        assert ran["error_type"] == "backgrounded" and pid and "Its batch had only" in ran["hint"], ran
+        assert ("stopped at its 20 s timeout" in ran["hint"]) is kill, ran["hint"]
+        assert out["stopped_at"] == 1 and out["results"][2]["skipped"], out
+        assert elapsed < 3 + 2.5, elapsed
+    finally:
+        for process_id in (holder, pid):
+            if process_id:
+                server.processes.stop(process_id, True)
+
+
+def test_a_direct_calls_time_ends_with_it(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 1)
+    server = make(tmp_path)
+    _direct(server, "todo", {"action": "get"})
+    # The same thread, outside any tools/call: nothing of that call's time is left to cut this one short.
+    out = server.call("execute", {"command": [sys.executable, "-c", "import time; time.sleep(2)"]})
+    assert out["success"], out
+
+
+def test_a_wait_in_a_sequential_batch_ends_when_its_call_has_no_time_left(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 3)
+    server = make(tmp_path)
+    holder = server.processes.start([sys.executable, "-c", "import time; time.sleep(60)"])["process_id"]
+    try:
+        started = time.monotonic()
+        out = _direct(server, "batch", {"sequential": True, "calls": [
+            {"tool": "process", "arguments": {"action": "wait", "process_id": holder, "wait_ms": wait_ms}}
+            for wait_ms in (1500, 20000)]})
+        assert [entry["result"]["reason"] for entry in out["results"]] == ["timeout", "timeout"], out
+        assert time.monotonic() - started < 3 + 1.5
+    finally:
+        server.processes.stop(holder, True)
+
+
+def test_an_edit_check_is_stopped_when_its_call_has_no_time_left(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 2)
+    slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]
+    server = make(tmp_path, edit_checks={"*.chk": slow}, edit_check_timeout_seconds=20)
+    started = time.monotonic()
+    check = _direct(server, "filesystem", {"action": "write", "path": "a.chk", "content": "x"})["check"]
+    assert check["ok"] is False and check["error_type"] == "timeout", check
+    assert "the time its call had left" in check.get("note", ""), check
+    assert time.monotonic() - started < 2 + 2.5
+    assert _exec_entries(server) == []
+
+
+@pytest.mark.parametrize("in_batch", [False, True])
+def test_the_edit_checks_of_one_patch_share_its_calls_time(tmp_path, monkeypatch, in_batch):
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 4)
+    slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]
+    server = make(tmp_path, edit_checks={"*.chk": slow}, edit_check_timeout_seconds=3)
+    patch = "".join(f"--- /dev/null\n+++ b/{name}.chk\n@@ -0,0 +1 @@\n+x\n" for name in "abc")
+    arguments = {"action": "apply_patch", "path": ".", "patch": patch}
+    started = time.monotonic()
+    if in_batch:
+        # A parallel batch's calls run on pool threads: they share its call's time all the same.
+        out = _direct(server, "batch", {"calls": [{"tool": "filesystem", "arguments": arguments}]})
+        out = out["results"][0]["result"]
+    else:
+        out = _direct(server, "filesystem", arguments)
+    elapsed = time.monotonic() - started
+    checks = [entry["check"] for entry in out["files"]]
+    assert checks[0]["error_type"] == "timeout" and "note" not in checks[0], checks
+    assert checks[-1]["ok"] is False and checks[-1]["error"].startswith("not run"), checks
+    assert elapsed < 4 + 2.5, elapsed
+    assert _exec_entries(server) == []
+
+
 def test_edit_checks_stay_bounded(tmp_path):
     slow = [sys.executable, "-c", "import time; time.sleep(30)", "{path}"]
     server = make(tmp_path, edit_checks={"*.chk": slow}, edit_check_timeout_seconds=1)

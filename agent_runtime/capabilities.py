@@ -31,7 +31,7 @@ from .lsp_bridge import LspBridge
 from .patch import build_new as build_patched
 from .patch import parse as parse_diff
 from .patch import typography as _typography
-from .processes import MAX_WAIT_MS, harmless_exit, held
+from .processes import CALL_SECONDS, MAX_WAIT_MS, harmless_exit, held
 from .security import coerce_command, find_program, find_rg, git_environment, redact, safe_environment
 
 # pypdf reads pages on demand, but a PDF this big is still too slow to page through.
@@ -1271,6 +1271,11 @@ class Capabilities:
     def _room(self):
         """Characters the reply of the direct tools/call this thread runs may take (Server.call sets it), else None."""
         return getattr(self.calling, "room", None)
+
+    def _left(self):
+        """Seconds the direct tools/call this thread runs has left (Server.call sets its deadline), else None."""
+        deadline = getattr(self.calling, "deadline", None)
+        return None if deadline is None else max(0.0, deadline - time.monotonic())
 
     def _call_cwd(self, cwd):
         """The folder a call's relative paths resolve against: its own cwd
@@ -2672,14 +2677,21 @@ class Capabilities:
         if argv is None or not target.is_file():
             return
         command = [part.replace("{path}", str(target)) for part in argv]
+        timeout = min(self.cfg.edit_check_timeout_seconds, MAX_WAIT_MS / 1000)
+        # The edit checks of one call (a patch's files, a batch's edits) share its time.
+        left = self._left()
+        if left is not None and left < 1:
+            result["check"] = {"ok": False, "command": command, "error": (
+                f"not run: its call had no time left (the checks of one call share {CALL_SECONDS} s, as Quick ends a "
+                "tool call at 300 s); run it yourself")}
+            return
         try:
-            # kill_on_timeout: a check must never outlive its timeout, which is at most one call's wait, so it
-            # stays in the foreground.
+            # kill_on_timeout and foreground: a check never outlives its timeout (at most one call's wait) or the time
+            # its call has left, and never moves to the background.
             # The file's own folder, not the shared runtime cwd: a linter there finds that repo's config.
             # The user's own command: its exit code counts as is, and no idle_timeout default.
-            run = self._execute(command, cwd=str(target.parent),
-                                timeout=min(self.cfg.edit_check_timeout_seconds, MAX_WAIT_MS / 1000),
-                                kill_on_timeout=True, idle_timeout=0, raw_exit=True)
+            run = self._execute(command, cwd=str(target.parent), timeout=timeout, kill_on_timeout=True, idle_timeout=0,
+                                raw_exit=True, foreground=True)
         except RuntimeFault as e:
             result["check"] = {"ok": False, "command": command, "error": e.message}
             return
@@ -2689,6 +2701,9 @@ class Capabilities:
         output, _ = _clip_ends((run["stdout"] + run["stderr"]).strip(), EDIT_CHECK_OUTPUT_BYTES)
         result["check"] = {"ok": False, "command": command, "exit_code": run["exit_code"],
                            "error_type": run["error_type"], "output": output}
+        if run["error_type"] == "timeout" and left is not None and left < timeout:
+            result["check"]["note"] = (f"stopped after {int(left * 10) / 10:g} s, the time its call had left, not at "
+                                       f"its {timeout:g} s timeout")
         for key in ("stdout_path", "stderr_path"):
             if key in run:
                 result["check"][key] = run[key]
@@ -4088,9 +4103,10 @@ class Capabilities:
         return self._execute(command, cwd, timeout, shell, env, input, kill_on_timeout, cancel, idle_timeout)
 
     def _execute(self, command, cwd=None, timeout=None, shell=False, env=None, input=None,
-                 kill_on_timeout=False, cancel=None, idle_timeout=None, raw_exit=False):
-        # raw_exit (edit checks only, never an argument of the tool): every nonzero exit code fails,
-        # even one harmless_exit has a note for.
+                 kill_on_timeout=False, cancel=None, idle_timeout=None, raw_exit=False, foreground=False):
+        # raw_exit and foreground (edit checks only, never arguments of the tool): every nonzero exit code fails,
+        # even one harmless_exit has a note for; the command never moves to the background, so its timeout is cut to
+        # the time its call has left.
         work = self.paths.resolve(cwd or ".", cwd=self.cwd, access="read", must_exist=True)
         command = coerce_command(command)
         stdin_bytes = None
@@ -4106,9 +4122,16 @@ class Capabilities:
         # gateway timeouts; one that must stay bounded keeps the old default.
         fallback = self.cfg.default_timeout_seconds if kill_on_timeout else self.cfg.execute_background_after_seconds
         effective_timeout = float(timeout or fallback)
+        call_left = self._left()
+        if foreground and call_left is not None:
+            effective_timeout = min(effective_timeout, call_left)
         # Quick ends a tool call at 300 s, so one call waits at most MAX_WAIT_MS, as process wait does: a command still
-        # running then goes on in the background, with kill_on_timeout too (stopped there at its timeout).
+        # running then goes on in the background, with kill_on_timeout too (stopped there at its timeout). The calls of
+        # one batch share its call's time (short): one waits at most what is left of it.
         waited = min(effective_timeout, MAX_WAIT_MS / 1000)
+        short = call_left is not None and call_left < waited
+        if short:
+            waited = int(call_left * 10) / 10
         capped = waited < effective_timeout
         deadline = started + waited
         try:
@@ -4191,8 +4214,10 @@ class Capabilities:
                 error_type = "timeout"
                 drain()
                 limit = f"max_processes ({self.cfg.max_processes}) is reached"
-                early = (f" after {waited:g} s, before its {effective_timeout:g} s timeout (one call waits at most "
-                         f"{waited:g} s: Quick ends a tool call at 300 s)")
+                why = (f"its batch had no more time, as its calls share {CALL_SECONDS} s" if short
+                       else f"one call waits at most {waited:g} s")
+                early = (f" after {waited:g} s, before its {effective_timeout:g} s timeout ({why}: Quick ends a tool "
+                         "call at 300 s)")
                 if running:
                     if may_background:
                         hint = (f"The command was stopped{early if capped else ' at its timeout'} instead of moving "
@@ -4258,12 +4283,17 @@ class Capabilities:
                 hint = (f"The command exited, but a process it started still held its output open after "
                         f"{waited:g} s, so it is kept as process {item.id}: process read with that "
                         f"process_id (after={last}, wait_ms) shows new output, process stop ends it.")
-            if capped and kill_on_timeout:
-                hint += (f" One call waits at most {waited:g} s: Quick ends a tool call at 300 s. It is stopped at its "
-                         f"{effective_timeout:g} s timeout (kill_on_timeout); process status then shows ended: timeout.")
+            if capped and short:
+                hint += (f" Its batch had only {waited:g} s left: the calls of one batch share {CALL_SECONDS} s, as "
+                         "Quick ends a tool call at 300 s.")
+            elif capped and kill_on_timeout:
+                hint += f" One call waits at most {waited:g} s: Quick ends a tool call at 300 s."
             elif capped:
                 hint += (f" One call waits at most {waited:g} s, not the {effective_timeout:g} s timeout: Quick ends a "
                          "tool call at 300 s.")
+            if capped and kill_on_timeout:
+                hint += (f" It is stopped at its {effective_timeout:g} s timeout (kill_on_timeout); process status then "
+                         "shows ended: timeout.")
         if and_or_failed:
             hint = ("Windows PowerShell 5.1 has no && or ||. Chain with ; "
                     "(or 'if ($?) { ... }'), or make separate calls.")

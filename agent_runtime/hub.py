@@ -1185,6 +1185,10 @@ class Hub:
                                             not 0 < timeout_seconds < math.inf):  # NaN and inf fail too
             raise RuntimeFault("invalid_arguments", "timeout_seconds must be a positive number")
         limit = float(min(timeout_seconds or spec["timeout_seconds"], MAX_CALL_SECONDS))
+        # The calls of one batch share its call's time: one waits at most what is left of it.
+        left = self.processes.left()
+        if left is not None:
+            limit = min(limit, left)
         deadline = time.monotonic() + limit
         inst = self._instance(server, session, hold=True)
         try:

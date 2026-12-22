@@ -23,6 +23,9 @@ WAIT_TAIL_LINES = 40
 MAX_WAIT_TAIL_LINES = 1000
 # Quick ends a tool call at 300 s: a wait may block up to 270 s, a read for new output up to 60 s.
 MAX_WAIT_MS = 270_000
+# The calls one tools/call makes (a batch's, the edit checks of one patch) share this many seconds: each wait in them
+# is cut to what is left.
+CALL_SECONDS = 280
 # wait match marks kept per process (see Managed.marks).
 MAX_WAIT_MARKS = 32
 # What one chunk of a read with format chunks takes in JSON besides its text (seq, stream, at).
@@ -166,6 +169,8 @@ class ProcessManager:
         self.lock = threading.RLock()
         # The characters a direct call's reply may take, or None: the server points it at its own.
         self.room = lambda: None
+        # Seconds the direct call this thread runs has left, or None: the server points it at its own.
+        self.left = lambda: None
 
     @staticmethod
     def _creation():
@@ -559,7 +564,10 @@ class ProcessManager:
         tail_lines = max(1, min(int(tail_lines), MAX_WAIT_TAIL_LINES))
         item = self._get(process_id)
         after = int(after)
-        deadline = time.monotonic() + min(max(int(wait_ms), 0), MAX_WAIT_MS) / 1000
+        seconds = min(max(int(wait_ms), 0), MAX_WAIT_MS) / 1000
+        # The calls of one batch share its call's time: a wait in one ends when that is up.
+        left = self.left()
+        deadline = time.monotonic() + (seconds if left is None else min(seconds, left))
         matched, reason, hit = None, "timeout", None
 
         def first_match(lines):

@@ -925,6 +925,23 @@ def test_a_server_stopped_before_its_start_runs_starts_no_process(tmp_path, monk
     assert failed["error_type"] == "start_failed" and pids == []
 
 
+def test_an_mcp_call_in_a_sequential_batch_stops_when_its_call_has_no_time_left(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_runtime.server.CALL_SECONDS", 4)
+    server = hub(tmp_path, {"fake": fake()})
+    assert mcp(server, action="call", server="fake", tool="echo", arguments={"message": "up"})["success"]
+
+    def slow(seconds):
+        return {"tool": "mcp", "arguments": {"action": "call", "server": "fake", "tool": "slow",
+                                              "arguments": {"seconds": seconds}}}
+    started = time.monotonic()
+    reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "batch", "arguments": {"sequential": True, "calls": [slow(1.5), slow(30)]}}})
+    out = json.loads(reply["result"]["content"][0]["text"])
+    first, second = (entry["result"] for entry in out["results"])
+    assert first["success"] and second["success"] is False and second["error_type"] == "timeout", out
+    assert time.monotonic() - started < 4 + 2, out
+
+
 def test_a_malformed_message_does_not_stop_the_reader(tmp_path):
     server = hub(tmp_path, {"fake": fake()})
     assert mcp(server, action="call", server="fake", tool="bad_id", timeout_seconds=5)["content"] == ["fine"]
