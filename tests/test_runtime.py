@@ -978,6 +978,40 @@ def test_process_gc_cap_evicts_oldest_exited(tmp_path):
     for pid in ("ev-2", "ev-3"):
         server.processes.stop(pid, True)
 
+def test_an_exited_process_is_kept_process_ttl_seconds_after_it_ends(tmp_path):
+    # Counted from its start, a job that ran longer than process_ttl_seconds lost its output and exit code at the
+    # first execute, process start or process list after it ended.
+    server = make(tmp_path, process_ttl_seconds=1, max_processes=10)
+    server.processes.start([sys.executable, "-c", "import time; time.sleep(1.5); print('done')"], process_id="long-1")
+    assert server.processes.wait("long-1", wait_ms=20000)["reason"] == "exited"
+    assert "long-1" in [p["process_id"] for p in server.processes.list()]
+    assert "done" in server.processes.read("long-1")["stdout"]
+    time.sleep(1.2)
+    assert "long-1" not in [p["process_id"] for p in server.processes.list()]
+
+def test_at_max_processes_the_entry_that_ended_longest_ago_goes_first(tmp_path):
+    server = make(tmp_path, process_ttl_seconds=1000, max_processes=2)
+    server.processes.start([sys.executable, "-c", "import time; time.sleep(3)"], process_id="ev-long")
+    server.processes.start([sys.executable, "-c", "pass"], process_id="ev-short")
+    for pid in ("ev-short", "ev-long"):
+        assert server.processes.wait(pid, wait_ms=20000)["reason"] == "exited"
+    server.processes.start([sys.executable, "-c", "pass"], process_id="ev-new")
+    server.processes.wait("ev-new", wait_ms=20000)
+    # ev-long started first but ended last, so ev-short goes.
+    assert {p["process_id"] for p in server.processes.list()} == {"ev-long", "ev-new"}
+
+# The command exits at once; what it starts holds its output pipes for about 2 s more.
+_SHORT_HOLD = ("ping -n 2 127.0.0.1 >nul & echo parent & start /b ping -n 3 127.0.0.1" if os.name == "nt"
+               else "echo parent; (sleep 2) &")
+
+def test_an_entry_whose_output_was_held_is_kept_process_ttl_seconds_after_the_output_ends(tmp_path):
+    server = make(tmp_path, process_ttl_seconds=1, max_processes=10)
+    server.processes.start(_SHORT_HOLD, process_id="held-1")
+    assert _pipes_close(server.processes._get("held-1"), 20)
+    assert "held-1" in [p["process_id"] for p in server.processes.list()]
+    time.sleep(1.2)
+    assert "held-1" not in [p["process_id"] for p in server.processes.list()]
+
 def test_process_not_found_names_known_ids(tmp_path):
     server = make(tmp_path)
     server.processes.start([sys.executable, "-c", "print('done')"], process_id="known-1")
@@ -5550,8 +5584,10 @@ def test_execute_kills_a_grandchild_holding_the_pipes_on_kill_on_timeout(tmp_pat
 
 def _fake_entry(code, pumps=(), job=None, started=None):
     import types
+    started = time.time() if started is None else started
+    # An exited one ended as it started.
     return types.SimpleNamespace(proc=types.SimpleNamespace(pid=4242, poll=lambda: code), pumps=list(pumps),
-                                 job=job, started=time.time() if started is None else started, ended=None,
+                                 job=job, started=started, done=None if code is None else started, ended=None,
                                  lock=threading.RLock())
 
 

@@ -74,6 +74,8 @@ class Managed:
     # Why stopping it at its idle timeout failed, if it did, and whether a stop has worked since.
     stop_error: str | None = None
     stopped_ok: bool = False
+    # When it ended, exited with its output pipes closed (time.time(), see _reap): process_ttl_seconds counts from it.
+    done: float | None = None
 
     def __post_init__(self):
         self.chunk_cond = threading.Condition(self.lock)
@@ -180,13 +182,14 @@ class ProcessManager:
         ttl = int(self.cfg.process_ttl_seconds)
         with self.lock:
             live = {k: v for k, v in self.items.items()
-                    if v.proc.poll() is None or held(v) or (now - v.started) < ttl}
+                    if v.proc.poll() is None or held(v) or v.done is None or now - v.done < ttl}
             for key in self.items:
                 if key not in live:
                     self.gone[key] = (now, "its entry expired (process_ttl_seconds)")
             if len(live) > int(self.cfg.max_processes):
+                # The ones that ended longest ago go first.
                 exited = sorted(((k, v) for k, v in live.items() if v.proc.poll() is not None and not held(v)),
-                                key=lambda kv: kv[1].started)
+                                key=lambda kv: (kv[1].done or now, kv[1].started))
                 drop = len(live) - int(self.cfg.max_processes)
                 for key, _ in exited[:drop]:
                     live.pop(key, None)
@@ -230,6 +233,14 @@ class ProcessManager:
                 # the stream closes, even without new chunks.
                 item.chunk_cond.notify_all()
             pipe.close()
+
+    @staticmethod
+    def _reap(item):
+        """Stamp item.done once it exited and its output pipes closed (what it started may hold them longer)."""
+        item.proc.wait()
+        for pump in item.pumps:
+            pump.join()
+        item.done = time.time()
 
     def start(self, command, cwd=None, shell=False, env=None, process_id=None, base_cwd=None, idle_timeout=None):
         return self.status(self.spawn(command, cwd, shell, env, process_id, base_cwd, idle_timeout=idle_timeout).id)
@@ -282,6 +293,7 @@ class ProcessManager:
             pump = threading.Thread(target=self._pump, args=(item, pipe, stream), daemon=True)
             item.pumps.append(pump)
             pump.start()
+        threading.Thread(target=self._reap, args=(item,), daemon=True).start()
         if idle:
             threading.Thread(target=self._watch_idle, args=(item,), daemon=True).start()
         return item
