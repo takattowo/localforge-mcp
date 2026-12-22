@@ -20,7 +20,7 @@ probe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe)
 
 
-def quick_count(result):
+def counted_by_quick(result):
     """What Quick counts for a result, as measured in December 2026: its text's code points, or, for a result it
     shows as an error (isError, or a JSON text with a top-level success false), 58 + len(json.dumps(text))."""
     text = result["content"][0]["text"]
@@ -69,7 +69,7 @@ class Quick:
 @pytest.mark.parametrize("kind", ["text", "mixed"])
 def test_a_reply_has_the_size_asked_as_quick_counts_it(kind, error, chars):
     result = Quick().call("reply", {"chars": chars, "kind": kind, "error": error})
-    assert quick_count(result) == chars
+    assert counted_by_quick(result) == chars
     assert result.get("isError", False) is (error == "flag")
 
 
@@ -103,25 +103,24 @@ def test_an_error_reply_holds_far_fewer_code_points_than_quick_counts(error):
     assert len(text) < 12_000
 
 
-@pytest.mark.parametrize("arguments, words", [
-    ({"chars": 10}, "at least"), ({"chars": 3000, "kind": "emoji"}, "kind"), ({"chars": 3000, "error": "maybe"}, "error"),
-    ({"chars": 3000, "label": "two words"}, "label"), ({"chars": "many"}, "chars"), ({}, "chars"),
-    ({"chars": 2.5}, "chars"), ({"chars": True}, "chars")])
-def test_a_bad_reply_request_is_refused_with_a_reason(arguments, words):
-    result = Quick().call("reply", arguments)
+@pytest.mark.parametrize("tool, arguments, words", [
+    ("reply", {"chars": 10}, "at least"), ("reply", {"chars": 3000, "kind": "emoji"}, "kind"),
+    ("reply", {"chars": 3000, "error": "maybe"}, "error"), ("reply", {"chars": 3000, "label": "two words"}, "label"),
+    ("reply", {"chars": "many"}, "chars"), ("reply", {}, "chars"), ("reply", {"chars": 2.5}, "chars"),
+    ("reply", {"chars": True}, "chars"), ("wait", {"seconds": -1}, "seconds"), ("wait", {"seconds": "soon"}, "seconds"),
+    ("image", {"bytes": 10}, "bytes"), ("image", {}, "bytes")])
+def test_a_bad_request_is_refused_with_a_reason(tool, arguments, words):
+    result = Quick().call(tool, arguments)
     assert result["isError"] and words in result["content"][0]["text"]
 
 
 def test_a_number_sent_as_text_still_counts():
     # Quick can send a schema's number as text.
-    assert quick_count(Quick().call("reply", {"chars": "2500"})) == 2500
+    assert counted_by_quick(Quick().call("reply", {"chars": "2500"})) == 2500
 
 
-@pytest.mark.parametrize("size", [300, 4_096, 1_500_000, 1_950_000])
-def test_an_image_is_a_valid_incompressible_png_of_the_exact_size(size):
-    line, block = Quick().call("image", {"bytes": size, "label": "img"})["content"]
-    data = base64.b64decode(block["data"])
-    assert block["type"] == "image" and block["mimeType"] == "image/png" and len(data) == size
+def png_chunks(data):
+    """A PNG's chunks as (kind, body), each checked against its CRC."""
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     chunks, at = [], 8
     while at < len(data):
@@ -131,6 +130,15 @@ def test_an_image_is_a_valid_incompressible_png_of_the_exact_size(size):
         chunks.append((kind, body))
         at += 12 + length
     assert chunks[0][0] == b"IHDR" and chunks[-1][0] == b"IEND"
+    return chunks
+
+
+@pytest.mark.parametrize("size", [300, 4_096, 1_500_000, 1_950_000])
+def test_an_image_is_a_valid_incompressible_png_of_the_exact_size(size):
+    line, block = Quick().call("image", {"bytes": size, "label": "img"})["content"]
+    data = base64.b64decode(block["data"])
+    assert block["type"] == "image" and block["mimeType"] == "image/png" and len(data) == size
+    chunks = png_chunks(data)
     width, height = struct.unpack(">II", chunks[0][1][:8])
     rows = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
     assert len(rows) == height * (1 + 3 * width)
@@ -138,6 +146,14 @@ def test_an_image_is_a_valid_incompressible_png_of_the_exact_size(size):
     assert len(zlib.compress(rows, 6)) > 0.95 * len(rows)
     assert line["text"].startswith("PROBE-IMAGE img ") and f"png_bytes={size} " in line["text"]
     assert f"base64_chars={len(block['data'])} " in line["text"]
+
+
+def test_every_small_image_size_comes_out_exact():
+    # Sizes step through every way the padding can land: none, too little for a chunk, a short or long one.
+    for size in range(300, 5000, 7):
+        data, width, height = probe.make_png(size)
+        assert len(data) == size, size
+        assert struct.unpack(">II", png_chunks(data)[0][1][:8]) == (width, height)
 
 
 def test_a_wait_reports_progress_only_to_a_request_with_a_token(monkeypatch):

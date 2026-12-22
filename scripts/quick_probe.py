@@ -55,8 +55,9 @@ BASELINE = {
                    "localforge": "the error flag where server.py fits a reply"},
     "counted_alone": {"value": True, "means": "each result gets the whole cut, also several in one turn",
                       "localforge": "every direct reply gets all of max_reply_chars"},
-    "call_limit_s": {"value": 300, "error": "SNCS outpost invoke error (500)",
-                     "means": "Quick ends a tool call after this many seconds and drops a later reply",
+    "call_limit_s": {"value": 300, "error": "outpost invoke error (500)",
+                     "means": "Quick ends a tool call after this many seconds, with an error holding that text, and "
+                              "drops a later reply",
                      "localforge": "MAX_WAIT_MS 270000 and CALL_SECONDS 280 (processes.py), MAX_CALL_SECONDS 280 "
                                    "(hub.py), program_max_timeout_seconds 280 (config.py), the 300 s in tool "
                                    "descriptions and docs"},
