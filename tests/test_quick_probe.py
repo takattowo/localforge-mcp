@@ -107,7 +107,8 @@ def test_an_error_reply_holds_far_fewer_code_points_than_quick_counts(error):
     ("reply", {"chars": 10}, "at least"), ("reply", {"chars": 3000, "kind": "emoji"}, "kind"),
     ("reply", {"chars": 3000, "error": "maybe"}, "error"), ("reply", {"chars": 3000, "label": "two words"}, "label"),
     ("reply", {"chars": "many"}, "chars"), ("reply", {}, "chars"), ("reply", {"chars": 2.5}, "chars"),
-    ("reply", {"chars": True}, "chars"), ("wait", {"seconds": -1}, "seconds"), ("wait", {"seconds": "soon"}, "seconds"),
+    ("reply", {"chars": True}, "chars"), ("reply", {"chars": 10 ** 400}, "chars"), ("wait", {"seconds": -1}, "seconds"),
+    ("wait", {"seconds": "soon"}, "seconds"), ("wait", {"seconds": 10 ** 400}, "seconds"),
     ("image", {"bytes": 10}, "bytes"), ("image", {}, "bytes")])
 def test_a_bad_request_is_refused_with_a_reason(tool, arguments, words):
     result = Quick().call(tool, arguments)
@@ -117,6 +118,34 @@ def test_a_bad_request_is_refused_with_a_reason(tool, arguments, words):
 def test_a_number_sent_as_text_still_counts():
     # Quick can send a schema's number as text.
     assert counted_by_quick(Quick().call("reply", {"chars": "2500"})) == 2500
+
+
+@pytest.mark.parametrize("error", ["no", "flag", "success_false"])
+def test_the_smallest_reply_with_the_longest_label_is_exact(error):
+    label = "L" * 40
+    refused = Quick().call("reply", {"chars": 1, "error": error, "label": label})
+    found = re.search(r"at least (\d+)", refused["content"][0]["text"])
+    assert found, refused
+    least = int(found.group(1))
+    assert counted_by_quick(Quick().call("reply", {"chars": least, "error": error, "label": label})) == least
+    assert Quick().call("reply", {"chars": least - 1, "error": error, "label": label})["isError"]
+
+
+@pytest.mark.parametrize("kind, error", [("text", "no"), ("mixed", "no"), ("mixed", "flag")])
+def test_the_largest_reply_is_exact(kind, error):
+    assert counted_by_quick(Quick().call("reply", {"chars": 2_000_000, "kind": kind, "error": error})) == 2_000_000
+
+
+def test_every_failure_still_gets_a_reply(monkeypatch):
+    # A call left without a reply would hold Quick until its time limit.
+    def broken(*args):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(probe, "make_text", broken)
+    quick = Quick()
+    failed = quick.call("reply", {"chars": 3000})
+    assert failed["isError"] and "RuntimeError: boom" in failed["content"][0]["text"]
+    odd = quick.call(["reply"])
+    assert odd["isError"] and "no tool named" in odd["content"][0]["text"]
 
 
 def png_chunks(data):
@@ -196,12 +225,16 @@ def test_info_shows_the_client_quick_connected_with_and_the_baseline():
     assert seen["initialized"] and seen["baseline"]["reply_cut"]["value"] == 20_000
 
 
-def test_info_stays_under_quicks_cut_however_many_calls_it_saw():
+def test_info_stays_under_quicks_cut_however_many_calls_it_saw(monkeypatch):
+    monkeypatch.setattr(probe, "INFO_CHARS", 6000)
     quick = Quick()
-    for _ in range(80):
+    for _ in range(probe.KEEP_CALLS):
         quick.call("reply", {"chars": 2000, "kind": "mixed"})
     text = quick.call("info")["content"][0]["text"]
-    assert len(text) <= 19_000 and json.loads(text)["calls"]
+    calls = json.loads(text)["calls"]
+    assert len(text) <= 6000 and 0 < len(calls) < probe.KEEP_CALLS
+    # The newest calls stay: the last listed is the info call itself.
+    assert calls[-1]["tool"] == "info"
 
 
 def test_other_requests_get_their_mcp_answers():
@@ -237,3 +270,17 @@ def test_the_server_speaks_newline_delimited_json_over_stdio():
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def test_calls_sent_before_stdin_ends_still_get_their_replies():
+    proc = subprocess.Popen([sys.executable, "-u", str(PATH)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    requests = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "reply", "arguments": {"chars": 3000}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "image", "arguments": {"bytes": 3_000_000}}}]
+    try:
+        out, _ = proc.communicate("".join(json.dumps(r) + "\n" for r in requests).encode("utf-8"), timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    replies = {message["id"]: message for message in map(json.loads, out.splitlines())}
+    assert sorted(replies) == [1, 2] and proc.returncode == 0
+    assert len(base64.b64decode(replies[2]["result"]["content"][1]["data"])) == 3_000_000

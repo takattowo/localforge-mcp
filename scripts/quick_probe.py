@@ -26,6 +26,8 @@ KEEP_CALLS = 40
 INFO_CHARS = 19_000
 # Calls remembered for info and for cancels.
 REMEMBER_CALLS = 200
+# When stdin ends, the calls already sent get this many seconds to reply before the probe exits.
+EOF_GRACE_SECONDS = 10
 # Quick counts a result it shows as an error as its result envelope, escaped with json's defaults:
 # 58 + len(json.dumps(text)).
 ERROR_ENVELOPE = 58
@@ -213,7 +215,7 @@ def _integer(arguments, name, low, high):
     value, problem = arguments.get(name), f"{name} must be a whole number from {low} to {high}"
     try:
         number = float(value)  # Quick can send a number as text
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(problem) from None
     if isinstance(value, bool) or not number.is_integer() or not low <= number <= high:
         raise ValueError(problem)
@@ -224,7 +226,7 @@ def _number(arguments, name, low, high):
     value, problem = arguments.get(name), f"{name} must be a number from {low} to {high}"
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(problem) from None
     if isinstance(value, bool) or not low <= number <= high:  # NaN fails too
         raise ValueError(problem)
@@ -251,6 +253,7 @@ class Probe:
     def __init__(self, send):
         self._send, self._lock = send, threading.Lock()
         self._calls = {}  # json.dumps(request id): (record, cancel event), oldest first
+        self._threads = []  # the calls' threads, for main to let them finish at the end of stdin
         self.client, self.initialized, self.others, self.started = None, False, {}, _now()
 
     def handle(self, message):
@@ -297,12 +300,19 @@ class Probe:
                   "progress_token": "progressToken" in meta, "meta": sorted(meta), "progress_sent": 0,
                   "cancelled": None, "replied": None, "ended": None, "seconds": None}
         cancel = threading.Event()
+        thread = threading.Thread(target=self._run, args=(request_id, params.get("name"), arguments,
+                                                          meta.get("progressToken"), record, cancel), daemon=True)
         with self._lock:
             self._calls[json.dumps(request_id)] = (record, cancel)
             while len(self._calls) > REMEMBER_CALLS:
                 self._calls.pop(next(iter(self._calls)))
-        threading.Thread(target=self._run, args=(request_id, params.get("name"), arguments, meta.get("progressToken"),
-                                                 record, cancel), daemon=True).start()
+            self._threads = [t for t in self._threads if t.is_alive()] + [thread]
+        thread.start()
+
+    def running(self):
+        """The calls' threads still running."""
+        with self._lock:
+            return [t for t in self._threads if t.is_alive()]
 
     def _cancel(self, request_id):
         with self._lock:
@@ -319,12 +329,13 @@ class Probe:
     def _run(self, request_id, name, arguments, token, record, cancel):
         started = time.monotonic()
         try:
-            if name not in TOOL_RUN:
+            if not isinstance(name, str) or name not in TOOL_RUN:
                 raise ValueError(f"no tool named {name!r}; the tools are {', '.join(TOOL_RUN)}")
             result = TOOL_RUN[name](self, arguments, token, record, cancel)
-        except ValueError as e:
-            self._note(record, refused=str(e))
-            result = {"content": [{"type": "text", "text": f"{name}: {e}"}], "isError": True}
+        except Exception as e:  # every call gets a reply: without one, Quick waits out its limit
+            problem = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}"
+            self._note(record, refused=problem)
+            result = {"content": [{"type": "text", "text": f"{name}: {problem}"}], "isError": True}
         if result is not None and not cancel.is_set():  # MCP: a cancelled request gets no reply
             self._answer(request_id, result)
             self._note(record, replied=_now())
@@ -356,6 +367,8 @@ class Probe:
         seconds = _number(arguments, "seconds", 0, MAX_WAIT_SECONDS)
         label, started, sent = _label(arguments, f"wait-{seconds:g}"), time.monotonic(), 0
         while (elapsed := time.monotonic() - started) < seconds:
+            if cancel.is_set():
+                return None
             if token is not None and elapsed >= (sent + 1) * PROGRESS_SECONDS:
                 sent += 1
                 self._send({"jsonrpc": "2.0", "method": "notifications/progress",
@@ -396,6 +409,9 @@ def main():
         except ValueError:
             continue
         probe.handle(message)
+    deadline = time.monotonic() + EOF_GRACE_SECONDS
+    for thread in probe.running():  # stdin ended: let the calls already sent reply, for a while
+        thread.join(max(0.0, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":
