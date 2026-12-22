@@ -5652,6 +5652,17 @@ def test_a_cut_read_keeps_the_note_its_process_has(tmp_path, monkeypatch):
         {"tool": "process", "arguments": {"action": "read", "process_id": done, "wait_ms": 20000, "max_lines": 5}}]})
     notes = [entry["result"].get("note", "") for entry in out["results"]]
     assert all(note.startswith("exit 1 means no match. waited ") for note in notes), notes
+    # A wait that times out has a running process, so no note of its own but in a race with its exit: say it has one.
+    holder = server.processes.start([sys.executable, "-c", "import time; time.sleep(60)"])["process_id"]
+    real = server.processes.status
+    monkeypatch.setattr(server.processes, "status", lambda process_id: {**real(process_id), "note": "kept."})
+    try:
+        out = _direct(server, "batch", {"sequential": True, "calls": [
+            {"tool": "process", "arguments": {"action": "wait", "process_id": holder, "wait_ms": 20000}}]})
+        waited = out["results"][0]["result"]
+        assert waited["reason"] == "timeout" and waited["note"].startswith("kept. waited "), waited
+    finally:
+        server.processes.stop(holder, True)
 
 
 def test_an_edit_check_is_stopped_when_its_call_has_no_time_left(tmp_path, monkeypatch):
