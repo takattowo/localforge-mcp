@@ -154,6 +154,12 @@ def harmless_exit(command, code, stderr_empty):
 GONE_KEEP = 200
 
 
+def _cut_note(waited):
+    """The note of a process wait or read its batch's time cut short to waited seconds."""
+    return (f"waited {int(waited * 10) / 10:g} s, all its batch had left: the calls of one batch share {CALL_SECONDS} s, "
+            "as Quick ends a tool call at 300 s")
+
+
 def _ago(seconds):
     seconds = max(0, seconds)
     return f"{int(seconds)} s" if seconds < 120 else f"{int(seconds // 60)} min"
@@ -395,9 +401,11 @@ class ProcessManager:
             limit_bytes = self.cfg.max_inline_output_bytes
         limit_bytes = max(1, min(int(limit_bytes), self.cfg.max_capture_bytes))
         seconds = min(max(int(wait_ms), 0), 60_000) / 1000
-        # The calls of one batch share its call's time: a read in one waits at most what is left.
+        # The calls of one batch share its call's time: a read in one waits at most what is left (cut).
         left = self.left()
-        deadline = time.monotonic() + (seconds if left is None else min(seconds, left))
+        wait = seconds if left is None else min(seconds, left)
+        cut = wait < seconds
+        deadline = time.monotonic() + wait
         # Wait on a condition notified by the pump threads
         # instead of polling: readers wake the moment new
         # chunks land, and idle waits cost no CPU.
@@ -418,7 +426,8 @@ class ProcessManager:
             if lines_mode:
                 lines, more, cursor = self._read_lines(item, int(after), regex, max_lines, limit_bytes, budget)
                 return {**self.status(process_id), "oldest_sequence": oldest, "cursor_lost": lost,
-                        "lines": lines, "more": more, "next_after": cursor}
+                        "lines": lines, "more": more, "next_after": cursor,
+                        **({"note": _cut_note(wait)} if cut and not lines else {})}
             spent = 0
             for chunk, text in self._unread(item, after):
                 size = len(text.encode("utf-8", "replace"))
@@ -444,6 +453,8 @@ class ProcessManager:
             # object per 4 KB pipe read.
             for stream in ("stdout", "stderr"):
                 result[stream] = "".join(c["text"] for c in output if c["stream"] == stream)
+        if cut and not output:
+            result["note"] = _cut_note(wait)
         return result
 
     @staticmethod
@@ -568,9 +579,11 @@ class ProcessManager:
         item = self._get(process_id)
         after = int(after)
         seconds = min(max(int(wait_ms), 0), MAX_WAIT_MS) / 1000
-        # The calls of one batch share its call's time: a wait in one ends when that is up.
+        # The calls of one batch share its call's time: a wait in one ends when that is up (cut).
         left = self.left()
-        deadline = time.monotonic() + (seconds if left is None else min(seconds, left))
+        wait = seconds if left is None else min(seconds, left)
+        cut = wait < seconds
+        deadline = time.monotonic() + wait
         matched, reason, hit = None, "timeout", None
 
         def first_match(lines):
@@ -669,6 +682,8 @@ class ProcessManager:
         cap = int(self.cfg.max_inline_output_bytes)
         result = {**self.status(process_id), "reason": reason, "matched": matched,
                   "next_after": hit[0] if hit is not None else last if reason != "matched" else scanned}
+        if cut and reason == "timeout":
+            result["note"] = _cut_note(wait)
         if len(raw) > cap:
             tail = raw[len(raw) - cap:].decode("utf-8", "ignore")
             result["tail_truncated"] = True

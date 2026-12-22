@@ -5633,6 +5633,9 @@ def test_a_wait_in_a_sequential_batch_ends_when_its_call_has_no_time_left(tmp_pa
             {"tool": "process", "arguments": {"action": "read", "process_id": holder, "wait_ms": 20000}}]})
         assert [entry["result"].get("reason") for entry in out["results"]] == ["timeout", "timeout", None], out
         assert time.monotonic() - started < 3 + 1.5
+        # Only the waits the batch's time cut short say so.
+        notes = [entry["result"].get("note", "") for entry in out["results"]]
+        assert notes[0] == "" and all("all its batch had left" in note for note in notes[1:]), notes
     finally:
         server.processes.stop(holder, True)
 
