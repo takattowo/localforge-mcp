@@ -424,6 +424,16 @@ Either way only `lf-*` files in `spill_dir` are pruned, the newest 500 kept, so 
 - Writes are atomic at replacement but may not keep every filesystem metadata attribute.
 - Transport is stdio, or HTTP with `--http` (plain JSON replies, no SSE or sessions; see [Remote access](#remote-access-http)).
 
+## Checking Quick's limits
+
+Some limits are set to what Quick did in December 2026 (Quick 1.2.4760): it shows a local tool's text result whole up to 20,000 characters (its code points; past that, a 1,000-character preview), counts a result it shows as an error as 58 + `len(json.dumps(text))`, ends a tool call at 300 s without sending a cancel, sends no progress token, and drops an image of about 1.95 MB. `max_reply_chars`, the 270 s and 280 s caps and the 1.5 MB image limit follow from these. Quick can change them in a cloud update, and only the agent sees the effect, so measure them again now and then with [`scripts/quick_probe.py`](scripts/quick_probe.py), a small MCP server (standard library only):
+
+1. Add a second **Local** MCP connection: Name `quickprobe`, Command `C:\path\to\localforge-mcp\.venv\Scripts\python.exe` (any Python 3.11 or newer works), Arguments `-u C:\path\to\localforge-mcp\scripts\quick_probe.py`.
+2. In a chat on that PC, have the agent call `info` (Quick's client name and version, and `baseline`: the expected values, each with the LocalForge setting that depends on it), then, several calls in one turn: `reply` at 20,000 and 20,001 characters, also with `kind` `mixed` and with `error` `flag` and `success_false`; `wait` 295 and 305 s; `image` at 1,500,000, 1,640,000 and 1,950,000 bytes; then `info` again for progress tokens and cancels. A `reply` result arrived whole when it ends with its `PROBE-END` line, and Quick's preview of a cut one shows Quick's count of it.
+3. Remove the connection.
+
+When a value has changed, change the LocalForge settings its `baseline` entry names and the baseline in `quick_probe.py` together.
+
 ## Development
 
 ```powershell
