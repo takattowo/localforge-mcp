@@ -332,12 +332,50 @@ def _cut_lists(node, items, path, own=True):
     return node
 
 
-def fit(value, room, spill, text=None, saved=None, lead=None):
+def _fit_entries(text, key, room, save, lead, saved, whole_path):
+    """fit() for a reply whose key holds a list of entries (a batch's results): each entry gets a share of the room,
+    a water level over the entries' sizes (those under it stay whole), and one over its share is cut alone to fit
+    it, its biggest parts first, then its lists to their first items. So an entry of many small parts (a todo or
+    process list) takes only its share, and no entry leaves the list. (out, sent, True), or None when that does not
+    fit either."""
+    sizes = [size(entry) for entry in json.loads(text)[key]]
+    budget = room - NOTE_ROOM - (len(text) - sum(sizes))
+    for _ in range(8):
+        share = level(sizes, sum(sizes) - budget)
+        work, phrases, cut_lists = json.loads(text), [], False
+        for index, entry in enumerate(work[key]):
+            if sizes[index] <= share:
+                continue
+            parts = _parts(entry, f"{key}[{index}].", [])
+            at = max(MIN_PART, level([part[4] for part in parts], sizes[index] - share))
+            phrases += [phrase for part in parts if part[4] > at for phrase in [_cut(part, at, save)] if phrase]
+            if size(entry) > share and _longest(entry):
+                path, cut_lists = whole_path(), True
+                low, high = 0, _longest(entry)
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if size(_cut_lists(entry, middle, path)) <= share:
+                        low = middle
+                    else:
+                        high = middle - 1
+                work[key][index] = _cut_lists(entry, low, path)
+                phrases.append(f"{key}[{index}] (long lists to their first items; {_whole(path)})")
+        out = _noted(work, _lead(phrases, lead),
+                     {"result_path": saved[""]} if cut_lists or WHOLE in saved.values() else None)
+        sent = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        if len(sent) <= room:
+            return out, sent, True
+        budget -= len(sent) - room + 100
+    return None
+
+
+def fit(value, room, spill, text=None, saved=None, lead=None, entries=None):
     """(value, text, cut): value as it is when its compact JSON fits room characters, else cut to fit.
 
     spill(text, suffix) saves text whole and returns its path, raising OSError when it can't. saved maps what was
     saved to its path; pass one map to several fits of one value, so each part is saved once. lead starts the note
-    of a cut reply (default LEAD with room).
+    of a cut reply (default LEAD with room). entries names the key of a batch reply's list of results: each then
+    gets its share of the room (see _fit_entries).
     """
     text = text if text is not None else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= room:
@@ -360,6 +398,10 @@ def fit(value, room, spill, text=None, saved=None, lead=None):
         return saved[where]
     if not isinstance(whole, dict):
         return _preview(text, room, whole_path(), lead)
+    if entries and isinstance(whole.get(entries), list):
+        fitted = _fit_entries(text, entries, room, save, lead, saved, whole_path)
+        if fitted:
+            return fitted
     sizes = [part[4] for part in _parts(json.loads(text), "", [])]
     budget, work, phrases = room - NOTE_ROOM, whole, []
     for _ in range(8):

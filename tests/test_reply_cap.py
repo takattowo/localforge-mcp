@@ -273,7 +273,7 @@ def test_an_error_reply_still_over_after_every_try_keeps_its_code_and_where_it_i
     import agent_runtime.server as module
     from agent_runtime.errors import RuntimeFault
 
-    def stuck(value, room, spill, text=None, saved=None, lead=None):
+    def stuck(value, room, spill, text=None, saved=None, lead=None, entries=None):
         return value, text, True  # a cut that never gets under the room
     monkeypatch.setattr(module, "fit_reply", stuck)
     server = make(tmp_path)
@@ -344,8 +344,8 @@ def test_the_relay_preview_after_every_fit_try_names_the_whole_reply_the_fit_sav
     import agent_runtime.server as module
     real = module.fit_reply
 
-    def stuck(value, room, spill, text=None, saved=None, lead=None):
-        real(value, room, spill, text, saved, lead)  # saves the whole reply, as cutting many small items does
+    def stuck(value, room, spill, text=None, saved=None, lead=None, entries=None):
+        real(value, room, spill, text, saved, lead, entries)  # saves the whole reply, as cutting many small items does
         return value, text, True  # and yet hands back a reply still over the bytes
     monkeypatch.setattr(module, "fit_reply", stuck)
     server = make(tmp_path, max_result_bytes=8000)
@@ -407,6 +407,26 @@ def test_a_batch_cuts_its_biggest_entries_and_keeps_small_ones_whole_without_run
     executed = value["results"][2]["result"]
     assert Path(executed["stdout_path"]).read_text(encoding="utf-8") == "v" * 30_000
     assert (tmp_path / "runs.txt").read_text() == "ran\n"
+
+
+def test_a_batch_entry_of_many_small_items_takes_only_its_share(tmp_path):
+    # A todo or process list is many small parts. Cut biggest parts first across the whole reply, the reads beside
+    # it came back as a few lines while the list stayed whole; each entry now gets its share of the room.
+    server = make(tmp_path)
+    for n in range(400):
+        server.call("todo", {"action": "add", "title": f"todo {n} " + "t" * 40})
+    body = "".join(f"line {n} " + "x" * 60 + "\n" for n in range(1, 301))
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_text(body)
+    value, _ = call(server, "batch", {"calls": [{"tool": "todo", "arguments": {"action": "get"}}] + [
+        {"tool": "filesystem", "arguments": {"action": "read", "path": str(tmp_path / name), "line_start": 1,
+                                             "line_end": 80}} for name in ("a.txt", "b.txt")]})
+    assert [entry["index"] for entry in value["results"]] == [0, 1, 2]
+    for entry in value["results"][1:]:
+        assert numbered(entry["result"]["content"]) == [f"line {n} " + "x" * 60 for n in range(1, 81)]
+    todos = value["results"][0]["result"]["todos"]
+    assert todos[-1].startswith("...[cut: showing ") and len(todos) > 10
+    assert "results[0]" in value["note"] and "results[1]" not in value["note"]
 
 
 def test_many_small_items_keep_the_first_ones_and_the_whole_reply_is_saved(tmp_path):
@@ -920,7 +940,7 @@ def test_a_byte_read_past_what_the_file_holds_ends_even_when_its_size_says_more(
 def test_a_failing_program_keeps_is_error_whatever_shape_its_reply_is_cut_to(tmp_path, monkeypatch):
     # fit's last resort ({note, result_path, preview}) has no ok: the flag comes from the program's own reply.
     preview = {"note": "Cut to fit one reply", "result_path": None, "preview": "{"}
-    monkeypatch.setattr("agent_runtime.server.fit_reply", lambda value, room, spill, text=None, saved=None, lead=None:
+    monkeypatch.setattr("agent_runtime.server.fit_reply", lambda value, room, spill, text=None, saved=None, lead=None, entries=None:
                         (preview, json.dumps(preview), True))
     value, _, is_error = respond(make(tmp_path), "program", {"code": "raise ValueError('boom')"})
     assert value == preview and is_error

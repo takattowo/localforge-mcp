@@ -1199,11 +1199,12 @@ class Server:
         cap = int(self.cfg.max_reply_chars)
         return min(cap, int(self.cfg.max_result_bytes)) if cap else None
 
-    def _fit_bytes(self, prefix, value, text, room, saved, shape=None, error=False):
+    def _fit_bytes(self, prefix, value, text, room, saved, shape=None, error=False, entries=None):
         """(value, text, fits): a reply fitted by fit.py to room characters and, trying smaller rooms, to
         max_result_bytes and, for a reply Quick shows as an error (error), to room characters as Quick counts it
         (_error_chars); fits is False when it is still over. Cut parts are saved with prefix, and saved maps each to
-        its path ("" is the whole reply). shape(value, room) remakes a cut reply before it is measured."""
+        its path ("" is the whole reply). shape(value, room) remakes a cut reply before it is measured; entries
+        names a batch reply's list of results, for fit."""
         limit, most = int(self.cfg.max_result_bytes), room
         # The last try: at most 4 bytes a character, and in an error at most 12 characters as Quick counts it.
         floor = min(limit // 4, (most - ERROR_ENVELOPE - 2) // 12) if error else limit // 4
@@ -1214,7 +1215,7 @@ class Server:
 
         def attempt(at):
             # One saved map for every try, so a part cut again is saved once.
-            fitted, sent, cut = fit_reply(value, at, spill, text, saved, lead)
+            fitted, sent, cut = fit_reply(value, at, spill, text, saved, lead, entries)
             if cut and shape:
                 fitted = shape(fitted, at)
                 sent = json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
@@ -1271,7 +1272,8 @@ class Server:
             # What Quick shows as an error: isError (a program with ok false, see handle) or a top-level success false.
             error = isinstance(value, dict) and (value.get("success") is False
                                                  or (name == "program" and value.get("ok") is False))
-            fitted, sent, fits = self._fit_bytes(f"{_bare_tool_name(name)}-cut", value, text, room, saved, error=error)
+            fitted, sent, fits = self._fit_bytes(f"{_bare_tool_name(name)}-cut", value, text, room, saved, error=error,
+                                                 entries="results" if _bare_tool_name(name) == "batch" else None)
             if fits:
                 return fitted, sent
             # Still over the bytes: the max_result_bytes preview below, which always holds them.
