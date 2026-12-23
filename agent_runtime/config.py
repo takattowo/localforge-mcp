@@ -56,6 +56,9 @@ class Config:
         "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
         "ProgramData", "SystemDrive", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
         "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+        "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ALLUSERSPROFILE",
+        "PUBLIC", "HOMEDRIVE", "HOMEPATH", "OS", "PSModulePath", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL",
+        "PROCESSOR_REVISION",
     ])
     deny_environment: list[str] = field(default_factory=lambda: [
         "*TOKEN*", "*SECRET*", "*PASSWORD*", "*KEY*", "AWS_*", "AZURE_*",

@@ -1894,6 +1894,26 @@ def test_execute_child_inherits_user_and_machine_names(tmp_path, monkeypatch):
     assert out["stdout"].strip().split(",") == [f"lf-{name.lower()}" for name in names]
 
 
+def test_execute_child_inherits_where_windows_keeps_programs_modules_and_home(tmp_path, monkeypatch):
+    # Installers and build tools (Visual Studio's, vswhere) look for programs through these, Git and ssh find home
+    # through HOMEDRIVE and HOMEPATH, and pwsh finds the modules installed for Windows PowerShell through PSModulePath.
+    names = ["ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ALLUSERSPROFILE",
+             "PUBLIC", "HOMEDRIVE", "HOMEPATH", "OS", "PSModulePath", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL",
+             "PROCESSOR_REVISION"]
+    # A 64-bit Windows process sets CommonProgramFiles from CommonProgramW6432 as it starts: one value for both.
+    values = {name: "lf-common" if name.startswith("CommonProgram") and "x86" not in name else f"lf-{name.lower()}"
+              for name in names}
+    server = make(tmp_path)
+    server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    out = server.call("execute", {"command": [sys.executable, "-c",
+                                              "import os; print(*[os.environ.get(n, 'MISSING') for n in "
+                                              f"{names!r}], sep=',')"]})
+    assert out["success"], out
+    assert out["stdout"].strip().split(",") == list(values.values())
+
+
 def test_example_config_inherits_what_the_default_does(tmp_path):
     text = (Path(__file__).resolve().parent.parent / "localforge.example.json").read_text(encoding="utf-8")
     assert json.loads(text)["inherit_environment"] == Config(str(tmp_path)).inherit_environment
