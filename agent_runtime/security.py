@@ -112,7 +112,8 @@ class Policy:
             head, display = command[0], " ".join(command)
         else:
             raise RuntimeFault("invalid_command", "Command must be a non-empty string or string array")
-        exe = Path(head.strip('"')).name.lower()
+        # Windows drops trailing spaces and dots from a file name: "npx.cmd ." runs npx.cmd.
+        exe = Path(head.strip('"')).name.rstrip(" .").lower()
         # Markers are looked for past the program's folder: a full path to
         # git under, say, D:\installs is still plain git.
         rest = command[1:] if isinstance(command, list) else command.strip().split(maxsplit=1)[1:]

@@ -1926,6 +1926,10 @@ def test_gh_counts_as_network(tmp_path):
     local = server.policy.authorize_command(["gh", "--version"], str(tmp_path))
     assert local["network_classified"] is False
     offline = make(tmp_path, network="disabled")
+    # A name with the trailing spaces or dots Windows drops is the same program.
+    with pytest.raises(RuntimeFault) as dropped:
+        offline.policy.authorize_command(["npx.cmd .", "install", "x"], str(tmp_path))
+    assert dropped.value.code == "network_denied"
     with pytest.raises(RuntimeFault) as exc:
         offline.cap.execute(["gh", "pr", "list"])
     assert exc.value.code == "network_denied"

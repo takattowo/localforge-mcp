@@ -59,6 +59,9 @@ def test_resolve_command_cmd_shim_runs_through_cmd(tmp_path):
     ok, reason = lsp.resolve_command(lsp.ServerSpec(language="x", argv=["server", "--stdio"]), {"x": str(shim)})
     assert reason is None
     assert ok[:2] == ["cmd.exe", "/c"] and ok[2:] == [str(shim), "--stdio"]
+    # Windows drops trailing spaces and dots from a file name, so one named so is a shim all the same.
+    named, reason = lsp.resolve_command(lsp.ServerSpec(language="x", argv=["server", "--stdio"]), {"x": str(shim) + " ."})
+    assert reason is None and named[:2] == ["cmd.exe", "/c"]
     for bad in ["a&b", "a|b", "a<b", "a>b", "a^b", "%PATH%", 'a"b']:
         argv, reason = lsp.resolve_command(lsp.ServerSpec(language="x", argv=["server", bad]), {"x": str(shim)})
         assert argv is None and "cmd.exe" in reason, bad
