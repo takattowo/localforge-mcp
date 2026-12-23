@@ -276,12 +276,18 @@ def find_program(name):
 CMD_SPECIAL = re.compile(r'[&|<>^%"\r\n]')
 
 
+def is_cmd_script(name):
+    """Whether Windows runs name through cmd.exe: a .cmd or .bat, in any case, past the trailing spaces and dots it
+    drops from a file name."""
+    return os.name == "nt" and name.rstrip(" .").lower().endswith((".cmd", ".bat"))
+
+
 def cmd_script(name):
     """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows; a name with one of those extensions is
     looked for as it is), or None."""
     if os.name != "nt":
         return None
-    exts = ("",) if name.lower().endswith((".cmd", ".bat")) else (".cmd", ".bat")
+    exts = ("",) if is_cmd_script(name) else (".cmd", ".bat")
     for folder in os.environ.get("PATH", "").split(os.pathsep):
         if not os.path.isabs(folder):
             continue

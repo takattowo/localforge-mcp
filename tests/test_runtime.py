@@ -7553,7 +7553,7 @@ def test_an_argv_array_with_shell_true_hands_each_item_on_as_one_word(tmp_path, 
     if shell == "cmd":
         # cmd reads every quote as its own, and a line break ends its command, so an item holding one is refused
         # rather than let the && after it be quoted, or cut the line short.
-        for item in ('x\\"y', "a\nb"):
+        for item in ('x\\"y', "a\nb", "a\rb"):
             with pytest.raises(RuntimeFault) as exc:
                 server.call("execute", {"command": ["echo", item], "shell": True})
             assert exc.value.code == "invalid_command" and "double quote or a line break" in exc.value.message
@@ -7591,10 +7591,12 @@ def test_a_cmd_shim_whose_path_holds_cmd_syntax_is_refused(tmp_path, monkeypatch
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd shims are a Windows thing")
 def test_a_cmd_script_named_with_its_extension_is_checked_too(tmp_path, monkeypatch):
-    # By name with .cmd, or by its path, it runs through cmd.exe all the same: "a&ver" used to run ver.
+    # By name with .cmd or .bat (any case, and with the trailing spaces or dots Windows drops), or by its path, it
+    # runs through cmd.exe all the same: "a&ver" used to run ver.
     tools = tmp_path / "tools"
     tools.mkdir()
     (tools / "lf-shim.cmd").write_text("@echo shim %*\r\n")
+    (tools / "lf-other.bat").write_text("@echo bat %*\r\n")
     risky = tmp_path / "R&D"
     risky.mkdir()
     (risky / "lf-other.cmd").write_text("@echo other %*\r\n")
@@ -7602,8 +7604,11 @@ def test_a_cmd_script_named_with_its_extension_is_checked_too(tmp_path, monkeypa
     server = make(tmp_path)
     server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
     assert server.call("execute", {"command": ["lf-shim.cmd", "one"]})["stdout"].strip() == "shim one"
+    assert server.call("execute", {"command": ["lf-other.bat", "one"]})["stdout"].strip() == "bat one"
     for command, said in ((["lf-shim.cmd", "a&ver"], "in its arguments"), ([str(tools / "lf-shim.cmd"), "a|b"], "in its arguments"),
-                          ([str(risky / "lf-other.cmd"), "one"], "in its path")):
+                          ([str(risky / "lf-other.cmd"), "one"], "in its path"), (["LF-SHIM.CMD", "a&b"], "in its arguments"),
+                          (["lf-other.bat", "a&b"], "in its arguments"), (["lf-shim.cmd ", "a&b"], "in its arguments"),
+                          ([str(tools / "lf-shim.cmd") + " .", "a&b"], "in its arguments")):
         with pytest.raises(RuntimeFault) as exc:
             server.call("execute", {"command": command})
         assert exc.value.code == "invalid_command" and said in exc.value.message, command

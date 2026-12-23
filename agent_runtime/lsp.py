@@ -25,7 +25,7 @@ from urllib.parse import unquote, urlsplit
 
 from .job import adopt as job_adopt
 from .job import track as job_track
-from .security import CMD_SPECIAL
+from .security import CMD_SPECIAL, is_cmd_script
 
 
 @dataclass
@@ -82,7 +82,7 @@ def resolve_command(spec, overrides=None):
             hint = f"; install it: {spec.install_hint}" if spec.install_hint else ""
             return None, f"{spec.argv[0]} not found on PATH{hint}"
     args = list(spec.argv[1:])
-    if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
+    if is_cmd_script(found):
         if CMD_SPECIAL.search(found) or (" " in found and re.search(r"[()@]", found)):
             return None, (f"{found} runs through cmd.exe, which misreads & | < > ^ % and quotes in its path, and "
                           f"( ) @ in a path with spaces; point the override at the program itself")

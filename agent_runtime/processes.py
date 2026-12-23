@@ -15,7 +15,8 @@ from .errors import RuntimeFault
 from . import fit
 from .job import adopt as job_adopt
 from .job import track as job_track
-from .security import cmd_problem, cmd_script, coerce_command, command_for_spawn, redact, spawn_environment
+from .security import (cmd_problem, cmd_script, coerce_command, command_for_spawn, is_cmd_script, redact,
+                       spawn_environment)
 
 STDIN_WRITE_TIMEOUT_SECONDS = 30
 # Output lines process wait returns by default, and at most.
@@ -292,7 +293,7 @@ class ProcessManager:
             if pid in self.items and self.items[pid].proc.poll() is None:
                 raise RuntimeFault("process_exists", f"Process id already active: {pid}")
             try:
-                if os.name == "nt" and not shell and command[0].lower().endswith((".cmd", ".bat")):
+                if not shell and is_cmd_script(command[0]):
                     # Named with its extension, or by its path, a .cmd/.bat runs through cmd.exe all the same.
                     named = command[0] if os.path.dirname(command[0]) else cmd_script(command[0]) or command[0]
                     problem = cmd_problem(named, command[1:])

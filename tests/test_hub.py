@@ -1077,6 +1077,16 @@ def test_a_cmd_shim_whose_path_holds_cmd_syntax_is_refused(tmp_path):
         mcp(server, action="call", server="shim", tool="x")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe runs .cmd shims on Windows only")
+def test_a_cmd_shim_named_with_a_trailing_space_is_checked_too(tmp_path):
+    # Windows drops the space and runs the shim through cmd.exe all the same.
+    shim = tmp_path / "tool.cmd"
+    shim.write_text("@echo off\r\n")
+    server = hub(tmp_path, {"shim": {"command": str(shim) + " ", "args": ["a & calc"]}})
+    with pytest.raises(RuntimeFault, match="cmd.exe"):
+        mcp(server, action="call", server="shim", tool="x")
+
+
 def direct(lf, request_id, **arguments):
     return lf.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                           "params": {"name": "mcp", "arguments": arguments}})
