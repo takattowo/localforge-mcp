@@ -90,7 +90,10 @@ def call(name, args):
         image = {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/png"}
         return {"content": [{"type": "text", "text": "took it"}] + [image] * int(args.get("count") or 1)}
     if name == "fail":
-        return {"content": [{"type": "text", "text": "it broke"}], "isError": True}
+        if args.get("empty"):
+            return {"content": [], "isError": True}
+        broke = json.dumps({"why": "it broke"}) if args.get("json") else "it broke"
+        return {"content": [{"type": "text", "text": broke}], "isError": True}
     if name == "slow":
         time.sleep(float(args.get("seconds", 1)))
         return text("done")

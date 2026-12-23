@@ -978,8 +978,9 @@ class Server:
             text = f"{value.get('error_type')}: {value['error']}"
         elif "stdout" not in value and "stderr" not in value:
             # An mcp tool's own error result: its text, else its data.
-            text = " ".join(map(str, value.get("content") or [])) or json.dumps(
-                value.get("value", value.get("structuredContent")), ensure_ascii=False, default=str)
+            data = value.get("value", value.get("structuredContent"))
+            text = " ".join(map(str, value.get("content") or [])) or (
+                json.dumps(data, ensure_ascii=False, default=str) if data is not None else "an error result with no text")
         else:
             output = value.get("stderr") or value.get("stdout") or ""
             text = f"{value.get('error_type')} (exit {value.get('exit_code')}): {output}"
