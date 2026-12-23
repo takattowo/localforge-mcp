@@ -289,6 +289,18 @@ def cmd_script(name):
     return None
 
 
+def cmd_problem(script, args):
+    """Why cmd.exe, which runs the .cmd/.bat script, would misread it with these args, or None: it reads CMD_SPECIAL
+    in its path and arguments as its own syntax (a folder named R&D would run D as a command)."""
+    if CMD_SPECIAL.search(script):
+        return f"{script} runs through cmd.exe, which reads & | < > ^ % and quotes in its path as commands"
+    bad = next((item for item in args if CMD_SPECIAL.search(item)), None)
+    if bad is not None:
+        return (f"{os.path.basename(script)} runs through cmd.exe, which reads & | < > ^ % and quotes in its "
+                f"arguments as commands ({bad!r})")
+    return None
+
+
 def resolve_shell(name):
     """Turn default_shell "auto" into a concrete shell; other names pass through.
 

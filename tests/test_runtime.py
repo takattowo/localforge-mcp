@@ -7557,3 +7557,15 @@ def test_an_argv_array_runs_a_cmd_shim_found_on_path(tmp_path, monkeypatch):
     with pytest.raises(RuntimeFault) as exc:
         server.call("execute", {"command": ["lf-shim", "a&b"]})
     assert exc.value.code == "invalid_command" and "lf-shim.cmd" in exc.value.message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd shims are a Windows thing")
+def test_a_cmd_shim_whose_path_holds_cmd_syntax_is_refused(tmp_path, monkeypatch):
+    # cmd.exe would run what follows the & in the folder's name as a command of its own.
+    tools = tmp_path / "R&D"
+    tools.mkdir()
+    (tools / "lf-shim.cmd").write_text("@echo shim %*\r\n")
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    with pytest.raises(RuntimeFault) as exc:
+        make(tmp_path).call("execute", {"command": ["lf-shim", "one"]})
+    assert exc.value.code == "invalid_command" and "in its path" in exc.value.message

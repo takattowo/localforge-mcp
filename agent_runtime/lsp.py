@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlsplit
 
 from .job import adopt as job_adopt
 from .job import track as job_track
+from .security import CMD_SPECIAL
 
 
 @dataclass
@@ -67,10 +68,6 @@ def default_specs():
     }
 
 
-# cmd.exe runs a .cmd/.bat shim and reads these in its arguments as its own syntax.
-_CMD_SPECIAL = re.compile(r'[&|<>^%"\r\n]')
-
-
 def resolve_command(spec, overrides=None):
     """(argv, None) to launch spec's server, or (None, reason). overrides maps language to a program path."""
     override = (overrides or {}).get(spec.language)
@@ -86,10 +83,10 @@ def resolve_command(spec, overrides=None):
             return None, f"{spec.argv[0]} not found on PATH{hint}"
     args = list(spec.argv[1:])
     if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
-        if _CMD_SPECIAL.search(found) or (" " in found and re.search(r"[()@]", found)):
+        if CMD_SPECIAL.search(found) or (" " in found and re.search(r"[()@]", found)):
             return None, (f"{found} runs through cmd.exe, which misreads & | < > ^ % and quotes in its path, and "
                           f"( ) @ in a path with spaces; point the override at the program itself")
-        bad = next((a for a in args if _CMD_SPECIAL.search(a)), None)
+        bad = next((a for a in args if CMD_SPECIAL.search(a)), None)
         if bad is not None:
             return None, (f"{Path(found).name} runs through cmd.exe, which reads & | < > ^ % and quotes in its "
                           f"arguments ({bad!r}); point the override at the program itself")

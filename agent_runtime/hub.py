@@ -31,7 +31,7 @@ from .errors import RuntimeFault
 from .job import adopt as job_adopt
 from .job import track as job_track
 from .processes import ProcessManager
-from .security import CMD_SPECIAL, child_environment, cmd_script, find_program
+from .security import child_environment, cmd_problem, cmd_script, find_program
 
 ACTIONS = ("servers", "search", "describe", "call", "add", "remove", "stop")
 CLIENT_PROTOCOL = "2025-06-18"
@@ -203,11 +203,9 @@ def program_for(name, command, args):
         if not found:
             raise RuntimeFault("command_not_found", f"mcp server {name}: program not found on PATH: {command}")
     if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
-        bad = next((item for item in args if CMD_SPECIAL.search(item)), None)
-        if bad is not None:
-            raise _bad(name, f"{Path(found).name} runs through cmd.exe, which reads & | < > ^ % and quotes in "
-                             f"its arguments as commands ({bad!r}); point command at the program itself "
-                             "(e.g. node.exe and the script)")
+        problem = cmd_problem(found, args)
+        if problem:
+            raise _bad(name, f"{problem}; point command at the program itself (e.g. node.exe and the script)")
     return found
 
 
