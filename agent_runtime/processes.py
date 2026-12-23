@@ -292,6 +292,12 @@ class ProcessManager:
             if pid in self.items and self.items[pid].proc.poll() is None:
                 raise RuntimeFault("process_exists", f"Process id already active: {pid}")
             try:
+                if os.name == "nt" and not shell and command[0].lower().endswith((".cmd", ".bat")):
+                    # Named with its extension, or by its path, a .cmd/.bat runs through cmd.exe all the same.
+                    named = command[0] if os.path.dirname(command[0]) else cmd_script(command[0]) or command[0]
+                    problem = cmd_problem(named, command[1:])
+                    if problem:
+                        raise RuntimeFault("invalid_command", f"{problem}: pass the command as one string instead")
                 proc = self._popen(command, str(work), shell, env, stdin)
             except FileNotFoundError as e:
                 # npx, npm and tsc are .cmd shims on Windows, which CreateProcess finds only by their whole name.

@@ -277,13 +277,15 @@ CMD_SPECIAL = re.compile(r'[&|<>^%"\r\n]')
 
 
 def cmd_script(name):
-    """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows), or None."""
+    """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows; a name with one of those extensions is
+    looked for as it is), or None."""
     if os.name != "nt":
         return None
+    exts = ("",) if name.lower().endswith((".cmd", ".bat")) else (".cmd", ".bat")
     for folder in os.environ.get("PATH", "").split(os.pathsep):
         if not os.path.isabs(folder):
             continue
-        for ext in (".cmd", ".bat"):
+        for ext in exts:
             candidate = os.path.join(folder, name + ext)
             if os.path.isfile(candidate):
                 return candidate

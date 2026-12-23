@@ -7585,3 +7585,23 @@ def test_a_cmd_shim_whose_path_holds_cmd_syntax_is_refused(tmp_path, monkeypatch
     with pytest.raises(RuntimeFault) as exc:
         make(tmp_path).call("execute", {"command": ["lf-shim", "one"]})
     assert exc.value.code == "invalid_command" and "in its path" in exc.value.message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd shims are a Windows thing")
+def test_a_cmd_script_named_with_its_extension_is_checked_too(tmp_path, monkeypatch):
+    # By name with .cmd, or by its path, it runs through cmd.exe all the same: "a&ver" used to run ver.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "lf-shim.cmd").write_text("@echo shim %*\r\n")
+    risky = tmp_path / "R&D"
+    risky.mkdir()
+    (risky / "lf-other.cmd").write_text("@echo other %*\r\n")
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    server = make(tmp_path)
+    server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
+    assert server.call("execute", {"command": ["lf-shim.cmd", "one"]})["stdout"].strip() == "shim one"
+    for command, said in ((["lf-shim.cmd", "a&ver"], "in its arguments"), ([str(tools / "lf-shim.cmd"), "a|b"], "in its arguments"),
+                          ([str(risky / "lf-other.cmd"), "one"], "in its path")):
+        with pytest.raises(RuntimeFault) as exc:
+            server.call("execute", {"command": command})
+        assert exc.value.code == "invalid_command" and said in exc.value.message, command
