@@ -7499,3 +7499,21 @@ def test_tools_list_marks_only_the_searches_read_only(tmp_path):
     # A host may ask less before a call that changes nothing; every other tool can write, run or stop something.
     tools = make(tmp_path).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     assert {tool["name"] for tool in tools if tool.get("annotations", {}).get("readOnlyHint")} == {"search", "multi_search"}
+
+
+def test_a_json_string_argument_may_hold_raw_line_breaks(tmp_path):
+    # Models often send an array as a JSON string whose strings hold real line breaks, which strict JSON refuses.
+    path = tmp_path / "x.txt"
+    path.write_text("a\nb\n")
+    make(tmp_path).call("filesystem", {"action": "multi_edit", "path": str(path),
+                                       "edits": '[{"old_text": "a\nb", "new_text": "c\nd"}]'})
+    assert path.read_text() == "c\nd\n"
+
+
+def test_a_json_string_argument_that_is_not_json_says_why(tmp_path):
+    with pytest.raises(RuntimeFault) as exc:
+        make(tmp_path).call("filesystem", {"action": "multi_edit", "path": str(tmp_path / "x.txt"),
+                                           "edits": '[{"old_text": "C:\\Users", "new_text": "x"}]'})
+    assert exc.value.code == "invalid_arguments"
+    assert "edits: expected an array (a JSON list), got " in exc.value.message
+    assert "(not valid JSON: Invalid \\escape" in exc.value.message

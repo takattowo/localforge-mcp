@@ -173,7 +173,7 @@ The first matching glob wins and `{path}` becomes the edited file. The result ca
 
 ## Tools
 
-Argument names are forgiving (`old`/`find` for `old_text`, `new`/`replacement` for `new_text`, `text` for `content`, `file`/`target` for `path`, `start`/`end` for `line_start`/`line_end`, `dest` for `destination`, `pattern` for `query`, `cmd` for `command`, `id` for `process_id`, `dir` for the `workspace` path); a canonical name wins. Values are fixed to the schema type when unambiguous (`"true"`, `"42"`, a bare string for a list, a JSON string for an array or object); anything else fails with one `invalid_arguments` listing every bad argument.
+Argument names are forgiving (`old`/`find` for `old_text`, `new`/`replacement` for `new_text`, `text` for `content`, `file`/`target` for `path`, `start`/`end` for `line_start`/`line_end`, `dest` for `destination`, `pattern` for `query`, `cmd` for `command`, `id` for `process_id`, `dir` for the `workspace` path); a canonical name wins. Values are fixed to the schema type when unambiguous (`"true"`, `"42"`, a bare string for a list, a JSON string for an array or object, whose strings may hold raw line breaks); anything else fails with one `invalid_arguments` listing every bad argument (a JSON string that doesn't parse says why).
 
 In `tools/list`, `search` and `multi_search` carry `annotations: {"readOnlyHint": true}`: they change nothing, so a host may ask less before running them.
 

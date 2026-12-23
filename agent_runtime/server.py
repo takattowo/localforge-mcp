@@ -355,9 +355,10 @@ def _coerce(schema, value, where, errors):
             return value
         if kind in ("array", "object"):
             try:
-                parsed = json.loads(value)
-            except ValueError:
-                parsed = None
+                # strict=False: line breaks in its strings, which models often leave unescaped there.
+                parsed, invalid = json.loads(value, strict=False), None
+            except ValueError as e:
+                parsed, invalid = None, e
             strings = kind == "array" and schema.get("items", {}).get("type") == "string"
             # "[1]" is JSON, but for a list of strings it is a one-item
             # list (a character-class glob), not [1].
@@ -369,7 +370,8 @@ def _coerce(schema, value, where, errors):
                 return [value]
             else:
                 wanted = "an array (a JSON list)" if kind == "array" else "an object"
-                errors.append(f"{where}: expected {wanted}, got {_shown(value)}")
+                why = f" (not valid JSON: {invalid})" if invalid else ""
+                errors.append(f"{where}: expected {wanted}, got {_shown(value)}{why}")
                 return value
     if kind == "boolean" and value is not None and not isinstance(value, bool):
         # 1 or [] would pass a truthiness test, e.g. delete's recursive.
