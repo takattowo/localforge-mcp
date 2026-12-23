@@ -7493,3 +7493,9 @@ def test_process_plain_read_goes_on_from_a_lines_or_wait_cursor(tmp_path):
         assert server.processes.read(pid, after=idle["next_after"])["stdout"] == ""
     finally:
         server.processes.stop(pid, True)
+
+
+def test_tools_list_marks_only_the_searches_read_only(tmp_path):
+    # A host may ask less before a call that changes nothing; every other tool can write, run or stop something.
+    tools = make(tmp_path).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    assert {tool["name"] for tool in tools if tool.get("annotations", {}).get("readOnlyHint")} == {"search", "multi_search"}

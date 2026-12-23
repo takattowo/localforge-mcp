@@ -727,7 +727,9 @@ class Server:
                 schema = copy.deepcopy(schema)
                 timeout = schema["properties"]["timeout_seconds"]
                 timeout["description"] = fill(timeout["description"])
-            tools.append({"name": name, "description": fill(text), "inputSchema": schema})
+            tools.append({"name": name, "description": fill(text), "inputSchema": schema,
+                          # They change nothing, so a host may ask less before running them.
+                          **({"annotations": {"readOnlyHint": True}} if name in ("search", "multi_search") else {})})
         return tools
 
     ARG_KEYS = {

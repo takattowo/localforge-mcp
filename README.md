@@ -175,6 +175,8 @@ The first matching glob wins and `{path}` becomes the edited file. The result ca
 
 Argument names are forgiving (`old`/`find` for `old_text`, `new`/`replacement` for `new_text`, `text` for `content`, `file`/`target` for `path`, `start`/`end` for `line_start`/`line_end`, `dest` for `destination`, `pattern` for `query`, `cmd` for `command`, `id` for `process_id`, `dir` for the `workspace` path); a canonical name wins. Values are fixed to the schema type when unambiguous (`"true"`, `"42"`, a bare string for a list, a JSON string for an array or object); anything else fails with one `invalid_arguments` listing every bad argument.
 
+In `tools/list`, `search` and `multi_search` carry `annotations: {"readOnlyHint": true}`: they change nothing, so a host may ask less before running them.
+
 ### `workspace`
 
 - `get`: workspace root, cwd, Git root, and `project_instructions`: the instruction files in every folder from the Git root (or `workspace_root`) down to the cwd, outermost first, within `max_project_instruction_bytes` (a file past it is listed as `{"path", "skipped": "budget"}`). In a Git repo also `branch` (`(detached at <sha>)` on a detached HEAD), `dirty` (`git status --porcelain` lines, at most 50; `dirty_truncated` and `dirty_count` when cut) and `recent_commits` (the last 5 as `<sha> <subject>`); a field whose git call fails or takes over 5 s is left out. Git state needs a mode that allows running git (`DEVELOPMENT`, `FULL_ACCESS`); `READ_ONLY` and `WORKSPACE` leave it out, since `git status` runs programs named in `.git/config`. Call it once at the start of a task.
