@@ -15,7 +15,7 @@ import pytest
 from agent_runtime.config import Config
 from agent_runtime.server import Server
 from agent_runtime.errors import RuntimeFault
-from agent_runtime.security import find_rg
+from agent_runtime.security import find_pwsh, find_rg
 
 def make(tmp, mode="DEVELOPMENT", network="unrestricted", **kwargs):
     # Keep saved output out of the real %TEMP% folder and out of tmp.
@@ -7517,6 +7517,28 @@ def test_a_json_string_argument_that_is_not_json_says_why(tmp_path):
     assert exc.value.code == "invalid_arguments"
     assert "edits: expected an array (a JSON list), got " in exc.value.message
     assert "(not valid JSON: Invalid \\escape" in exc.value.message
+
+
+def test_an_argv_array_with_shell_true_goes_through_the_shell(tmp_path):
+    # It used to fail with an internal error. Its items reach the shell as words, so && works.
+    out = make(tmp_path).call("execute", {"command": ["echo", "one", "&&", "echo", "two"], "shell": True})
+    assert out["success"], out
+    assert out["stdout"].split() == ["one", "two"]
+    # It is a shell command, so allow_shell_commands false refuses it as it refuses a string.
+    with pytest.raises(RuntimeFault) as exc:
+        make(tmp_path, allow_shell_commands=False).call("execute", {"command": ["echo", "x"], "shell": True})
+    assert exc.value.code == "shell_denied"
+
+
+@pytest.mark.skipif(not find_pwsh(), reason="needs pwsh")
+def test_an_argv_array_with_shell_true_keeps_an_item_with_spaces_one_word_in_pwsh(tmp_path):
+    server = make(tmp_path)
+    server.cfg.default_shell = "pwsh"
+    server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
+    out = server.call("execute", {"command": [sys.executable, "-c", "import sys; print(sys.argv[1:])", "a b", "it's",
+                                              "&&", "echo", "done"], "shell": True})
+    assert out["success"], out
+    assert out["stdout"].split("\n")[0].strip() == "['a b', \"it's\"]" and out["stdout"].split()[-1] == "done"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd shims are a Windows thing")

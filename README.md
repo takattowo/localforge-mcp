@@ -93,7 +93,7 @@ Several repositories under one parent: use `C:\src` for `workspace_root` and bot
 | Key | Default | Meaning |
 |---|---|---|
 | `default_shell` | `auto` | Shell for string commands: `auto`, `pwsh`, `powershell`, `cmd`, `sh`. |
-| `allow_shell_commands` | `true` | `false` refuses string commands (`shell_denied`); argv arrays still run. |
+| `allow_shell_commands` | `true` | `false` refuses string commands and argv arrays with `shell: true` (`shell_denied`); other argv arrays still run. |
 | `default_timeout_seconds` | `600` | Timeout of `kill_on_timeout` calls and `git` commands (one call still waits at most 270 s, see `execute`); a longer explicit `timeout` gets a `warning`. |
 | `execute_background_after_seconds` | `120` | Foreground wait of an `execute` without `timeout`; also the time budget of a sequential `batch`. |
 | `idle_timeout_seconds` | `0` | Default `idle_timeout` of `execute` and `process start`: stop a command that prints nothing for this many seconds (0 to 86400; `0` is off). The `git` tool and `edit_checks` don't use it. |
@@ -247,7 +247,7 @@ Presets `status`, `diff`, `log`, `show`, `branch`, `root`, plus `run` with any a
 
 ### `execute`
 
-Runs a command and waits. Prefer argv arrays (`{"command": ["npm", "test"], "cwd": "C:\\src\\app"}`); a string runs in `default_shell`. Arguments: `cwd`, `timeout` (seconds), `kill_on_timeout`, `idle_timeout` (seconds), `shell`, `env` (per call; nothing carries over), `input` (stdin, max 65536 chars; empty stdin otherwise). A successful result has no `command` echo; a failure (`success: false` or an `error_type`) keeps it, as does the `git` tool's.
+Runs a command and waits. Prefer argv arrays (`{"command": ["npm", "test"], "cwd": "C:\\src\\app"}`); a string runs in `default_shell`. Arguments: `cwd`, `timeout` (seconds), `kill_on_timeout`, `idle_timeout` (seconds), `shell` (with an argv array: its items go to `default_shell` as one line, an item that is empty or holds whitespace or a quote quoted as one word and the rest as they are, so `&&`, pipes and variables in them work), `env` (per call; nothing carries over), `input` (stdin, max 65536 chars; empty stdin otherwise). A successful result has no `command` echo; a failure (`success: false` or an `error_type`) keeps it, as does the `git` tool's.
 
 - `idle_timeout` (alias `inactivity_timeout`; default `idle_timeout_seconds`, `0` off) stops the command's process tree once it has printed nothing on stdout or stderr for that many seconds while it still runs (once it exits, what it started is left alone), counted from launch and reset by every byte: `success: false`, `error_type: "idle_timeout"`, the output so far, and a `hint` to pass `input` or to run it with `process start` and answer with `process write`. If stopping it failed twice, the result adds `stop_error` and a `process_id`: it may still run, and `process stop` ends it. A stop still going when the call ends (a hung `taskkill`, say) gives the `process_id` too, with a `hint` that stopping is still in progress; a stop that raised after the tree was already gone sets no `stop_error`. Such a kept entry counts toward `max_processes` until it is stopped. A command moved to the background keeps its idle timeout.
 

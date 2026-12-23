@@ -3,6 +3,7 @@
 ## Unreleased
 
 - An argv command whose program is a bare name found on PATH only as a `.cmd` or `.bat` shim (`npx`, `npm`, `tsc` on Windows) runs that shim instead of failing with `Program not found`. It runs through `cmd.exe`, so an argument holding `& | < > ^ %` or a quote is refused (`invalid_command`, naming the shim: pass a string command for those), as `mcp` servers' shims already were. The not-found hint now says a `.ps1` script runs as a string command.
+- `shell: true` with an argv array works, as its description says: the items go to `default_shell` as one line, an item that is empty or holds whitespace or a quote quoted as one word and the rest as they are, so `&&`, pipes and variables in them work. It used to fail with an internal error, the not-found hint's own advice included. `allow_shell_commands: false` refuses it as it refuses a string command.
 - In `tools/list`, `search` and `multi_search` carry `annotations: {"readOnlyHint": true}`: they change nothing, so a host may ask less before running them. No other tool claims it, as each can write, run or stop something.
 - With `call_log_errors`, a failed `mcp` `call` logs what it got: the tool's own error text (else its data), or, for a call that got no result, its `error_type` and message. Both logged `None (exit None): ` before.
 - An array or object argument sent as a JSON string may hold raw line breaks in its strings, as models often send them (an `edits` list used to fail with `expected an array`); one that still doesn't parse says why in its `invalid_arguments` error.

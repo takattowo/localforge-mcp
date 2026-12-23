@@ -5,6 +5,7 @@ import functools
 import json
 import os
 import re
+import shlex
 from .errors import RuntimeFault
 
 def _looks_like_argv(text):
@@ -105,6 +106,8 @@ class Policy:
             head = command.strip().split(maxsplit=1)[0] if command.strip() else ""
             display = command
         elif isinstance(command, list) and command and all(isinstance(x, str) for x in command):
+            if shell and not self.cfg.allow_shell_commands:
+                raise RuntimeFault("shell_denied", "Shell commands are disabled")
             head, display = command[0], " ".join(command)
         else:
             raise RuntimeFault("invalid_command", "Command must be a non-empty string or string array")
@@ -299,10 +302,31 @@ def resolve_shell(name):
     return "powershell" if os.name == "nt" else "sh"
 
 
+def _shell_line(command, kind):
+    """An argv array as one command line for shell kind: an item that is empty or holds whitespace or a quote quoted
+    as one word, every other item as it is, so the shell still reads the operators, pipes and variables in them."""
+    def word(item):
+        if item and not any(char.isspace() or char in "'\"`\u2018\u2019\u201a\u201b\u201c\u201d\u201e" for char in item):
+            return item
+        if kind in ("pwsh", "powershell"):
+            # Each of these ends a single-quoted string in PowerShell; doubled, it stands for itself.
+            return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", item) + "'"
+        if kind == "sh":
+            return shlex.quote(item)
+        return f'"{item}"'
+    words = [word(item) for item in command]
+    if kind in ("pwsh", "powershell") and words[0] != command[0]:
+        words[0] = "& " + words[0]  # a quoted program runs only through the call operator
+    return " ".join(words)
+
+
 def command_for_spawn(cfg, command, shell):
     if not shell:
         return command
     kind = resolve_shell(cfg.default_shell).lower()
+    if isinstance(command, list):
+        # An argv array sent through the shell for its operators (shell: true).
+        command = _shell_line(command, kind)
     if kind == "powershell":
         executable = "powershell.exe" if os.name == "nt" else "pwsh"
         return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _powershell_script(command)]
