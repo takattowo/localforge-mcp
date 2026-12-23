@@ -31,7 +31,7 @@ from .errors import RuntimeFault
 from .job import adopt as job_adopt
 from .job import track as job_track
 from .processes import ProcessManager
-from .security import child_environment, find_program
+from .security import CMD_SPECIAL, child_environment, cmd_script, find_program
 
 ACTIONS = ("servers", "search", "describe", "call", "add", "remove", "stop")
 CLIENT_PROTOCOL = "2025-06-18"
@@ -47,8 +47,6 @@ REAP_SECONDS = 0.25
 FIELDS = {"type", "command", "args", "env", "cwd", "url", "headers", "description", "enabled", "per_session",
           "timeout_seconds", "startup_timeout_seconds", "idle_seconds"}
 _VARIABLE = re.compile(r"\$\{([^}]+)\}")
-# cmd.exe runs a .cmd/.bat shim and reads these in its arguments as its own syntax.
-_CMD_SPECIAL = re.compile(r'[&|<>^%"\r\n]')
 _NONE = object()
 
 
@@ -196,30 +194,16 @@ def _summary(specs, names, most=20, room=1500):
     return "; ".join(parts) or "none yet (add one with action add)"
 
 
-def _script(name):
-    """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows), or None."""
-    if os.name != "nt":
-        return None
-    for folder in os.environ.get("PATH", "").split(os.pathsep):
-        if not os.path.isabs(folder):
-            continue
-        for ext in (".cmd", ".bat"):
-            candidate = os.path.join(folder, name + ext)
-            if os.path.isfile(candidate):
-                return candidate
-    return None
-
-
 def program_for(name, command, args):
     """The program a stdio entry runs: found as execute finds one, plus .cmd shims on Windows."""
     if os.path.isabs(command) or "/" in command or "\\" in command:
         found = command
     else:
-        found = find_program(command) or _script(command)
+        found = find_program(command) or cmd_script(command)
         if not found:
             raise RuntimeFault("command_not_found", f"mcp server {name}: program not found on PATH: {command}")
     if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
-        bad = next((item for item in args if _CMD_SPECIAL.search(item)), None)
+        bad = next((item for item in args if CMD_SPECIAL.search(item)), None)
         if bad is not None:
             raise _bad(name, f"{Path(found).name} runs through cmd.exe, which reads & | < > ^ % and quotes in "
                              f"its arguments as commands ({bad!r}); point command at the program itself "

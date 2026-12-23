@@ -7517,3 +7517,21 @@ def test_a_json_string_argument_that_is_not_json_says_why(tmp_path):
     assert exc.value.code == "invalid_arguments"
     assert "edits: expected an array (a JSON list), got " in exc.value.message
     assert "(not valid JSON: Invalid \\escape" in exc.value.message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd shims are a Windows thing")
+def test_an_argv_array_runs_a_cmd_shim_found_on_path(tmp_path, monkeypatch):
+    # npx, npm and tsc are .cmd shims on Windows: an argv array naming one used to fail with "Program not found".
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "lf-shim.cmd").write_text("@echo shim %*\r\n")
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    server = make(tmp_path)
+    server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment  # cmd.exe needs more than PATH
+    out = server.call("execute", {"command": ["lf-shim", "one", "two words"]})
+    assert out["success"], out
+    assert out["stdout"].strip() == 'shim one "two words"'
+    # cmd.exe would read & | < > ^ % and quotes in an argument as its own syntax.
+    with pytest.raises(RuntimeFault) as exc:
+        server.call("execute", {"command": ["lf-shim", "a&b"]})
+    assert exc.value.code == "invalid_command" and "lf-shim.cmd" in exc.value.message

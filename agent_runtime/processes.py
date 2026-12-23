@@ -15,7 +15,7 @@ from .errors import RuntimeFault
 from . import fit
 from .job import adopt as job_adopt
 from .job import track as job_track
-from .security import coerce_command, command_for_spawn, redact, spawn_environment
+from .security import CMD_SPECIAL, cmd_script, coerce_command, command_for_spawn, redact, spawn_environment
 
 STDIN_WRITE_TIMEOUT_SECONDS = 30
 # Output lines process wait returns by default, and at most.
@@ -294,10 +294,20 @@ class ProcessManager:
             try:
                 proc = self._popen(command, str(work), shell, env, stdin)
             except FileNotFoundError as e:
-                hint = (" Check PATH, or pass the full path; a .cmd, .bat or .ps1 script needs shell: true."
-                        if os.name == "nt" else "")
-                program = command_for_spawn(self.cfg, command, shell)[0]
-                raise RuntimeFault("command_not_found", f"Program not found: {program}.{hint}") from e
+                # npx, npm and tsc are .cmd shims on Windows, which CreateProcess finds only by their whole name.
+                script = None if shell or os.path.dirname(command[0]) else cmd_script(command[0])
+                if script is None:
+                    hint = (" Check PATH, or pass the full path; a .ps1 script runs as a string command."
+                            if os.name == "nt" else "")
+                    program = command_for_spawn(self.cfg, command, shell)[0]
+                    raise RuntimeFault("command_not_found", f"Program not found: {program}.{hint}") from e
+                bad = next((item for item in command[1:] if CMD_SPECIAL.search(item)), None)
+                if bad is not None:
+                    raise RuntimeFault("invalid_command",
+                                       f"{os.path.basename(script)} runs through cmd.exe, which reads & | < > ^ % and "
+                                       f"quotes in its arguments as commands ({bad!r}): pass the command as one string "
+                                       "instead") from e
+                proc = self._popen([script, *command[1:]], str(work), shell, env, stdin)
             if self.cfg.kill_children_on_exit:
                 # Kernel-side cleanup: the child dies with
                 # this process however it dies, not just on

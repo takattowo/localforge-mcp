@@ -268,6 +268,24 @@ def find_program(name):
     return None
 
 
+# cmd.exe runs a .cmd/.bat shim and reads these in its arguments as its own syntax.
+CMD_SPECIAL = re.compile(r'[&|<>^%"\r\n]')
+
+
+def cmd_script(name):
+    """A .cmd or .bat shim for name on PATH (npx is npx.cmd on Windows), or None."""
+    if os.name != "nt":
+        return None
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(folder):
+            continue
+        for ext in (".cmd", ".bat"):
+            candidate = os.path.join(folder, name + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def resolve_shell(name):
     """Turn default_shell "auto" into a concrete shell; other names pass through.
 
