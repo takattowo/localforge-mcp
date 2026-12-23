@@ -1162,3 +1162,14 @@ def test_the_call_log_names_the_server(tmp_path):
     mcp(server, action="call", server="fake", tool="echo")
     line = json.loads((tmp_path / "calls.jsonl").read_text().splitlines()[-1])
     assert (line["tool"], line["action"], line["server"]) == ("mcp", "call", "fake")
+
+
+def test_call_log_errors_logs_what_a_failed_mcp_call_got(tmp_path):
+    log = tmp_path / "calls.jsonl"
+    server = hub(tmp_path, {"fake": fake()}, call_log=str(log), call_log_errors=True)
+    mcp(server, action="call", server="fake", tool="fail")
+    ended = mcp(server, action="call", server="fake", tool="crash")
+    failed, crashed = [json.loads(line) for line in log.read_text().splitlines()]
+    # The tool's own error text, and for a call that got no result its kind and message: both logged "None (exit None): ".
+    assert failed["error"] == "it broke"
+    assert ended["success"] is False and crashed["error"] == " ".join(f"{ended['error_type']}: {ended['error']}".split())[:200]

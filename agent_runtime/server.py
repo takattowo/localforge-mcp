@@ -964,11 +964,18 @@ class Server:
     @staticmethod
     def _log_error(failure, value):
         # The first 200 characters of what went wrong, on one line. Only for a result that isn't ok: a fault, or a
-        # value with success false (a command) or ok false (a program).
+        # value with success false (a command, an mcp call) or ok false (a program).
         if failure is not None:
             text = failure.message if isinstance(failure, RuntimeFault) else f"{type(failure).__name__}: {failure}"
         elif isinstance(value.get("error"), dict):
             text = f"{value['error'].get('kind')}: {value['error'].get('message')}"
+        elif isinstance(value.get("error"), str):
+            # An mcp call that got no result: its kind and message.
+            text = f"{value.get('error_type')}: {value['error']}"
+        elif "stdout" not in value and "stderr" not in value:
+            # An mcp tool's own error result: its text, else its data.
+            text = " ".join(map(str, value.get("content") or [])) or json.dumps(
+                value.get("value", value.get("structuredContent")), ensure_ascii=False, default=str)
         else:
             output = value.get("stderr") or value.get("stdout") or ""
             text = f"{value.get('error_type')} (exit {value.get('exit_code')}): {output}"
