@@ -326,7 +326,7 @@ def _shell_line(command, kind):
         if kind in ("pwsh", "powershell"):
             if kind == "powershell" and os.name == "nt" and argument:
                 # Windows PowerShell 5.1 hands a program its arguments with their quotes unescaped, wraps one with a
-                # space in quotes, and drops an empty one: escape them as the C runtime reads them, as pwsh 7 does.
+                # space in quotes, and drops an empty one: escape them as the C runtime reads them, as pwsh 7.3+ does.
                 item = re.sub(r'(\\*)"', lambda found: found.group(1) * 2 + '\\"', item)
                 if any(char.isspace() for char in item):
                     item = re.sub(r"(\\+)$", lambda found: found.group(1) * 2, item)
@@ -335,11 +335,11 @@ def _shell_line(command, kind):
             return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", item) + "'"
         if kind == "sh":
             return shlex.quote(item)
-        if '"' in item:
+        if re.search('["\r\n]', item):
             # cmd reads every quote as its own, an escaped one too, so one in a word could leave the operators after
-            # it quoted.
-            raise RuntimeFault("invalid_command", f"default_shell cmd can't pass an argument holding a double quote "
-                                                  f"({item!r}) as one word: pass the command as one string")
+            # it quoted, and a line break ends its command.
+            raise RuntimeFault("invalid_command", f"default_shell cmd can't pass an argument holding a double quote or "
+                                                  f"a line break ({item!r}) as one word: pass the command as one string")
         # cmd passes quoted text on as it is, so the program's own parsing (the C runtime's) undoes this.
         return subprocess.list2cmdline([item])
     words = [word(item, index > 0) for index, item in enumerate(command)]
