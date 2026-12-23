@@ -980,7 +980,8 @@ class Server:
             # An mcp tool's own error result: its text, else its data.
             data = value.get("value", value.get("structuredContent"))
             text = " ".join(map(str, value.get("content") or [])) or (
-                json.dumps(data, ensure_ascii=False, default=str) if data is not None else "an error result with no text")
+                json.dumps(data, ensure_ascii=False, default=str) if data not in (None, "", [], {})
+                else "an error result with no text")
         else:
             output = value.get("stderr") or value.get("stdout") or ""
             text = f"{value.get('error_type')} (exit {value.get('exit_code')}): {output}"

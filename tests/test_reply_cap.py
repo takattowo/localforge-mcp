@@ -453,7 +453,8 @@ def test_cut_parts_across_batch_entries_save_a_bounded_number_of_files(tmp_path)
         server.call("todo", {"action": "add", "title": f"{n} " + "t" * 3000})
     value, _ = call(server, "batch", {"calls": [{"tool": "todo", "arguments": {"action": "get"}}] * 16})
     assert [entry["index"] for entry in value["results"]] == list(range(16))
-    assert len(list(Path(server.cap.spill_dir).glob("lf-*"))) <= 33
+    files = list(Path(server.cap.spill_dir).glob("lf-*"))
+    assert 16 < len(files) <= 33  # cut parts were saved, at most 32 and the whole reply
     whole = json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))
     assert [len(entry["result"]["todos"]) for entry in whole["results"]] == [3] * 16
 
