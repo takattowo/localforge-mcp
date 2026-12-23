@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from .errors import RuntimeFault
 
 def _looks_like_argv(text):
@@ -317,16 +318,29 @@ def resolve_shell(name):
 def _shell_line(command, kind):
     """An argv array as one command line for shell kind: an item that is empty or holds whitespace or a quote quoted
     as one word, every other item as it is, so the shell still reads the operators, pipes and variables in them."""
-    def word(item):
+    def word(item, argument):
         if item and not any(char.isspace() or char in "'\"`\u2018\u2019\u201a\u201b\u201c\u201d\u201e" for char in item):
             return item
         if kind in ("pwsh", "powershell"):
+            if kind == "powershell" and os.name == "nt" and argument:
+                # Windows PowerShell 5.1 hands a program its arguments with their quotes unescaped, wraps one with a
+                # space in quotes, and drops an empty one: escape them as the C runtime reads them, as pwsh 7 does.
+                item = re.sub(r'(\\*)"', lambda found: found.group(1) * 2 + '\\"', item)
+                if any(char.isspace() for char in item):
+                    item = re.sub(r"(\\+)$", lambda found: found.group(1) * 2, item)
+                item = item or '""'
             # Each of these ends a single-quoted string in PowerShell; doubled, it stands for itself.
             return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", item) + "'"
         if kind == "sh":
             return shlex.quote(item)
-        return f'"{item}"'
-    words = [word(item) for item in command]
+        if '"' in item:
+            # cmd reads every quote as its own, an escaped one too, so one in a word could leave the operators after
+            # it quoted.
+            raise RuntimeFault("invalid_command", f"default_shell cmd can't pass an argument holding a double quote "
+                                                  f"({item!r}) as one word: pass the command as one string")
+        # cmd passes quoted text on as it is, so the program's own parsing (the C runtime's) undoes this.
+        return subprocess.list2cmdline([item])
+    words = [word(item, index > 0) for index, item in enumerate(command)]
     if kind in ("pwsh", "powershell") and words[0] != command[0]:
         words[0] = "& " + words[0]  # a quoted program runs only through the call operator
     return " ".join(words)
@@ -345,7 +359,9 @@ def command_for_spawn(cfg, command, shell):
     if kind == "pwsh":
         return [find_pwsh() or "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
     if kind == "cmd":
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/D", "/S", "/C", command]
+        # One string, as Python's own shell=True builds it: as a list, Popen would backslash-escape the quotes in
+        # command, which cmd.exe doesn't read. /S takes off only the outer quotes.
+        return f'"{os.environ.get("COMSPEC", "cmd.exe")}" /D /S /C "{command}"'
     if kind == "sh":
         return ["/bin/sh", "-c", command]
     raise RuntimeFault("invalid_shell", f"Unsupported default_shell: {cfg.default_shell}")

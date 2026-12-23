@@ -4387,7 +4387,9 @@ def test_powershell_51_and_or_rewrite(tmp_path):
         assert script(unsure) == unsure, unsure
     # Only Windows PowerShell 5.1 gets the rewrite.
     for shell in ("pwsh", "cmd", "sh"):
-        assert sec.command_for_spawn(Config(str(tmp_path), default_shell=shell), "a && b", True)[-1] == "a && b"
+        spawned = sec.command_for_spawn(Config(str(tmp_path), default_shell=shell), "a && b", True)
+        # cmd's is one string, ending in its /C "command".
+        assert spawned.endswith('/C "a && b"') if shell == "cmd" else spawned[-1] == "a && b"
 
 
 def test_auto_shell_picks_pwsh_when_installed(tmp_path, monkeypatch):
@@ -7530,15 +7532,29 @@ def test_an_argv_array_with_shell_true_goes_through_the_shell(tmp_path):
     assert exc.value.code == "shell_denied"
 
 
-@pytest.mark.skipif(not find_pwsh(), reason="needs pwsh")
-def test_an_argv_array_with_shell_true_keeps_an_item_with_spaces_one_word_in_pwsh(tmp_path):
+@pytest.mark.parametrize("shell", ["cmd", "powershell", "pwsh"] if os.name == "nt" else ["sh"])
+def test_an_argv_array_with_shell_true_hands_each_item_on_as_one_word(tmp_path, shell):
+    # Quotes, spaces, an empty item and a trailing backslash reach the program as they are, while && still works.
+    # cmd used to get the quotes in its line escaped as \", which it doesn't read, and Windows PowerShell 5.1 dropped
+    # the quotes inside an item and an empty one.
+    if shell == "pwsh" and not find_pwsh():
+        pytest.skip("needs pwsh")
+    items = ["", "a b", "C:\\dir with space\\", "it's", "plain"]
+    if shell != "cmd":
+        items += ['say "hi"', '{"a":1}', 'x\\"y']
     server = make(tmp_path)
-    server.cfg.default_shell = "pwsh"
+    server.cfg.default_shell = shell
     server.cfg.inherit_environment = Config(str(tmp_path)).inherit_environment
-    out = server.call("execute", {"command": [sys.executable, "-c", "import sys; print(sys.argv[1:])", "a b", "it's",
-                                              "&&", "echo", "done"], "shell": True})
+    out = server.call("execute", {"command": [sys.executable, "-c", "import sys, json; print(json.dumps(sys.argv[1:]))",
+                                              *items, "&&", "echo", "done"], "shell": True})
     assert out["success"], out
-    assert out["stdout"].split("\n")[0].strip() == "['a b', \"it's\"]" and out["stdout"].split()[-1] == "done"
+    lines = out["stdout"].splitlines()
+    assert json.loads(lines[0]) == items and lines[-1].strip() == "done"
+    if shell == "cmd":
+        # cmd reads every quote as its own, so an item holding one is refused rather than let the && after it be quoted.
+        with pytest.raises(RuntimeFault) as exc:
+            server.call("execute", {"command": ["echo", 'x\\"y'], "shell": True})
+        assert exc.value.code == "invalid_command" and "double quote" in exc.value.message
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd shims are a Windows thing")

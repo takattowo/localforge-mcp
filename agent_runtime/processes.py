@@ -299,7 +299,9 @@ class ProcessManager:
                 if script is None:
                     hint = (" Check PATH, or pass the full path; a .ps1 script runs as a string command."
                             if os.name == "nt" else "")
-                    program = command_for_spawn(self.cfg, command, shell)[0]
+                    spawned = command_for_spawn(self.cfg, command, shell)
+                    # cmd's line is one string: its program is the first quoted word.
+                    program = spawned[0] if isinstance(spawned, list) else spawned.split('"')[1]
                     raise RuntimeFault("command_not_found", f"Program not found: {program}.{hint}") from e
                 problem = cmd_problem(script, command[1:])
                 if problem:
