@@ -349,7 +349,9 @@ def _fit_entries(text, key, room, save, lead, saved, whole_path):
             parts = _parts(entry, f"{key}[{index}].", [])
             at = max(MIN_PART, level([part[4] for part in parts], sizes[index] - share))
             phrases += [phrase for part in parts if part[4] > at for phrase in [_cut(part, at, save)] if phrase]
-            if size(entry) > share and _longest(entry):
+            # Its lists only when cutting its parts can't make the room (many small ones): parts cut to a level can
+            # leave it over by their markers, which the next try's smaller budget takes, and its page stays whole.
+            if at == MIN_PART and size(entry) > share and _longest(entry):
                 path, cut_lists = whole_path(), True
                 low, high = 0, _longest(entry)
                 while low < high:

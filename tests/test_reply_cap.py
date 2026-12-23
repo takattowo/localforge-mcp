@@ -429,6 +429,35 @@ def test_a_batch_entry_of_many_small_items_takes_only_its_share(tmp_path):
     assert "results[0]" in value["note"] and "results[1]" not in value["note"]
 
 
+def test_a_paged_search_cut_to_its_share_beside_a_read_keeps_its_count_and_cursor(tmp_path):
+    # Cutting its matches left it a little over its share (the cut's own keys): that used to cut its list of files
+    # too, so match_count and next_offset counted matches it no longer showed.
+    server = make(tmp_path)
+    for n in range(60):
+        (tmp_path / f"f{n:02}.txt").write_text(("needle " + "y" * 60 + "\n") * 2)
+    (tmp_path / "big.txt").write_text("".join(f"line {n} " + "x" * 120 + "\n" for n in range(1, 401)))
+    value, _ = call(server, "batch", {"calls": [
+        {"tool": "search", "arguments": {"query": "needle", "path": str(tmp_path), "glob": ["f*.txt"], "offset": 5,
+                                         "max_results": 500}},
+        {"tool": "filesystem", "arguments": {"action": "read", "path": str(tmp_path / "big.txt"), "line_start": 1,
+                                             "line_end": 200}}]})
+    found = value["results"][0]["result"]
+    assert found["truncated"] and all(isinstance(entry, dict) for entry in found["results"])
+    shown = sum(len(entry["matches"]) for entry in found["results"])
+    assert found["match_count"] == shown and found["next_offset"] == 5 + shown
+
+
+def test_cut_parts_across_batch_entries_save_a_bounded_number_of_files(tmp_path):
+    server = make(tmp_path)
+    for n in range(3):
+        server.call("todo", {"action": "add", "title": f"{n} " + "t" * 3000})
+    value, _ = call(server, "batch", {"calls": [{"tool": "todo", "arguments": {"action": "get"}}] * 16})
+    assert [entry["index"] for entry in value["results"]] == list(range(16))
+    assert len(list(Path(server.cap.spill_dir).glob("lf-*"))) <= 33
+    whole = json.loads(Path(value["result_path"]).read_text(encoding="utf-8"))
+    assert [len(entry["result"]["todos"]) for entry in whole["results"]] == [3] * 16
+
+
 def test_many_small_items_keep_the_first_ones_and_the_whole_reply_is_saved(tmp_path):
     server = make(tmp_path)
     for n in range(3000):
